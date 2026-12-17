@@ -1877,7 +1877,7 @@ impl Tree {
             debug_assert_eq!(loop_below, 0, "unmounted loops without anim or band flags");
         }
         if !self.anim.ranges.is_empty() {
-            self.anim.ranges.unmounted(&self.table);
+            self.anim.ranges.unmounted(gone);
         }
         self.work.unmounted(&self.table, count);
         self.restructures += 1;
@@ -6119,6 +6119,7 @@ fn paint_kept<const WAKES: bool>(
         paint,
         entries,
         boxes,
+        anim,
         ..
     } = &mut *tree;
     let index = node.index() as usize;
@@ -6141,6 +6142,7 @@ fn paint_kept<const WAKES: bool>(
                 boxes,
                 scale,
                 text,
+                ranges: &mut anim.ranges,
             },
         );
     })
@@ -6261,6 +6263,7 @@ fn paint_call(
         paint,
         entries,
         boxes,
+        anim,
         ..
     } = tree;
     let spot = paint.spot(node, table, rects, scale, recheck);
@@ -6283,6 +6286,7 @@ fn paint_call(
             boxes,
             scale,
             text,
+            ranges: &mut anim.ranges,
         },
     );
 }

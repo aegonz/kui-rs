@@ -5,10 +5,13 @@
 
 use kui_core::cells::Local;
 use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
-use kui_core::phase::{Body, BuildCx, Config, Phases, PropsCx, Rd, StateId, lane};
-use kui_core::range::{PlotMap, Points, Revision};
+use kui_core::paint::Stroke;
+use kui_core::phase::{Body, BuildCx, Config, PaintCx, Phases, PropsCx, Rd, StateId, lane};
+use kui_core::range::{Area, Plot, PlotMap, Points, Revision};
 use kui_core::slots::At;
-use kui_records::{DeltaCapacity, FrameDelta, RANGE_MAX_POINTS, RowKind};
+use kui_records::{
+    DeltaCapacity, FrameDelta, KindId, Paint, RANGE_MAX_POINTS, RowKind, Run, SeriesDrawRec,
+};
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 256 << 10,
@@ -153,8 +156,17 @@ fn chart_in(phases: &mut Phases, overlay: bool) -> (NodeId, StateId<ChartState>)
 }
 
 fn mount_chart(phases: &mut Phases, overlay: bool, lazy: bool) -> (NodeId, StateId<ChartState>) {
+    let root = phases.lease().root();
+    mount_chart_under(phases, root, overlay, lazy)
+}
+
+fn mount_chart_under(
+    phases: &mut Phases,
+    parent: NodeId,
+    overlay: bool,
+    lazy: bool,
+) -> (NodeId, StateId<ChartState>) {
     let mut lease = phases.lease();
-    let root = lease.root();
     let st = lease.insert_state(|cx| ChartState {
         data: cx.local(1),
         other: cx.local(0),
@@ -166,7 +178,7 @@ fn mount_chart(phases: &mut Phases, overlay: bool, lazy: bool) -> (NodeId, State
     });
     let node = lease
         .mount(
-            Some(root),
+            Some(parent),
             At::End,
             MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
                 overlay,
@@ -363,6 +375,98 @@ fn a_new_block_of_rows_moves_the_range_to_the_new_plot_row() {
     assert_eq!(phases.range_stats().misuse, 0);
 }
 
+/// A plot row left behind under an old row id does not hide a newer
+/// plot under the same row index: a chart that moves to a new block of
+/// rows and stops plotting keeps its old plot, another chart is given the
+/// freed row index at a newer generation, and the first chart's unmount
+/// leaves the second's plot found. The second chart sets its plot only on
+/// a full frame or a new map, as the widgets do, so its next points find
+/// the plot the table kept, not one set again in the same Props.
+#[test]
+fn an_old_plot_s_unmount_keeps_a_newer_plot_under_its_row_index() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let (old, old_st) = chart(&mut phases);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    frame(&mut phases, true, &mut delta);
+    let old_plot = delta.ranges()[0].plot;
+    phases.lease().update(old_st, |s, m| {
+        s.skip.set(m, 1);
+        s.rows.set(m, 3);
+    });
+    frame(&mut phases, false, &mut delta);
+    let (_, new_st) = mount_chart(&mut phases, false, true);
+    frame(&mut phases, false, &mut delta);
+    let new_plot = delta.ranges()[0].plot;
+    assert_eq!(
+        (new_plot.index(), new_plot == old_plot),
+        (old_plot.index(), false),
+        "the freed row index comes back at a newer generation"
+    );
+    phases.lease().unmount(old).expect("unmounted");
+    frame(&mut phases, false, &mut delta);
+    phases.lease().update(new_st, |s, m| s.data.set(m, 2));
+    frame(&mut phases, false, &mut delta);
+    assert_eq!(delta.ranges().len(), 1, "the newer chart's points go up");
+    assert_eq!(delta.ranges()[0].plot, new_plot);
+    assert_eq!(phases.range_stats().misuse, 0);
+}
+
+/// A plot whose map has no area (an empty data range) writes its row with
+/// opacity 0 and no box of its own: the drawing thread draws nothing under
+/// it and its ranges damage nothing (kui-render's ranges tests start from
+/// that row).
+#[test]
+fn an_empty_plot_s_row_is_hidden() {
+    struct EmptyPlot {
+        rows_set: bool,
+    }
+    impl Body for EmptyPlot {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            if !self.rows_set {
+                let node = cx.node();
+                cx.set_rows(node, 1).expect("rows");
+                self.rows_set = true;
+            }
+        }
+
+        fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+            cx.set_plot(
+                0,
+                &PlotMap {
+                    x: 1000.0..1000.0,
+                    ..map()
+                },
+            );
+        }
+    }
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let root = phases.lease().root();
+    phases
+        .lease()
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+                overlay: false,
+                root: true,
+            }),
+            EmptyPlot { rows_set: false },
+        )
+        .expect("mounted");
+    let mut delta = FrameDelta::with_capacity(CAP);
+    frame(&mut phases, true, &mut delta);
+    let clips: Vec<_> = delta
+        .rows()
+        .iter()
+        .filter(|write| write.row.kind == RowKind::Clip as u32)
+        .map(|write| write.row.opacity)
+        .collect();
+    assert!(
+        clips.contains(&0.0),
+        "the empty plot's row is hidden: {clips:?}"
+    );
+}
+
 /// A chart in the overlay band says so in its writes, so the drawing
 /// thread marks the band changed; one in the content layer does not.
 #[test]
@@ -466,6 +570,247 @@ fn a_plot_row_with_no_range_opens_the_table() {
     assert_eq!(phases.range_stats().flushes, 1, "the unmount closed it");
 }
 
+/// A plot's affine is worked in `f64`: with data x near 1.7e9 (seconds
+/// since 1970) and the base near it, points stored less the base land
+/// within 0.01 px of their exact place when the shader maps them in `f32`.
+#[test]
+fn a_plot_s_affine_places_far_data_within_a_hundredth_of_a_pixel() {
+    let start = 1_700_000_000.0_f64;
+    let map = PlotMap {
+        rect: [10.0, 20.0, 810.0, 420.0],
+        // 1.7e9 is a multiple of 128: an f32 holds it exactly.
+        base: [1_700_000_000.0, 0.0],
+        x: start + 0.5..start + 3600.5,
+        y: -1.0..1.0,
+    };
+    let [[kx, _], _, [tx, _]] = map.affine().expect("a box and data");
+    for t in [0.5, 1.25, 1800.75, 3599.0, 3600.5] {
+        // What a series stores, and what the shader computes from it.
+        let point = (start + t - f64::from(map.base[0])) as f32;
+        let x = kx * point + tx;
+        let exact = 10.0 + (t - 0.5) / 3600.0 * 800.0;
+        assert!(
+            (f64::from(x) - exact).abs() < 0.01,
+            "t {t}: {x} for {exact}"
+        );
+    }
+}
+
+/// A node that draws nothing.
+struct Plain;
+
+impl Body for Plain {}
+
+/// A plain node under `parent`.
+fn plain(phases: &mut Phases, parent: NodeId) -> NodeId {
+    phases
+        .lease()
+        .mount(
+            Some(parent),
+            At::End,
+            MountSpec::new(NodeKind::new(2)),
+            Plain,
+        )
+        .expect("mounted")
+}
+
+/// An unmount frees the ranges of every node of the subtree it removes,
+/// however deep (a chart one level under the removed node, and a chart
+/// under that chart), and keeps a sibling chart's: its range stays live and
+/// is not written again.
+#[test]
+fn an_unmount_frees_the_ranges_under_the_removed_node_and_no_other() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let root = phases.lease().root();
+    let panel = plain(&mut phases, root);
+    let (inner, _) = mount_chart_under(&mut phases, panel, false, false);
+    let _deep = mount_chart_under(&mut phases, inner, false, false);
+    let (_, sibling) = chart(&mut phases);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    frame(&mut phases, true, &mut delta);
+    let written: Vec<_> = delta.ranges().iter().map(|write| write.id).collect();
+    assert_eq!(written.len(), 3);
+    assert_eq!(phases.range_stats().live, 3);
+
+    phases.lease().unmount(panel).expect("unmounted");
+    assert!(frame(&mut phases, false, &mut delta), "the free is shown");
+    let freed = delta.freed_ranges().to_vec();
+    assert_eq!(freed.len(), 2, "the inner and the deep chart's");
+    assert!(freed.iter().all(|id| written.contains(id)));
+    assert!(
+        delta.ranges().is_empty(),
+        "the sibling is not written again"
+    );
+    assert_eq!(phases.range_stats().live, 1, "the sibling's stays live");
+
+    // The sibling's range is still its own: a new revision writes it
+    // under the id it had.
+    phases.lease().update(sibling, |s, m| s.data.set(m, 2));
+    frame(&mut phases, false, &mut delta);
+    assert_eq!(delta.ranges().len(), 1);
+    let kept = delta.ranges()[0].id;
+    assert!(written.contains(&kept) && !freed.contains(&kept));
+}
+
+/// A window with a chart takes its delta's range room on every frame,
+/// one that writes no range too: that delta then folds a later frame's
+/// range write with no overflow.
+#[test]
+fn a_frame_that_writes_no_range_leaves_room_to_fold_one() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let (_, st) = chart(&mut phases);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    frame(&mut phases, true, &mut delta);
+    // A frame with nothing new: no range written, in a fresh shell.
+    let mut quiet = FrameDelta::with_capacity(CAP);
+    frame(&mut phases, false, &mut quiet);
+    assert!(quiet.ranges().is_empty());
+    phases.lease().update(st, |s, m| s.data.set(m, 2));
+    let mut newer = FrameDelta::with_capacity(CAP);
+    frame(&mut phases, false, &mut newer);
+    assert_eq!(newer.ranges().len(), 1);
+    let report = quiet.absorb_newer(&newer);
+    assert!(
+        !report.overflowed,
+        "the quiet frame's shell held range room"
+    );
+    assert_eq!(quiet.ranges().len(), 1);
+}
+
+/// The painted chart's plot box: 208 points wide, a whole number of
+/// 16-column chunks at any whole scale, so a chunk count that leaves out
+/// the box's fractional first column shows.
+const PAINTED_RECT: [f32; 4] = [10.0, 20.0, 218.0, 120.0];
+
+/// A chart that paints its series: a line of range 0 and an area of
+/// range 1 in its plot, whose points its Props sets.
+struct Painted {
+    rows_set: bool,
+    points: Vec<[f32; 2]>,
+    revision: Revision,
+}
+
+impl Body for Painted {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        if !self.rows_set {
+            let node = cx.node();
+            cx.set_rows(node, 1).expect("rows");
+            self.rows_set = true;
+        }
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let plot = Plot {
+            row: 0,
+            rect: PAINTED_RECT,
+        };
+        cx.series_line(plot, 0, Stroke::new(2.0), Paint::slot(1));
+        cx.series_area(
+            plot,
+            1,
+            Area::new(0.0, Paint::slot(2)).line(Stroke::new(1.0), Paint::slot(1)),
+        );
+    }
+
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        cx.set_plot(
+            0,
+            &PlotMap {
+                rect: PAINTED_RECT,
+                ..map()
+            },
+        );
+        for slot in 0..2 {
+            cx.set_points(
+                0,
+                slot,
+                &Points {
+                    points: &self.points,
+                    base: BASE,
+                    revision: self.revision,
+                },
+            );
+        }
+    }
+}
+
+fn painted(phases: &mut Phases) -> NodeId {
+    let mut lease = phases.lease();
+    let root = lease.root();
+    lease
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec::new(NodeKind::new(3)).segment(SegmentSpec {
+                overlay: false,
+                root: true,
+            }),
+            Painted {
+                rows_set: false,
+                points: vec![[0.0, 1.0], [1.0, 2.0]],
+                revision: Revision::next(),
+            },
+        )
+        .expect("mounted")
+}
+
+/// A chart's first frame paints each series as a run of its own under
+/// its plot row, one record per 16 device columns of the plot's box (208
+/// points at scale 2: `ceil((416 + 1) / 16)` = 27), its line as wide as
+/// its stroke at that scale, naming the range Props writes in the same
+/// frame; the line's run is of the line class, and the area's (a line on
+/// top) of the general one.
+#[test]
+fn a_chart_s_first_frame_paints_each_series_under_the_range_props_writes() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(800, 600, 2.0);
+    let _ = painted(&mut phases);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    frame(&mut phases, true, &mut delta);
+    let written: Vec<_> = delta.ranges().iter().map(|write| write.id).collect();
+    assert_eq!(written.len(), 2);
+    let plot = delta.ranges()[0].plot;
+    let runs: Vec<_> = delta
+        .segments()
+        .iter()
+        .flat_map(|segment| delta.runs_of(segment))
+        .filter(|run| run.kind == KindId::SeriesDraw)
+        .collect();
+    assert_eq!(runs.len(), 2, "one run a series");
+    let classes: Vec<u8> = runs.iter().map(|run| run.flags).collect();
+    assert_eq!(
+        classes,
+        [Run::SERIES_LINE, 0],
+        "a line, and an area with a line on top (the general class)"
+    );
+    for ((run, slot), width) in runs.iter().zip(0..).zip([4.0, 2.0]) {
+        assert_eq!(run.row, plot.index(), "drawn in the plot row");
+        let draws = delta
+            .run_records::<SeriesDrawRec>(run)
+            .expect("series records");
+        let chunks: Vec<u32> = draws.iter().map(|draw| draw.chunk).collect();
+        assert_eq!(chunks, (0..27).collect::<Vec<_>>());
+        assert!(draws.iter().all(|draw| draw.range == written[slot].index()));
+        assert!(draws.iter().all(|draw| draw.width == width), "slot {slot}");
+    }
+    assert_eq!(phases.range_stats().paint_lookups, 2);
+    assert_eq!(phases.range_stats().live, 2);
+}
+
+/// A window with no chart never looks a range up when it paints.
+#[test]
+fn a_window_with_no_chart_paints_with_no_range_lookup() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let root = phases.lease().root();
+    let panel = plain(&mut phases, root);
+    let _ = plain(&mut phases, panel);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    frame(&mut phases, true, &mut delta);
+    frame(&mut phases, true, &mut delta);
+    let stats = phases.range_stats();
+    assert_eq!((stats.paint_lookups, stats.live), (0, 0));
+}
+
 /// A broken rule panics in a debug build (a release build counts
 /// it and writes nothing).
 #[cfg(debug_assertions)]
@@ -560,4 +905,112 @@ fn a_broken_rule_is_counted_and_empties_the_range() {
     frame(&mut phases, false, &mut delta);
     let counts: Vec<_> = delta.ranges().iter().map(|w| (w.id, w.count)).collect();
     assert_eq!(counts, [(id, 9)], "kept rules write it whole");
+}
+
+/// The ranges a [`Wide`] chart sets: one per slot.
+const WIDE_SLOTS: u8 = 100;
+
+/// A chart of [`WIDE_SLOTS`] series of two points each, set once.
+struct Wide {
+    rows_set: bool,
+    revision: Revision,
+}
+
+impl Body for Wide {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        if !self.rows_set {
+            let node = cx.node();
+            cx.set_rows(node, 1).expect("rows");
+            self.rows_set = true;
+        }
+    }
+
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        cx.set_plot(0, &map());
+        for slot in 0..WIDE_SLOTS {
+            cx.set_points(
+                0,
+                slot,
+                &Points {
+                    points: &[[0.0, 1.0], [1.0, 2.0]],
+                    base: BASE,
+                    revision: self.revision,
+                },
+            );
+        }
+    }
+}
+
+/// Advisory instruction row: the frame that unmounts one small node with
+/// no range, in a window whose charts hold 10,000 ranges (100 charts of
+/// 100). Its cost follows the nodes the unmount removes, not the window's
+/// ranges. Prints the calling thread's instructions per unmount frame;
+/// asserts nothing (no machine-dependent bound). The same test, with the
+/// same text, builds at a base whose unmount reads every range, for a
+/// before and after read in a quiet window.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "timed: run with --release --ignored --nocapture --test-threads=1"]
+fn an_unmount_beside_ten_thousand_ranges_frame_bench() {
+    use kui_counters::cpu::CpuReading;
+    use std::hint::black_box;
+
+    const CHARTS: usize = 100;
+    const WARM: u64 = 50;
+    const MEAS: u64 = 400;
+
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let root = phases.lease().root();
+    for _ in 0..CHARTS {
+        let mut lease = phases.lease();
+        lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(4)).segment(SegmentSpec {
+                    overlay: false,
+                    root: true,
+                }),
+                Wide {
+                    rows_set: false,
+                    revision: Revision::next(),
+                },
+            )
+            .expect("mounted");
+    }
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+        arena_bytes: 4 << 20,
+        segments: CHARTS + 16,
+        runs: 2 * CHARTS + 16,
+        edits: 4 * CHARTS * usize::from(WIDE_SLOTS),
+        ids: 4 * CHARTS * usize::from(WIDE_SLOTS),
+    });
+    phases.frame(true, &mut delta);
+    delta.reset();
+    assert_eq!(
+        phases.range_stats().live as usize,
+        CHARTS * usize::from(WIDE_SLOTS)
+    );
+    let mut total = 0;
+    for round in 0..WARM + MEAS {
+        let leaf = plain(&mut phases, root);
+        black_box(phases.frame(false, &mut delta));
+        delta.reset();
+        let start = CpuReading::start();
+        phases.lease().unmount(leaf).expect("unmounted");
+        black_box(phases.frame(false, &mut delta));
+        let spent = CpuReading::end().since(start).thread_instructions;
+        delta.reset();
+        if round >= WARM {
+            total += spent;
+        }
+    }
+    assert_eq!(
+        phases.range_stats().live as usize,
+        CHARTS * usize::from(WIDE_SLOTS)
+    );
+    println!(
+        "[insn] core ranges unmount_beside_10k: {} instructions/frame (thread, {MEAS} frames)",
+        total / MEAS
+    );
 }

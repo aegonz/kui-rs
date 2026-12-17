@@ -617,7 +617,10 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
 /// per-source columns by 63 bytes: 127 bytes. The window's series range table
 /// (its ranges, plot rows, counters and the flag every frame tests) sits in the
 /// animations' box: 160 bytes more there, and no allocation until a chart
-/// writes.
+/// writes. Paint's series lookups add 120 bytes to it: the ranges and plots
+/// become slot lists (each with its vacant list), a node's chains are found
+/// from a list by node index and a plot from a list by row index, and paint's
+/// lookups are counted; still no allocation until a chart writes.
 #[test]
 fn a_default_window_is_made_with_a_pinned_room() {
     drop(Phases::new(Config::default(), || {}, ()));
@@ -630,13 +633,13 @@ fn a_default_window_is_made_with_a_pinned_room() {
     #[cfg(all(debug_assertions, not(any(feature = "mutants", feature = "counters"))))]
     assert_eq!(
         room,
-        (93, 3_073_599, 0),
+        (93, 3_073_719, 0),
         "Phases::new(Config::default()): allocations, bytes allocated, bytes freed"
     );
     #[cfg(all(debug_assertions, feature = "mutants", not(feature = "counters")))]
     assert_eq!(
         room,
-        (93, 3_188_295, 0),
+        (93, 3_188_415, 0),
         "Phases::new(Config::default()) under mutants: allocations, bytes allocated, bytes freed"
     );
     let _ = room;

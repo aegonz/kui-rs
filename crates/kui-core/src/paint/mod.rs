@@ -557,7 +557,7 @@ impl Scratch {
     pub(crate) fn push_given<R: GivenBounds>(&mut self, record: &R, bounds: [f32; 4], pad: f32) {
         const { assert!(R::SIZE % 16 == 0 && align_of::<R>() == 16) };
         let records: &[Block] = bytemuck::cast_slice(std::slice::from_ref(record));
-        let at = self.open_given(R::KIND, record.row(), bounds, pad, records.len(), 0);
+        let at = self.open_given(R::KIND, record.row(), bounds, pad, records.len(), 0, true);
         let end = at + records.len();
         self.blocks[at..end].copy_from_slice(records);
         self.len = end as u32;
@@ -586,7 +586,15 @@ impl Scratch {
             return;
         }
         let per = GlyphRec::SIZE / 16;
-        let at = self.open_given(KindId::Glyph, row.get(), bounds, pad, count * per, flags);
+        let at = self.open_given(
+            KindId::Glyph,
+            row.get(),
+            bounds,
+            pad,
+            count * per,
+            flags,
+            true,
+        );
         let mut written = 0;
         for (place, glyph) in self.blocks[at..at + count * per]
             .chunks_exact_mut(per)
@@ -603,13 +611,54 @@ impl Scratch {
         self.has_glyphs = true;
     }
 
+    /// Append one series draw: `draw` once per chunk, chunks 0 to
+    /// `chunks - 1`, as a run of its own within `bounds` grown by `pad`,
+    /// whose flags are `draw`'s run class ([`SeriesDrawRec::run_class`]).
+    /// A series never joins the open run: each is its own run (a damaged
+    /// frame can then trim one series to the chunks a rect meets), and a
+    /// line run never takes an area run's class, which would draw both in
+    /// the general pipeline.
+    pub(crate) fn push_series(
+        &mut self,
+        draw: &SeriesDrawRec,
+        chunks: u32,
+        bounds: [f32; 4],
+        pad: f32,
+    ) {
+        const { assert!(SeriesDrawRec::SIZE == 48 && align_of::<SeriesDrawRec>() == 16) };
+        if chunks == 0 {
+            return;
+        }
+        let per = SeriesDrawRec::SIZE / 16;
+        let blocks = chunks as usize * per;
+        let at = self.open_given(
+            KindId::SeriesDraw,
+            draw.row(),
+            bounds,
+            pad,
+            blocks,
+            draw.run_class(),
+            false,
+        );
+        for (chunk, place) in (0..chunks).zip(self.blocks[at..at + blocks].chunks_exact_mut(per)) {
+            let mut record = *draw;
+            record.chunk = chunk;
+            place.copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(&record)));
+        }
+        self.len = (at + blocks) as u32;
+    }
+
     /// Room for `blocks` more blocks of `kind`, whose extent paint gives,
     /// in `row`, drawing within `bounds` grown by `pad` (floored at
     /// [`AA_PAD_PX`], as the delta floors it, so a pad below the fringe or
-    /// NaN changes nothing the cutoff sees): the open run when it has the
-    /// kind and the row, its bounds and pad joined and its flags ANDed with
-    /// `flags` (the header's word 3), else a new run with `flags`. Returns
-    /// where the records go; `len` is left for the caller.
+    /// NaN changes nothing the cutoff sees): with `join`, the open run when
+    /// it has the kind and the row, its bounds and pad joined and its flags
+    /// ANDed with `flags` (the header's word 3); else a new run with
+    /// `flags`. Returns where the records go; `len` is left for the caller.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one private helper for the three run shapes"
+    )]
     fn open_given(
         &mut self,
         kind: KindId,
@@ -618,12 +667,14 @@ impl Scratch {
         pad: f32,
         blocks: usize,
         flags: u8,
+        join: bool,
     ) -> usize {
         let pad = pad.max(AA_PAD_PX);
-        let joins = matches!(
-            self.open,
-            Some(Open { kind: open, row: open_row, .. }) if open == kind && open_row == row
-        );
+        let joins = join
+            && matches!(
+                self.open,
+                Some(Open { kind: open, row: open_row, .. }) if open == kind && open_row == row
+            );
         let at = self.len as usize;
         let end = at + blocks + if joins { 0 } else { 2 };
         if end > self.blocks.len() {

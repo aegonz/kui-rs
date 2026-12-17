@@ -48,8 +48,15 @@ enum Item {
     /// verbs push theirs, with the class `flags` (`Run::SLIM`: no glyph
     /// from a colour face).
     Classed { x: f32, slot: u32, flags: u8 },
-    /// A series draw of range `range`, giving `bounds` grown by `pad`.
+    /// A series draw of range `range`, giving `bounds` grown by `pad`: a
+    /// line of one chunk.
     Series {
+        range: u32,
+        bounds: [f32; 4],
+        pad: f32,
+    },
+    /// [`Item::Series`] as an area of one chunk.
+    SeriesArea {
         range: u32,
         bounds: [f32; 4],
         pad: f32,
@@ -115,7 +122,11 @@ impl Body for Given {
                 }
                 Item::Series { range, bounds, pad } => {
                     let draw = SeriesDrawRec::line(range, 0, Paint::slot(1), 1.0, cx.row);
-                    cx.push_given(&draw, bounds, pad);
+                    cx.scratch.push_series(&draw, 1, bounds, pad);
+                }
+                Item::SeriesArea { range, bounds, pad } => {
+                    let draw = SeriesDrawRec::area(range, 0, Paint::slot(1), 0.0, cx.row);
+                    cx.scratch.push_series(&draw, 1, bounds, pad);
                 }
                 Item::Quad(rect) => cx.fill_rect(rect, Paint::slot(2)),
                 Item::QuadInGroup(rect) => {
@@ -521,8 +532,11 @@ fn a_series_draw_takes_the_given_bounds_path() {
     assert_eq!(draws[0].range, 9);
 }
 
+/// Each series draw is a run of its own, though the two share a row and
+/// a kind: a damaged frame can then trim one series to the chunks a rect
+/// meets. Each run keeps its own bounds and pad.
 #[test]
-fn series_draws_in_one_row_join_one_run() {
+fn each_series_draw_is_a_run_of_its_own() {
     let mut w = Window::new();
     let node = w.mount(
         RecordReserve::NONE.records(KindId::SeriesDraw, 2),
@@ -542,14 +556,55 @@ fn series_draws_in_one_row_join_one_run() {
     let runs = w.runs(node);
     assert_eq!(
         strip(&runs),
-        [(KindId::SeriesDraw, 2, [0.0, 0.0, 300.0, 140.0], 2.5)]
+        [
+            (KindId::SeriesDraw, 1, [10.0, 5.0, 300.0, 120.0], 2.5),
+            (KindId::SeriesDraw, 1, [0.0, 0.0, 200.0, 140.0], 1.0)
+        ]
     );
-    let draws = w
-        .delta
-        .run_records::<SeriesDrawRec>(&runs[0])
-        .expect("a series run");
-    let ranges: Vec<u32> = draws.iter().map(|draw| draw.range).collect();
+    let ranges: Vec<u32> = runs
+        .iter()
+        .flat_map(|run| {
+            w.delta
+                .run_records::<SeriesDrawRec>(run)
+                .expect("a series run")
+        })
+        .map(|draw| draw.range)
+        .collect();
     assert_eq!(ranges, [9, 10]);
+}
+
+/// A series run carries its records' run class, so the renderer draws a
+/// line run through the line pipeline and an area run through the area
+/// one: a line and an area in one row are two runs of two classes, never
+/// one run of the general class.
+#[test]
+fn a_line_series_and_an_area_series_are_two_runs_of_their_classes() {
+    let mut w = Window::new();
+    let bounds = [0.0, 0.0, 300.0, 120.0];
+    let node = w.mount(
+        RecordReserve::NONE.records(KindId::SeriesDraw, 2),
+        vec![
+            Item::Series {
+                range: 9,
+                bounds,
+                pad: 1.0,
+            },
+            Item::SeriesArea {
+                range: 10,
+                bounds,
+                pad: 1.0,
+            },
+        ],
+    );
+    let runs = w.runs(node);
+    let classes: Vec<(KindId, u8)> = runs.iter().map(|run| (run.kind, run.flags)).collect();
+    assert_eq!(
+        classes,
+        [
+            (KindId::SeriesDraw, Run::SERIES_LINE),
+            (KindId::SeriesDraw, Run::SERIES_AREA)
+        ]
+    );
 }
 
 /// Each run's kind, count, bounds and pad.

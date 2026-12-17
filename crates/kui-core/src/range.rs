@@ -17,9 +17,12 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kui_records::{FrameDelta, PropId, RANGE_MAX_POINTS, RangeId, RowIndex, RowKind, RowLocal};
+use kui_records::{
+    FrameDelta, Paint, PropId, RANGE_MAX_POINTS, RangeId, RowIndex, RowKind, RowLocal,
+};
 
-use crate::node::{NodeId, NodeRows, NodeTable};
+use crate::node::{NodeId, NodeRows};
+use crate::paint::Stroke;
 
 /// A revision of a series' points. Revisions come from one process-wide
 /// counter, so two buffers never share one.
@@ -105,6 +108,48 @@ impl PlotMap {
     }
 }
 
+/// A plot as Paint draws its series: the node's row that
+/// [`crate::phase::PropsCx::set_plot`] sets, and the plot's box, the map's
+/// [`PlotMap::rect`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Plot {
+    /// The node's row `row`, as `set_plot` takes it.
+    pub row: usize,
+    /// The plot's box, `[x0, y0, x1, y1]` in the node's units.
+    pub rect: [f32; 4],
+}
+
+/// An area series: filled between its points and `baseline`, in `fill`,
+/// with a line along the points on top or not (one record, one blend).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Area {
+    /// The y the fill reaches, in data units.
+    pub baseline: f32,
+    /// The fill's colour.
+    pub fill: Paint,
+    /// The line drawn along the points, over the fill.
+    pub line: Option<(Stroke, Paint)>,
+}
+
+impl Area {
+    /// A flat fill down (or up) to `baseline`, with no line.
+    #[must_use]
+    pub const fn new(baseline: f32, fill: Paint) -> Self {
+        Self {
+            baseline,
+            fill,
+            line: None,
+        }
+    }
+
+    /// The area with a line along its points in `stroke` and `paint`.
+    #[must_use]
+    pub const fn line(mut self, stroke: Stroke, paint: Paint) -> Self {
+        self.line = Some((stroke, paint));
+        self
+    }
+}
+
 /// Counters of the range table.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RangeStats {
@@ -123,6 +168,9 @@ pub struct RangeStats {
     /// Frames that looked at the table: zero in a window that never held a
     /// range or plot row, as a frame with none pays one flag test.
     pub flushes: u64,
+    /// Range lookups from Paint, one a series drawn: a window that draws
+    /// no series makes none.
+    pub paint_lookups: u64,
 }
 
 /// A rule a call broke.
@@ -151,8 +199,11 @@ pub(crate) struct Owner {
     pub(crate) in_band: bool,
 }
 
+/// No slot: the end of a node's chain, or a row with no plot.
+const NONE: u32 = u32::MAX;
+
 #[derive(Debug, Clone, Copy)]
-struct Plot {
+struct PlotEntry {
     owner: NodeId,
     row: PropId,
     base: [f32; 2],
@@ -160,6 +211,8 @@ struct Plot {
     written: RowLocal,
     /// [`RangeTable::fulls`] as of its last write.
     synced: u32,
+    /// The owner's next plot, or [`NONE`].
+    next: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,17 +226,86 @@ struct Entry {
     base: [f32; 2],
     /// [`RangeTable::fulls`] as of its last write.
     synced: u32,
+    /// The owner's next range, or [`NONE`].
+    next: u32,
     /// A debug build's checksum of the points last sent, to catch a
     /// revision reused for other points.
     #[cfg(debug_assertions)]
     checksum: u64,
 }
 
-/// Every live range and plot of a window.
+/// A node's first range and first plot, or [`NONE`].
+#[derive(Debug, Clone, Copy)]
+struct Heads {
+    entries: u32,
+    plots: u32,
+}
+
+const NO_HEADS: Heads = Heads {
+    entries: NONE,
+    plots: NONE,
+};
+
+/// Items at stable slots: a slot keeps its item until it is removed, and
+/// a removed slot is reused.
+#[derive(Debug)]
+struct Slots<T> {
+    items: Vec<Option<T>>,
+    vacant: Vec<u32>,
+    live: usize,
+}
+
+impl<T> Default for Slots<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            vacant: Vec::new(),
+            live: 0,
+        }
+    }
+}
+
+impl<T> Slots<T> {
+    fn insert(&mut self, item: T) -> u32 {
+        self.live += 1;
+        if let Some(at) = self.vacant.pop() {
+            self.items[at as usize] = Some(item);
+            at
+        } else {
+            self.items.push(Some(item));
+            (self.items.len() - 1) as u32
+        }
+    }
+
+    fn remove(&mut self, at: u32) -> T {
+        let item = self.items[at as usize].take().expect("a live slot");
+        self.vacant.push(at);
+        self.live -= 1;
+        item
+    }
+
+    fn get(&self, at: u32) -> &T {
+        self.items[at as usize].as_ref().expect("a live slot")
+    }
+
+    fn get_mut(&mut self, at: u32) -> &mut T {
+        self.items[at as usize].as_mut().expect("a live slot")
+    }
+}
+
+/// Every live range and plot of a window. Each node's ranges and plots
+/// are chained from its entry in a table by node index, and each plot is
+/// found by its row's index, so a call finds its range and plot row in a
+/// few steps whatever the window holds, and an unmount finds a node's in
+/// one.
 #[derive(Debug, Default)]
 pub(crate) struct RangeTable {
-    entries: Vec<Entry>,
-    plots: Vec<Plot>,
+    entries: Slots<Entry>,
+    plots: Slots<PlotEntry>,
+    /// By node index: the node's first range and plot.
+    heads: Vec<Heads>,
+    /// By row index: the plot's slot, or [`NONE`].
+    plot_at: Vec<u32>,
     /// Range indexes free for reuse, with the generation last used.
     free: Vec<RangeId>,
     /// The next index never used.
@@ -210,7 +332,7 @@ impl RangeTable {
     pub(crate) fn is_empty(&self) -> bool {
         debug_assert_eq!(
             self.occupied,
-            !(self.entries.is_empty() && self.plots.is_empty() && self.owed.is_empty()),
+            !(self.entries.live == 0 && self.plots.live == 0 && self.owed.is_empty()),
             "the occupied flag follows the lists"
         );
         !self.occupied
@@ -219,7 +341,7 @@ impl RangeTable {
     /// The counters, with the gauges read now.
     pub(crate) fn stats(&self) -> RangeStats {
         RangeStats {
-            live: self.entries.len() as u64,
+            live: self.entries.live as u64,
             ..self.stats
         }
     }
@@ -233,6 +355,92 @@ impl RangeTable {
         )]
         if cfg!(debug_assertions) {
             panic!("{node:?} breaks a series range rule: {misuse:?}");
+        }
+    }
+
+    fn heads(&self, node: NodeId) -> Heads {
+        self.heads
+            .get(node.index() as usize)
+            .copied()
+            .unwrap_or(NO_HEADS)
+    }
+
+    fn heads_mut(&mut self, node: NodeId) -> &mut Heads {
+        let i = node.index() as usize;
+        if i >= self.heads.len() {
+            self.heads.resize(i + 1, NO_HEADS);
+        }
+        &mut self.heads[i]
+    }
+
+    /// The slot of `owner`'s range `slot`.
+    fn find_entry(&self, owner: NodeId, slot: u8) -> Option<u32> {
+        let mut at = self.heads(owner).entries;
+        while at != NONE {
+            let entry = self.entries.get(at);
+            if entry.owner == owner && entry.slot == slot {
+                return Some(at);
+            }
+            at = entry.next;
+        }
+        None
+    }
+
+    /// The slot of the plot at `row`, whoever owns it.
+    fn find_plot(&self, row: PropId) -> Option<u32> {
+        let at = self
+            .plot_at
+            .get(row.index() as usize)
+            .copied()
+            .unwrap_or(NONE);
+        (at != NONE && self.plots.get(at).row == row).then_some(at)
+    }
+
+    /// Add `plot` to its owner's chain and to the row table.
+    fn add_plot(&mut self, plot: PlotEntry) {
+        let (owner, row) = (plot.owner, plot.row);
+        let at = self.plots.insert(PlotEntry {
+            next: self.heads(owner).plots,
+            ..plot
+        });
+        self.heads_mut(owner).plots = at;
+        self.occupied = true;
+        let i = row.index() as usize;
+        if i >= self.plot_at.len() {
+            self.plot_at.resize(i + 1, NONE);
+        }
+        self.plot_at[i] = at;
+    }
+
+    /// Take the plot at slot `at` off the row table, unless the row's
+    /// index already names a newer plot (a row id of a later generation,
+    /// set while an older plot under the same index was still kept).
+    fn unmap_plot(&mut self, row: PropId, at: u32) {
+        let i = row.index() as usize;
+        if self.plot_at[i] == at {
+            self.plot_at[i] = NONE;
+        }
+    }
+
+    /// Drop the plots of `owner` that `keep` refuses, from its chain and
+    /// the row table.
+    fn drop_plots(&mut self, owner: NodeId, keep: impl Fn(&PlotEntry) -> bool) {
+        let mut prev = NONE;
+        let mut at = self.heads(owner).plots;
+        while at != NONE {
+            let plot = *self.plots.get(at);
+            if keep(&plot) {
+                prev = at;
+            } else {
+                if prev == NONE {
+                    self.heads_mut(owner).plots = plot.next;
+                } else {
+                    self.plots.get_mut(prev).next = plot.next;
+                }
+                self.plots.remove(at);
+                self.unmap_plot(plot.row, at);
+            }
+            at = plot.next;
         }
     }
 
@@ -251,36 +459,33 @@ impl RangeTable {
     ) -> (RowLocal, bool) {
         let local = map.row(parent);
         let (fulls, synced) = (self.fulls, self.fulls.wrapping_add(u32::from(full)));
-        let changed = match self.plots.iter_mut().find(|plot| plot.row == row) {
-            Some(plot) if plot.owner == owner => {
+        let fresh = PlotEntry {
+            owner,
+            row,
+            base: map.base,
+            written: local,
+            synced,
+            next: NONE,
+        };
+        let changed = match self.find_plot(row) {
+            Some(at) if self.plots.get(at).owner == owner => {
+                let plot = self.plots.get_mut(at);
                 plot.base = map.base;
                 let changed = plot.synced != fulls || plot.written != local;
                 plot.written = local;
                 plot.synced = synced;
                 changed
             }
-            Some(plot) => {
+            Some(at) => {
                 // The row id was reused by another node: it is a new plot.
-                *plot = Plot {
-                    owner,
-                    row,
-                    base: map.base,
-                    written: local,
-                    synced,
-                };
+                let old = self.plots.get(at).owner;
+                self.drop_plots(old, |plot| plot.row != row);
+                self.add_plot(fresh);
                 true
             }
             None => {
-                self.plots
-                    .retain(|plot| plot.owner != owner || own.iter().any(|id| id == plot.row));
-                self.plots.push(Plot {
-                    owner,
-                    row,
-                    base: map.base,
-                    written: local,
-                    synced,
-                });
-                self.occupied = true;
+                self.drop_plots(owner, |plot| own.iter().any(|id| id == plot.row));
+                self.add_plot(fresh);
                 true
             }
         };
@@ -307,13 +512,13 @@ impl RangeTable {
             in_band,
         } = owner;
         let synced = self.fulls.wrapping_add(u32::from(full));
-        let Some(plot_entry) = self
-            .plots
-            .iter_mut()
-            .find(|entry| entry.row == plot && entry.owner == owner)
+        let Some(plot_at) = self
+            .find_plot(plot)
+            .filter(|&at| self.plots.get(at).owner == owner)
         else {
             return Err(Misuse::NoPlot);
         };
+        let plot_entry = self.plots.get_mut(plot_at);
         if plot_entry.synced != synced {
             // A full frame the node skipped left its plot row behind, and a
             // body that writes the row only on a full frame or a new map
@@ -330,13 +535,9 @@ impl RangeTable {
         if points.points.len() > RANGE_MAX_POINTS as usize {
             return Err(Misuse::TooLong);
         }
-        let at = match self
-            .entries
-            .iter()
-            .position(|entry| entry.owner == owner && entry.slot == slot)
-        {
+        let at = match self.find_entry(owner, slot) {
             Some(at) => {
-                let entry = self.entries[at];
+                let entry = *self.entries.get(at);
                 let moved = entry.plot != plot;
                 if moved && own.iter().any(|id| id == entry.plot) {
                     return Err(Misuse::OtherPlot);
@@ -360,7 +561,7 @@ impl RangeTable {
             }
             None => {
                 let id = self.make_id();
-                self.entries.push(Entry {
+                let at = self.entries.insert(Entry {
                     owner,
                     slot,
                     id,
@@ -368,11 +569,13 @@ impl RangeTable {
                     revision: points.revision,
                     base: points.base,
                     synced: self.fulls,
+                    next: self.heads(owner).entries,
                     #[cfg(debug_assertions)]
                     checksum: 0,
                 });
+                self.heads_mut(owner).entries = at;
                 self.occupied = true;
-                self.entries.len() - 1
+                at
             }
         };
         debug_assert!(
@@ -382,7 +585,7 @@ impl RangeTable {
                 .all(|w| w[1][0] >= w[0][0] || w[0][0].is_nan() || w[1][0].is_nan()),
             "{owner:?} sends series points whose x goes backwards"
         );
-        let entry = &mut self.entries[at];
+        let entry = self.entries.get_mut(at);
         delta
             .write_range(entry.id, plot, base_y, points.points, in_band)
             .expect("a count within RANGE_MAX_POINTS");
@@ -403,13 +606,10 @@ impl RangeTable {
     /// is written with no points, and its revision forgotten, so the next
     /// call that keeps the rules writes it whole.
     pub(crate) fn blank(&mut self, delta: &mut FrameDelta, owner: Owner, slot: u8) {
-        let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.owner == owner.node && entry.slot == slot)
-        else {
+        let Some(at) = self.find_entry(owner.node, slot) else {
             return;
         };
+        let entry = self.entries.get_mut(at);
         if entry.revision == Revision::NONE {
             return;
         }
@@ -418,6 +618,42 @@ impl RangeTable {
             .expect("no points fit");
         entry.revision = Revision::NONE;
         self.stats.writes += 1;
+    }
+
+    /// The id of `owner`'s range `slot`, for a series Paint draws under
+    /// the plot row `plot`: made now when Props has not made it yet (a
+    /// chart's first frame paints before its Props), with no points, so it
+    /// draws nothing until [`Self::set_points`] writes it. `counted`: not a
+    /// test's re-check.
+    pub(crate) fn paint_id(
+        &mut self,
+        owner: NodeId,
+        slot: u8,
+        plot: PropId,
+        counted: bool,
+    ) -> RangeId {
+        if counted {
+            self.stats.paint_lookups += 1;
+        }
+        if let Some(at) = self.find_entry(owner, slot) {
+            return self.entries.get(at).id;
+        }
+        let id = self.make_id();
+        let at = self.entries.insert(Entry {
+            owner,
+            slot,
+            id,
+            plot,
+            revision: Revision::NONE,
+            base: [f32::NAN; 2],
+            synced: self.fulls,
+            next: self.heads(owner).entries,
+            #[cfg(debug_assertions)]
+            checksum: 0,
+        });
+        self.heads_mut(owner).entries = at;
+        self.occupied = true;
+        id
     }
 
     /// A range id never live before: a freed index at its next generation,
@@ -434,29 +670,50 @@ impl RangeTable {
         RangeId::new(index, 1).expect("fewer than 2^24 live ranges")
     }
 
-    /// The ranges and plots of nodes no longer in `table`: their ranges'
+    /// Forget the ranges and plots chained at `node`'s index: its ranges'
     /// frees are owed to the next delta, their indexes freed.
-    pub(crate) fn unmounted(&mut self, table: &NodeTable) {
-        let mut i = 0;
-        while i < self.entries.len() {
-            if table.contains(self.entries[i].owner) {
-                i += 1;
-            } else {
-                let entry = self.entries.swap_remove(i);
-                self.owed.push(entry.id);
-                self.free.push(entry.id);
-            }
+    fn forget(&mut self, node: NodeId) {
+        let Some(heads) = self.heads.get_mut(node.index() as usize) else {
+            return;
+        };
+        let Heads { entries, plots } = std::mem::replace(heads, NO_HEADS);
+        let mut at = entries;
+        while at != NONE {
+            let entry = self.entries.remove(at);
+            debug_assert_eq!(entry.owner.index(), node.index());
+            self.owed.push(entry.id);
+            self.free.push(entry.id);
+            at = entry.next;
         }
-        self.plots.retain(|plot| table.contains(plot.owner));
-        self.occupied = !(self.entries.is_empty() && self.plots.is_empty() && self.owed.is_empty());
+        let mut at = plots;
+        while at != NONE {
+            let plot = self.plots.remove(at);
+            debug_assert_eq!(plot.owner.index(), node.index());
+            self.unmap_plot(plot.row, at);
+            at = plot.next;
+        }
+    }
+
+    /// The ranges and plots of the nodes in `gone`, just unmounted: their
+    /// ranges' frees are owed to the next delta, their indexes freed. One
+    /// load for each node with none.
+    pub(crate) fn unmounted(&mut self, gone: &[NodeId]) {
+        for &node in gone {
+            self.forget(node);
+        }
+        self.occupied = !(self.entries.live == 0 && self.plots.live == 0 && self.owed.is_empty());
     }
 
     /// Write the owed frees into `delta`; returns whether it wrote any. A
     /// full frame drops every range on the drawing thread, so they are only
     /// forgotten then, and what it did not write falls behind
-    /// ([`Self::fulls`]).
+    /// ([`Self::fulls`]). Called on every frame while the table holds
+    /// anything, it also takes the delta's range room
+    /// ([`FrameDelta::take_range_room`]: one compare once taken), so a
+    /// delta of a frame that writes no range can still fold a later one's.
     pub(crate) fn flush(&mut self, delta: &mut FrameDelta, full: bool) -> bool {
         self.stats.flushes += 1;
+        delta.take_range_room();
         if full {
             self.fulls = self.fulls.wrapping_add(1);
         }
@@ -467,7 +724,7 @@ impl RangeTable {
             }
         }
         self.owed.clear();
-        self.occupied = !(self.entries.is_empty() && self.plots.is_empty());
+        self.occupied = !(self.entries.live == 0 && self.plots.live == 0);
         wrote
     }
 }

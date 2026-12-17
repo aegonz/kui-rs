@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use kui_records::{
     AA_PAD_PX, EmitterRec, FrameDelta, GivenBounds, GlyphRec, GradientAngle, LineRec, Paint,
-    PropId, QuadRadii, QuadRec, RowIndex, Run, SNAP_PAD_PX, SlotRef, flags,
+    PropId, QuadRadii, QuadRec, RowIndex, Run, SNAP_PAD_PX, SeriesDrawRec, SlotRef, flags,
 };
 use kui_text::{GlyphPlace, StyleId, TextDecoration, TextOverflow};
 use kui_types::{Align, Align2, CheckedBar};
@@ -32,7 +32,7 @@ use crate::node::{
 use crate::numeric::{MAX_NUM_BYTES, Num};
 use crate::paint::slots::LocalSlots;
 use crate::paint::{Border, Scratch, Shadow, Stroke};
-use crate::range::{Misuse, Owner, PlotMap, Points, RangeStats};
+use crate::range::{Area, Misuse, Owner, Plot, PlotMap, Points, RangeStats, RangeTable};
 use crate::slots::At;
 use crate::time::FrameInstant;
 use crate::visits::Visits;
@@ -2030,7 +2030,15 @@ pub struct PaintCx<'a> {
     /// The window's text engine, glyph slot cache and format scratch, bundled
     /// behind one pointer so non-text Paints pay nothing for it.
     pub(crate) text: Option<&'a mut WindowText>,
+    /// The window's series ranges: looked up only when the node draws a
+    /// series ([`Self::series_line`], [`Self::series_area`]).
+    pub(crate) ranges: &'a mut RangeTable,
 }
+
+/// A series run's bounds: everywhere. Paint does not run when the data
+/// changes, so an extent taken here would go stale; the plot row's clip
+/// box is the true extent, and damage and layering cut to it.
+const SERIES_BOUNDS: [f32; 4] = [-1e30, -1e30, 1e30, 1e30];
 
 impl PaintCx<'_> {
     update!();
@@ -2431,6 +2439,71 @@ impl PaintCx<'_> {
             R::KIND
         );
         self.scratch.push_given(record, bounds, pad);
+    }
+
+    /// Draw the node's series range `slot` as a line along its points,
+    /// inside `plot` and mapped by it, with `stroke` (its width in points;
+    /// its cap and snap do not apply) and `paint`. The points come from
+    /// Props ([`PropsCx::set_points`] with the same `slot`, under the plot's
+    /// row); until Props writes them the series draws nothing. The series
+    /// is one run of its own: one record per 16 device-pixel columns of the
+    /// plot's box, re-recorded only when the box, the scale or the style
+    /// changes, never when the data does.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, when the node has no row `plot.row`. A release
+    /// build draws nothing and counts it ([`RangeStats::misuse`]).
+    pub fn series_line(&mut self, plot: Plot, slot: u8, stroke: Stroke, paint: Paint) {
+        let Some((range, row, chunks)) = self.series_at(plot, slot) else {
+            return;
+        };
+        let draw = SeriesDrawRec::line(range, 0, paint, stroke.width * self.scale, row)
+            .with_dash(stroke.dash.id());
+        self.scratch
+            .push_series(&draw, chunks, SERIES_BOUNDS, draw.width * 0.5);
+    }
+
+    /// Draw the node's series range `slot` as an area: filled between its
+    /// points and `area`'s baseline, with its line on top when it has one,
+    /// in one record and one blend. Otherwise as [`Self::series_line`].
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, when the node has no row `plot.row`. A release
+    /// build draws nothing and counts it ([`RangeStats::misuse`]).
+    pub fn series_area(&mut self, plot: Plot, slot: u8, area: Area) {
+        let Some((range, row, chunks)) = self.series_at(plot, slot) else {
+            return;
+        };
+        let mut draw = SeriesDrawRec::area(range, 0, area.fill, area.baseline, row);
+        if let Some((stroke, paint)) = area.line {
+            draw = draw.with_line(paint, stroke.width * self.scale);
+        }
+        self.scratch
+            .push_series(&draw, chunks, SERIES_BOUNDS, draw.width * 0.5);
+    }
+
+    /// A series' range index, plot row and chunk count: `ceil((w + 1) /
+    /// 16)` for a box `w` device pixels wide (its first column is the
+    /// floor of its left edge, so a fractional box reaches one column
+    /// more). `None` when the node has no such row (counted) or the box
+    /// is empty.
+    fn series_at(&mut self, plot: Plot, slot: u8) -> Option<(u32, RowIndex, u32)> {
+        let Some(id) = self.row(plot.row) else {
+            if !self.recheck {
+                self.ranges.misuse(self.node, Misuse::NoRow);
+            }
+            return None;
+        };
+        let width = (plot.rect[2] - plot.rect[0]) * self.scale;
+        if !(width > 0.0 && width.is_finite()) {
+            return None;
+        }
+        let chunks = ((width + 1.0) / 16.0).ceil() as u32;
+        let range = self.ranges.paint_id(self.node, slot, id, !self.recheck);
+        let row = RowIndex::new(id.index()).expect("row indices are below 2^24");
+        Some((range.index(), row, chunks))
     }
 
     /// Draw a line from `a` to `b` (local points), `width` points wide.
