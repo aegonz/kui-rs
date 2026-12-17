@@ -135,6 +135,7 @@ fn passes_and_covers(run: Run, plant: impl FnOnce(&mut Phases)) {
         incremental::check_with(&run, plant).unwrap_or_else(|failure| panic!("{failure}"));
     println!("{summary:?}");
     assert_eq!(summary.ops, run.ops);
+    assert!(summary.clock_moved, "the root's Builds read one clock only");
     for kind in [
         "mount",
         "unmount",

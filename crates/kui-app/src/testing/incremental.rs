@@ -4804,9 +4804,21 @@ struct Report {
 /// parent's children ([`rules::keyed`]) it keeps in a list of (key, props,
 /// spec), and names them through `BuildCx::children_of` after each op that
 /// changes the list or a props.
+///
+/// Its first Build stamps the clock it reads (`BuildCx::dispatched_at`,
+/// `BuildCx::covered_epoch`), as a toast host starts a clock: the stamp
+/// stays in the body, which nothing projects, and no op it applies may
+/// depend on it, so a fresh window built from the model at another time
+/// names the same tree (the fresh comparison holds it). The harness's
+/// steps move its clock on by a refresh, so a later Build reads a later
+/// value than the stamp ([`Summary::clock_moved`]).
 #[derive(Default)]
 struct Root {
     world: Option<StateId<World>>,
+    /// The clock and covered epoch its first Build read.
+    stamp: Option<(std::time::Instant, u32)>,
+    /// A later Build read a later clock than the stamp.
+    later: bool,
     /// The last step whose ops it applied.
     applied: u64,
     ids: Vec<Option<NodeId>>,
@@ -5236,6 +5248,9 @@ impl Body for Root {
         let Some(world) = self.world else {
             return;
         };
+        let (now, epoch) = (cx.dispatched_at(), cx.covered_epoch());
+        let (first, _) = *self.stamp.get_or_insert((now, epoch));
+        self.later |= now > first;
         let (step, ops) = rd.local(&rd.state(world).ops);
         if *step == self.applied {
             return;
@@ -6032,6 +6047,9 @@ pub struct Summary {
     pub positioned_steps: u64,
     /// What the pop-ups covered ([`Run::portals`]).
     pub portals: portals::Cover,
+    /// The live root's Builds read a later clock than its stamp: the stamp
+    /// stayed in its body while the clock it could have leaked moved.
+    pub clock_moved: bool,
 }
 
 impl Summary {
@@ -6398,6 +6416,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
     summary.returns = reference.returns;
     summary.text_repaints = reference.text_repaints;
     summary.portals = reference.pops.cover();
+    summary.clock_moved = live.root().later;
     Ok(summary)
 }
 

@@ -327,7 +327,7 @@ impl Body for Pad {
     }
 }
 
-const DELTA: DeltaCapacity = DeltaCapacity {
+pub(super) const DELTA: DeltaCapacity = DeltaCapacity {
     arena_bytes: 4 << 10,
     segments: 8,
     runs: 8,

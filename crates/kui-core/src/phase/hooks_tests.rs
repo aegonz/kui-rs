@@ -2,15 +2,18 @@
 //! a toast host): the user's last press and wheel ([`Lease::last_input`]),
 //! whether an `Enter` came from the pointer's own input
 //! ([`EventCx::hover_by_move`]), a window's one value of a type
-//! ([`Lease::window_state`]), and a Build's call at the next dispatch
-//! ([`BuildCx::hear_next`]). The room a pop-up may use and the call that
+//! ([`Lease::window_state`]), a Build's call at the next dispatch
+//! ([`BuildCx::hear_next`]), the clock a Build reads
+//! ([`BuildCx::dispatched_at`], [`BuildCx::covered_epoch`]) and whether a
+//! handler's window is covered ([`EventCx::covered`]). The room a pop-up
+//! may use and the call that
 //! waits for the modal pop-ups to close are tested with the pop-ups
 //! (`popup_tests`).
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, Win, down, mv, stamp, up, wheel};
+use super::dispatch_tests::{As, DELTA, HANDLES, PLAIN, Pad, Win, down, mv, stamp, up, wheel};
 use super::focus_tests::text;
 use super::*;
 use crate::input::{BlurCause, Command, Input, Key, Modifiers, Pass, Text, TextInput};
@@ -588,4 +591,187 @@ fn a_build_sets_the_window_value() {
     mount_at(&mut w, [0.0, 0.0], NodeFlags::NONE, HostBody);
     w.frame();
     assert_eq!(w.phases.lease().window_state::<Host>(), Some(&Host(7)));
+}
+
+/// What a [`Stamper`]'s Builds read: the dispatch's clock and the covered
+/// epoch, one pair a Build.
+type Stamps = Arc<Mutex<Vec<(Instant, u32)>>>;
+
+/// A node whose Build keeps the clock it reads ([`BuildCx::dispatched_at`])
+/// with the covered epoch, and reads its constraints, so the frame that
+/// first commits it builds it twice; while `spin` is above 0, each Build
+/// under constraints marks its Build again, for the next frame. Its call
+/// ([`Event::Deadline`], when `asks`) logs whether the window is covered
+/// then.
+struct Stamper {
+    stamps: Stamps,
+    spin: u8,
+    asks: bool,
+    log: Lines,
+}
+
+impl Body for Stamper {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let committed = cx.constraints().is_some();
+        let read = (cx.dispatched_at(), cx.covered_epoch());
+        self.stamps.lock().unwrap().push(read);
+        // Marked from its last Build in the frame, so the mark waits for
+        // the next one.
+        if self.spin > 0 && committed {
+            self.spin -= 1;
+            let node = cx.node();
+            cx.dirty(node, LaneBits::from_bits(1 << BUILD));
+        }
+        if self.asks {
+            assert!(cx.hear_next(), "the list has room");
+        }
+    }
+
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(10.0, 10.0)
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        let Event::Deadline { .. } = event else {
+            return Handled::No;
+        };
+        let covered = if cx.covered() { "covered" } else { "shown" };
+        self.log.lock().unwrap().push(format!("heard {covered}"));
+        Handled::Yes
+    }
+}
+
+/// Mount a [`Stamper`]; returns it with what its Builds read.
+fn stamper(w: &mut Win, spin: u8, asks: bool) -> (NodeId, Stamps) {
+    let stamps = Stamps::default();
+    let body = Stamper {
+        stamps: Arc::clone(&stamps),
+        spin,
+        asks,
+        log: Arc::clone(&w.log),
+    };
+    (mount_at(w, [0.0, 0.0], NodeFlags::NONE, body), stamps)
+}
+
+fn drain(stamps: &Stamps) -> Vec<(Instant, u32)> {
+    std::mem::take(&mut *stamps.lock().unwrap())
+}
+
+/// Before any dispatch a Build reads the real clock read when the window's
+/// painter was made (a frame with no dispatch before it); both Builds of
+/// the frame that first commits the node read that one value.
+#[test]
+fn a_build_before_any_dispatch_reads_the_windows_making() {
+    let before = Instant::now();
+    let mut w = Win::new();
+    let (_, stamps) = stamper(&mut w, 0, false);
+    w.frame();
+    let reads = drain(&stamps);
+    assert_eq!(reads.len(), 2, "built again once Measure committed it");
+    assert_eq!(reads[0], reads[1], "one value a frame");
+    let (made, epoch) = reads[0];
+    assert!(
+        before <= made && made <= w.now,
+        "the clock at the painter's making, before the rig's own"
+    );
+    assert_eq!(epoch, w.phases.covered_epoch());
+}
+
+/// A Build reads the last dispatch's sample: a dispatch with nothing
+/// pending renews it, a re-test does not, and a sampled frame's own time
+/// is not it. Every Build of a frame reads one value.
+#[test]
+fn a_build_reads_the_last_dispatchs_clock() {
+    let mut w = Win::new();
+    let (node, stamps) = stamper(&mut w, 0, false);
+    let at = w.now + Duration::from_millis(16);
+    w.now = at;
+    assert!(w.send(&[]).is_empty(), "nothing pending");
+    w.frame();
+    let epoch = w.phases.covered_epoch();
+    assert_eq!(
+        drain(&stamps),
+        [(at, epoch), (at, epoch)],
+        "built twice in its first frame, both from the idle dispatch"
+    );
+
+    w.phases.rehover(at + Duration::from_millis(5));
+    w.phases
+        .lease()
+        .dirty(node, LaneBits::from_bits(1 << BUILD));
+    w.frame();
+    assert_eq!(drain(&stamps), [(at, epoch)], "a re-test renews nothing");
+
+    let later = at + Duration::from_millis(33);
+    w.now = later;
+    w.send(&[mv(5.0, 5.0)]);
+    w.phases
+        .lease()
+        .dirty(node, LaneBits::from_bits(1 << BUILD));
+    let sampled = later + Duration::from_millis(16);
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    w.phases.frame_sampled(false, sampled, &mut delta);
+    assert_eq!(
+        drain(&stamps),
+        [(later, epoch)],
+        "the dispatch's, not the sample's"
+    );
+}
+
+/// Reading the clock marks nothing: later dispatches build nothing and
+/// leave nothing owed, and the Build's read list holds no edge. A Build
+/// marked again for the next frame reads the dispatch before that frame.
+#[test]
+fn the_clock_is_a_snapshot_with_no_mark() {
+    let mut w = Win::new();
+    // A Build that marks itself waits for the next frame (F-153), where a
+    // strict debug build stops: that wait is what this test reads. A later
+    // frame reading a later dispatch under strict writes is the test
+    // above's.
+    w.phases.config.strict_phase_writes = false;
+    let (node, stamps) = stamper(&mut w, 1, false);
+    let first = w.now + Duration::from_millis(16);
+    w.now = first;
+    w.send(&[]);
+    w.frame();
+    let epoch = w.phases.covered_epoch();
+    assert_eq!(drain(&stamps), [(first, epoch), (first, epoch)]);
+    assert!(w.phases.wants_frame(), "the spin marked the next frame");
+    let second = first + Duration::from_millis(16);
+    w.now = second;
+    w.send(&[]);
+    w.frame();
+    assert_eq!(drain(&stamps), [(second, epoch)]);
+    assert_eq!(w.phases.reads(node, BUILD).count(), 0, "no read edge");
+    for k in 1..=4_u64 {
+        w.now = second + Duration::from_secs(k);
+        w.send(&[]);
+        assert!(!w.phases.wants_frame(), "time passing owes no frame");
+        w.frame();
+        assert!(drain(&stamps).is_empty(), "and builds nothing");
+    }
+}
+
+/// The covered epoch a Build reads is the window's at its frame; a call
+/// delivered under a cover hears it covered ([`EventCx::covered`]), and
+/// one delivered after the show hears it shown.
+#[test]
+fn a_build_reads_the_covered_epoch_and_a_handler_whether_it_is_covered() {
+    let mut w = Win::new();
+    let (node, stamps) = stamper(&mut w, 0, true);
+    w.send(&[]);
+    w.frame();
+    let shown = w.phases.covered_epoch();
+    assert_eq!(drain(&stamps), [(w.now, shown), (w.now, shown)]);
+    w.phases.set_occluded(true);
+    assert_eq!(w.send(&[]), ["heard covered"]);
+    let covered = w.phases.covered_epoch();
+    assert_ne!(covered, shown, "a cover counts");
+    w.phases
+        .lease()
+        .dirty(node, LaneBits::from_bits(1 << BUILD));
+    w.frame();
+    assert_eq!(drain(&stamps), [(w.now, covered)], "the cover's epoch");
+    w.phases.set_occluded(false);
+    assert_eq!(w.send(&[]), ["heard shown"]);
 }

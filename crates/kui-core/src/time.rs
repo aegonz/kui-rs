@@ -111,11 +111,17 @@ const FAR: Duration = Duration::from_nanos(NO_WAKE as u64);
 /// sample before it), and the frame's sample. A frame with no sample time
 /// keeps the last sampled frame's (the base before any). Only a wake makes
 /// nanoseconds of it, once per sample: a frame with no wake pending
-/// converts nothing.
+/// converts nothing. It also keeps the last dispatch's clock sample, which
+/// a Build reads ([`crate::phase::BuildCx::dispatched_at`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PaintTime {
     pub(crate) base: Instant,
     pub(crate) sample: Instant,
+    /// The clock sample of the last dispatch (`Phases::dispatch` stores it
+    /// first, a dispatch with nothing pending too): the base before any.
+    /// No dispatch runs inside a frame, so a frame's Builds all read one
+    /// value.
+    pub(crate) dispatched: Instant,
     /// The last sample made into nanoseconds, and its nanoseconds.
     made: (Instant, i64),
     /// UTC nanoseconds at this sampled frame's sample, derived from the
@@ -130,11 +136,12 @@ pub(crate) struct PaintTime {
 }
 
 impl PaintTime {
-    /// The base is `base`, and the sample too.
+    /// The base is `base`, and the sample and the dispatch's too.
     pub(crate) const fn new(base: Instant) -> Self {
         Self {
             base,
             sample: base,
+            dispatched: base,
             made: (base, 0),
             wall_ns: None,
             zone_epoch: 0,
