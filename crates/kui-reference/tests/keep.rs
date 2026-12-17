@@ -3,6 +3,10 @@
 //! nothing, read or written, in a run that keeps no session
 //! (`KUI_SESSION=off`). Each launch is a headless window over a scratch
 //! data folder; the run's exit flush is `kui::persist::flush_all`.
+//!
+//! A read-only store's test lives in `keep_read_only.rs`, its own binary:
+//! a change to a read-only store marks the whole process, and every later
+//! `flush_all` here would report it.
 
 mod common;
 
@@ -199,6 +203,17 @@ fn a_run_that_keeps_no_session_starts_clean_and_writes_nothing() {
         !fresh.0.exists(),
         "a run with no session made its data folder {}",
         fresh.0.display()
+    );
+}
+
+#[test]
+fn the_store_opens_with_a_session_and_a_folder() {
+    let folder = Folder::new("opens");
+    assert!(!Keep::open_in(LastLaunch::Restored, None).is_open());
+    assert!(!Keep::open_in(LastLaunch::Off, Some(&folder.0)).is_open());
+    assert!(
+        Keep::open_in(LastLaunch::DiedRestoring, Some(&folder.0)).is_open(),
+        "a launch that died restoring the window keeps the app's store"
     );
 }
 

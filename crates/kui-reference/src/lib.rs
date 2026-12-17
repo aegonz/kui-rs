@@ -23,6 +23,8 @@
 //! and the two fields' text. The submissions start over at each launch.
 //! A run that keeps no session (`KUI_SESSION=off`, as measuring runs set)
 //! keeps none of these either: it opens at the defaults and writes nothing.
+//! They are written as the window closes, so a crash or a force quit loses
+//! that run's changes.
 //!
 //! [`monitor`] is a second screen: a system-monitor dashboard whose tile kinds
 //! switch tiers as the window resizes (`cargo run -p kui-reference --example
@@ -157,13 +159,25 @@ impl Keep {
         Self::open_in(cx.last_launch(), cx.identity().data_dir())
     }
 
-    /// The store in `dir`, unless the run keeps no session (`last` is
-    /// [`LastLaunch::Off`]: `KUI_SESSION=off`, a session of `None`, or no
-    /// data folder) or there is no `dir`. A run that restores no window
-    /// restores none of the app's state either, so a measuring run opens
-    /// the same screen every time and writes nothing. A store that cannot
-    /// open (another instance of the app holds it, or the folder cannot be
-    /// made) keeps nothing this run.
+    /// The store in `dir`, unless the run keeps no session or there is no
+    /// `dir`. A run that restores no window restores none of the app's
+    /// state either, so a measuring run opens the same screen every time
+    /// and writes nothing.
+    ///
+    /// - `last` is [`LastLaunch::Off`] when the run keeps no session:
+    ///   kui-app's `session` feature is off, the window's session is
+    ///   `None`, `KUI_SESSION=off`, the app has no data folder, or the
+    ///   window's session could not be read. The last one also leaves this
+    ///   store closed for the run, though it is a file of its own.
+    /// - After a launch that died restoring the window
+    ///   ([`LastLaunch::DiedRestoring`]), the store still opens: what it
+    ///   holds is a count and two texts that are cut to the fields.
+    /// - Another instance of the app holds the folder: the store opens
+    ///   read-only, this run starts from what that instance last saved,
+    ///   and keeps nothing ([`Self::keep`]). A file a newer build wrote
+    ///   opens read-only too, at the defaults, and is left as it is.
+    /// - A store that cannot open (its folder cannot be made, or this
+    ///   process has it open) keeps nothing this run.
     #[must_use]
     pub fn open_in(last: LastLaunch, dir: Option<&Path>) -> Self {
         let store = match (last, dir) {
@@ -189,10 +203,14 @@ impl Keep {
             .map_or_else(Kept::default, |store| store.read(Kept::clone))
     }
 
-    /// Keep `kept`, with a store open: its save thread writes it, and the
-    /// run's exit flush makes it durable.
+    /// Keep `kept`, with a store open that this run may write: its save
+    /// thread writes it, and the run's exit flush makes it durable. A
+    /// read-only store (another instance, or a newer build's file) takes
+    /// nothing, so its run's exit flush has nothing to refuse.
     pub fn keep(&self, kept: Kept) {
-        if let Some(store) = &self.store {
+        if let Some(store) = &self.store
+            && !store.is_read_only()
+        {
             store.set(kept);
         }
     }
@@ -314,7 +332,8 @@ impl Reference {
 
     /// [`Self::new`], starting from what `keep` kept (the counter and the
     /// fields' text, each field's cut to [`FIELD_CAPACITY`] bytes) and
-    /// keeping them again as the window closes. With no store open it is
+    /// keeping them again as the window closes: the fields' text as shown,
+    /// an open input-method composition included. With no store open it is
     /// [`Self::new`]: the defaults, and nothing kept.
     #[must_use]
     pub fn keeping(cx: &mut Setup<'_, '_>, keep: &Arc<Keep>) -> Self {
