@@ -60,9 +60,10 @@ pub(crate) mod kinds {
     pub(crate) const SLOT_ROW: NodeKind = table(3);
     pub(crate) const HOVER: NodeKind = table(4);
     pub(crate) const SELECTION: NodeKind = table(5);
+    pub(crate) const TOTALS: NodeKind = table(6);
 
     /// Every kind kui-table numbers.
-    pub(crate) const ALL: &[NodeKind] = &[TABLE, HEAD, ROWS, SLOT_ROW, HOVER, SELECTION];
+    pub(crate) const ALL: &[NodeKind] = &[TABLE, HEAD, ROWS, SLOT_ROW, HOVER, SELECTION, TOTALS];
     const _: () = assert!(distinct(ALL), "two table kinds share a number");
     const _: () = assert!(
         within(ALL, CatalogId::TABLE, 0, 0xFF),
@@ -75,18 +76,18 @@ pub use fed::{FedParts, FedSource};
 /// publication message, and the order [`Table::on_sort`] asks for and
 /// [`TableState::set_sort`] names, so a table needs no direct dependency
 /// on kui-data (or the facade's `data` feature) to use them.
-pub use kui_data::{Dir, PubMsg, SortSpec};
+pub use kui_data::{Dir, MAX_TOTALS, PubMsg, SortSpec};
 pub use kui_widgets::Tone;
 pub use kui_widgets::list::{ListPos, Window};
 pub use select::{Selected, Selection};
 pub use state::{
     By, Cell, CellFn, Col, Cursor, InkFn, Level, MAX_SLOTS, NO_KEY, Nav, NavKeys, NavOutcome,
     Picked, Pivot, PivotSide, RowAct, RowAction, RowHit, RowInk, RowKey, RowsChange, Shown, Slot,
-    SlotLook, Source, TABLE_WINDOW, TableAction, TableState, TextsFn,
+    SlotLook, Source, TABLE_WINDOW, TableAction, TableState, TextsFn, Totals, TotalsFn,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use table::{HoverBody, SelectionBody};
-pub use table::{RowsBody, SlotRowBody, Table, TableBody, TableHeadBody};
+pub use table::{RowsBody, SlotRowBody, Table, TableBody, TableHeadBody, TotalsBody};
 pub use tracks::MAX_COLS;
 
 /// Test-only knobs. Not API.

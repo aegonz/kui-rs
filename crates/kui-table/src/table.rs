@@ -1,5 +1,6 @@
 //! [`Table`] and its six-node painted tree: `Table` -> `Head` + `Scroll` ->
-//! `Rows` -> `Selection` + `Hover` + `SlotRow × n`.
+//! `Rows` -> `Selection` + `Hover` + `SlotRow × n`, and with
+//! [`Table::totals`] a `Totals` row after the `Scroll`.
 
 use std::cell::{Cell as StdCell, RefCell};
 use std::fmt;
@@ -30,7 +31,7 @@ use crate::kinds;
 use crate::state::{
     By, Cell, CellFn, Col, Cursor, FREE, Gesture, InkFn, Level, NO_KEY, Nav, NavKeys, NavOutcome,
     Picked, RowAct, RowAction, RowHit, RowKey, SlotRect, Source, TableAction, TableScroll,
-    TableState, TextsFn, pos_y,
+    TableState, TextsFn, Totals, pos_y,
 };
 use crate::tokens::{Role, role_token};
 use crate::tracks::{
@@ -66,6 +67,7 @@ pub struct Table<S, R, OnPick = (), OnAct = (), OnRowAct = (), OnSort = (), OnSe
     on_sort: OnSort,
     on_select: OnSelect,
     resizable: bool,
+    totals: Option<Totals>,
 }
 
 impl<S, R, P: Copy, A: Copy, RA: Copy, SO: Copy, SE: Copy> Clone for Table<S, R, P, A, RA, SO, SE> {
@@ -101,6 +103,7 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq, SO: PartialEq, SE: Partial
             && self.on_action == other.on_action
             && self.on_sort == other.on_sort
             && self.resizable == other.resizable
+            && self.totals == other.totals
     }
 }
 
@@ -120,6 +123,7 @@ impl<S, R, P, A, RA, SO, SE> fmt::Debug for Table<S, R, P, A, RA, SO, SE> {
             .field("enter", &self.enter)
             .field("head_height", &self.head_height)
             .field("resizable", &self.resizable)
+            .field("totals", &self.totals)
             .finish_non_exhaustive()
     }
 }
@@ -177,6 +181,7 @@ impl<S, R> Table<S, R> {
             on_sort: (),
             on_select: (),
             resizable: false,
+            totals: None,
         }
     }
 }
@@ -357,6 +362,7 @@ impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
             on_sort: self.on_sort,
             on_select: self.on_select,
             resizable: self.resizable,
+            totals: self.totals,
         }
     }
 
@@ -393,6 +399,7 @@ impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
             on_sort: self.on_sort,
             on_select: self.on_select,
             resizable: self.resizable,
+            totals: self.totals,
         }
     }
 
@@ -425,6 +432,7 @@ impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
             on_sort: self.on_sort,
             on_select: self.on_select,
             resizable: self.resizable,
+            totals: self.totals,
         }
     }
 
@@ -469,6 +477,7 @@ impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
             on_sort,
             on_select: self.on_select,
             resizable: self.resizable,
+            totals: self.totals,
         }
     }
 
@@ -509,6 +518,7 @@ impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
             on_sort: self.on_sort,
             on_select,
             resizable: self.resizable,
+            totals: self.totals,
         }
     }
 
@@ -526,6 +536,28 @@ impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
     #[must_use]
     pub const fn resizable(mut self, on: bool) -> Self {
         self.resizable = on;
+        self
+    }
+
+    /// A totals row pinned under the rows, outside their scroll, one row
+    /// tall: [`Totals::label`] in the first column shown, and in each of
+    /// the others the cell [`Totals::cell`] makes from the sums
+    /// ([`TableState::totals`]), drawn as a row's cells are (aligned by
+    /// column, figures in the figures style, the overflow mark for one
+    /// that does not fit). It lays its columns out as the head and the
+    /// rows do, so a resize moves all three together.
+    ///
+    /// It repaints when a sum or a column's width changes, and for nothing
+    /// else: a tick, a scroll or a re-sort that leaves the sums repaints
+    /// nothing in it. A fed table's sums come from its worker's
+    /// publications ([`kui_data::RowSpec::totals`], over the rows its
+    /// query keeps), and lag the values its rows show by up to one
+    /// publication. An app-ordered table writes its own
+    /// ([`TableState::set_totals`]). Without it the table mounts no totals
+    /// row.
+    #[must_use]
+    pub const fn totals(mut self, totals: Totals) -> Self {
+        self.totals = Some(totals);
         self
     }
 
@@ -630,13 +662,15 @@ const fn match_table_key(keys: NavKeys, enter: bool, key: Key) -> Option<(u16, T
     }
 }
 
-/// Body of [`Table`]: mounts `Head` and `Scroll(TableState.scroll)` -> `Rows`.
+/// Body of [`Table`]: mounts `Head` and `Scroll(TableState.scroll)` -> `Rows`,
+/// and with [`Table::totals`] the totals row after them.
 ///
 /// `Measure` never reads `TableState.count` or any row: under bounded
 /// constraints it fills the box, under unbounded height it takes the constant
-/// `head_h + slots * row_h`, and when the available width crosses a column
-/// priority tier it calls [`MeasureCx::request_build`] once to update the
-/// active column bitmask without rebuilding on resizes inside the same tier.
+/// `head_h + slots * row_h` (and a row for the totals), and when the
+/// available width crosses a column priority tier it calls
+/// [`MeasureCx::request_build`] once to update the active column bitmask
+/// without rebuilding on resizes inside the same tier.
 pub struct TableBody<S, R, P = (), A = (), RA = (), SO = (), SE = ()> {
     built_mask: StdCell<u32>,
     desired_mask: StdCell<u32>,
@@ -879,6 +913,23 @@ where
                 });
             });
         self.rows_node = rows_node;
+        // Pinned under the rows, outside their scroll. None without
+        // `.totals()`: such a table's tree is as it was.
+        if let Some(totals) = table.totals {
+            ui.add(TotalsNode {
+                cols: table.cols,
+                col_mask,
+                actions: table.actions,
+                table: table.source.table,
+                totals,
+                words: table.words,
+                texts: table.texts,
+                figures: table.figures,
+                text: table.text,
+                row_h,
+                scrollbar: table.scrollbar,
+            });
+        }
     }
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -887,6 +938,9 @@ where
         let slots = st.slots_len();
         let row_h = *rd.local(st.row_h_local());
         let head_h = table.effective_head_h(row_h);
+        // The totals row, a row tall, under the rows' scroll (none without
+        // `.totals()`).
+        let totals_h = if table.totals.is_some() { row_h } else { 0.0 };
         let c = cx.constraints();
 
         // Column priority tiers (MT-D3 §3.4): check whether the set of columns
@@ -913,7 +967,7 @@ where
             let height = if c.max.height.is_finite() {
                 c.max.height
             } else {
-                (head_h + f32::from(slots) * row_h).max(c.min.height)
+                (head_h + f32::from(slots) * row_h + totals_h).max(c.min.height)
             };
             return c.constrain(Size::new(width, height));
         }
@@ -941,13 +995,22 @@ where
         let height = if c.max.height.is_finite() {
             c.max.height
         } else {
-            (head_size.height + f32::from(slots) * row_h).max(c.min.height)
+            (head_size.height + f32::from(slots) * row_h + totals_h).max(c.min.height)
         };
         let size = c.constrain(Size::new(width, height));
 
         if let Some(scroll) = cx.next_sibling(head) {
-            let scroll_h = (size.height - head_size.height).max(0.0);
+            // The totals row keeps its height while the head leaves room
+            // for it; the rows' scroll takes the rest.
+            let below = (size.height - head_size.height).max(0.0);
+            let totals_h = totals_h.min(below);
+            let scroll_h = below - totals_h;
             let _ = cx.measure(scroll, Constraints::tight(Size::new(size.width, scroll_h)));
+            if table.totals.is_some()
+                && let Some(totals) = cx.next_sibling(scroll)
+            {
+                let _ = cx.measure(totals, Constraints::tight(Size::new(size.width, totals_h)));
+            }
         }
         size
     }
@@ -958,6 +1021,11 @@ where
             let head_h = cx.child_size(head).height;
             if let Some(scroll) = cx.next_sibling(head) {
                 cx.place(scroll, 0.0, head_h);
+                // The totals row, where one is mounted, under the rows.
+                if let Some(totals) = cx.next_sibling(scroll) {
+                    let y = head_h + cx.child_size(scroll).height;
+                    cx.place(totals, 0.0, y);
+                }
             }
         }
     }
@@ -3057,6 +3125,246 @@ where
                 ..
             } => self.handle_primary_click(cx, *props, at.x, count),
             _ => Handled::No,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Totals row node (`Totals`)
+// ---------------------------------------------------------------------------
+
+/// The fewest glyphs a totals row keeps for its label: a new label up to
+/// that long (with its ellipsis) keeps the node, and its reserve, as they
+/// are.
+const TOTALS_LABEL_GLYPHS: u32 = 64;
+
+struct TotalsNode<S> {
+    cols: &'static [Col],
+    col_mask: u32,
+    actions: &'static [RowAction],
+    table: kui_core::phase::Lens<S, TableState>,
+    totals: Totals,
+    words: &'static [&'static str],
+    texts: TextsFn<S>,
+    figures: StyleId,
+    text: StyleId,
+    row_h: f32,
+    scrollbar: bool,
+}
+
+impl<S> Clone for TotalsNode<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for TotalsNode<S> {}
+
+impl<S> PartialEq for TotalsNode<S> {
+    fn eq(&self, other: &Self) -> bool {
+        (std::ptr::eq(self.cols, other.cols) || self.cols == other.cols)
+            && self.col_mask == other.col_mask
+            && (std::ptr::eq(self.actions, other.actions) || self.actions == other.actions)
+            && self.table == other.table
+            && self.totals == other.totals
+            && (std::ptr::eq(self.words, other.words) || self.words == other.words)
+            && std::ptr::fn_addr_eq(self.texts, other.texts)
+            && self.figures == other.figures
+            && self.text == other.text
+            && self.row_h.to_bits() == other.row_h.to_bits()
+            && self.scrollbar == other.scrollbar
+    }
+}
+
+impl<S: State> Widget for TotalsNode<S> {
+    type Body = TotalsBody<S>;
+
+    fn spec(&self) -> MountSpec {
+        // A row's cells' glyphs, as a slot reserves them, and the label's.
+        let max_word: u32 = self
+            .words
+            .iter()
+            .map(|w| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "static words are short labels"
+                )]
+                {
+                    w.len() as u32
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let col_glyphs: u32 = self
+            .cols
+            .iter()
+            .map(|c| u32::from(c.chars).max(24).max(max_word))
+            .sum();
+        // A label cut with an ellipsis draws up to 2 glyphs more than its
+        // bytes.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the label is a short static string"
+        )]
+        let label_glyphs = (self.totals.label.len() as u32 + 2).max(TOTALS_LABEL_GLYPHS);
+        MountSpec {
+            flags: NodeFlags::NONE,
+            reserve: RecordReserve::NONE
+                .records(KindId::Quad, 1)
+                .glyph_run(col_glyphs + label_glyphs),
+            // A segment root, as a slot: a table that grows taller moves it
+            // by its origin row, with no Paint.
+            ..MountSpec::new(kinds::TOTALS).segment(SegmentSpec {
+                overlay: false,
+                root: true,
+            })
+        }
+    }
+
+    fn make() -> TotalsBody<S> {
+        TotalsBody {
+            tracks: StdCell::new(TrackCache::EMPTY),
+            #[cfg(any(test, feature = "testing"))]
+            painted: [0; kui_data::MAX_TOTALS],
+            _state: PhantomData,
+        }
+    }
+}
+
+/// The totals row pinned under a table's rows ([`Table::totals`]).
+///
+/// `Measure` lays the columns out as the head and the slots do (one track
+/// function, from the same widths), and shapes the label. `Paint` reads the
+/// sums and the widths only: the label in the first column shown, and each
+/// other column's cell from [`Totals::cell`], drawn as a slot draws its
+/// cells. A change of a sum repaints this node alone; nothing else a frame
+/// changes reaches it.
+pub struct TotalsBody<S> {
+    tracks: StdCell<TrackCache>,
+    /// The sums the last Paint drew (for tests).
+    #[cfg(any(test, feature = "testing"))]
+    painted: [i128; kui_data::MAX_TOTALS],
+    _state: PhantomData<fn(&S)>,
+}
+
+impl<S> TotalsBody<S> {
+    /// The sums this row's most recent `Paint` drew (for tests).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn painted(&self) -> [i128; kui_data::MAX_TOTALS] {
+        self.painted
+    }
+
+    /// The box `[x0, x1]` of the column at `place` in the table's columns,
+    /// as the last Measure laid it out; `None` for a column not shown (for
+    /// tests).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn col_box(&self, place: u8) -> Option<[f32; 2]> {
+        let tracks = self.tracks.get();
+        tracks
+            .as_slice()
+            .iter()
+            .find(|track| track.col_idx == place)
+            .map(|track| [track.x0, track.x1])
+    }
+}
+
+impl<S: State> Body for TotalsBody<S> {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let node = rd.widget::<TotalsNode<S>>();
+        let c = cx.constraints();
+        let widths = rd.local(rd.field(node.table).widths_local());
+        let tracks = compute_tracks_masked(
+            cx,
+            node.cols,
+            node.col_mask,
+            widths,
+            node.actions,
+            node.figures,
+            node.text,
+            LineFit::row(node.row_h),
+            Gutter::new(node.scrollbar, || node.look.scroll_metrics(rd)),
+            c.max.width,
+        );
+        preshape_words(cx, &tracks, node.words, node.text);
+        // The label, shaped at its column's width, so Paint draws it from
+        // the window's cache.
+        if let Some(first) = tracks.as_slice().first()
+            && !node.totals.label.is_empty()
+        {
+            let _ = cx.text_within(node.totals.label, node.text, first.inner_w);
+        }
+        self.tracks.set(tracks);
+        c.constrain(Size::new(tracks.total_width, node.row_h))
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let size = cx.size();
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+        let node = rd.widget::<TotalsNode<S>>();
+        let look = node.look;
+        let state = rd.state(node.table.state());
+        let table = node.table.get(state);
+        // The cells sit where Measure laid the columns out: a width a resize
+        // wrote measures the row again and, though its size stays, paints
+        // it again.
+        let _ = rd.local(table.widths_local());
+        let sums = *rd.local(table.totals_local());
+
+        cx.fill_rect(
+            [0.0, 0.0, size.width, size.height],
+            look.paint(role_token(Role::TotalsBg)),
+        );
+        let anchor_y = 0.5 * size.height;
+        let tracks = self.tracks.get_mut();
+        let stale_paint = look.paint(role_token(Role::StaleInk));
+        let muted_paint = look.paint(role_token(Role::MutedInk));
+        let overflow_paint = look.paint(role_token(Role::OverflowInk));
+        let mut shown = tracks.as_slice().iter();
+        // The label takes the first column shown; the cell fn is not
+        // called for it.
+        if let Some(first) = shown.next()
+            && !node.totals.label.is_empty()
+        {
+            cx.text_str_within(
+                [first.anchor_x, anchor_y],
+                node.totals.label,
+                node.text,
+                first.inner_w,
+                Align2::new(first.align, Align::Center),
+                look.paint(role_token(Role::TotalsLabel)),
+            );
+        }
+        for track in shown {
+            let cell = (node.totals.cell)(&sums, track.id);
+            let ref_text = match cell {
+                Cell::Ref(id, _) => (node.texts)(state, id),
+                _ => "",
+            };
+            paint_cell(
+                cx,
+                look,
+                cell,
+                Level::Live,
+                track,
+                anchor_y,
+                node.words,
+                ref_text,
+                node.figures,
+                node.text,
+                muted_paint,
+                stale_paint,
+                overflow_paint,
+            );
+        }
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.painted = sums;
         }
     }
 }

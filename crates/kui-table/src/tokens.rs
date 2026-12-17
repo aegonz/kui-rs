@@ -31,6 +31,10 @@ pub(crate) enum Role {
     HeadBg,
     /// Sticky header column title ink.
     HeadInk,
+    /// The pinned totals row's flat background fill.
+    TotalsBg,
+    /// The pinned totals row's label ink.
+    TotalsLabel,
     /// Opt-in translucent row alert fill.
     Alert,
     /// Row figure/word ink under [`crate::Level::Muted`].
@@ -53,6 +57,8 @@ pub(crate) const fn role_token(role: Role) -> Token {
         Role::Tint => Token::RowTint,
         Role::HeadBg => Token::StickyBg,
         Role::HeadInk => Token::Muted,
+        Role::TotalsBg => Token::StickyBg,
+        Role::TotalsLabel => Token::Muted,
         Role::Alert => Token::WarningSoft,
         Role::MutedInk => Token::Muted,
         Role::StaleInk => Token::MutedDim,

@@ -17,7 +17,7 @@ use kui_core::layout::Axis;
 use kui_widgets::list::{ListPos, ListState, MIN_PITCH, Window};
 use kui_widgets::{Finish, InlineText, Placed, ScrollAt, ScrollAxes, ScrollModel, Tone};
 
-use kui_data::{PubMsg, Publication, SortSpec};
+use kui_data::{MAX_TOTALS, PubMsg, Publication, SortSpec};
 
 use crate::fed::FedSource;
 use crate::select::{KeySet, Selection};
@@ -595,6 +595,48 @@ pub type TextsFn<S> = fn(&S, u32) -> &str;
 /// Pure cell formatter over a copied row value.
 pub type CellFn<R> = fn(&R, col: u8) -> Cell;
 
+/// The cell a column of the totals row shows, from the sums and the
+/// column's [`Col::id`].
+///
+/// The sums are exact, in minor units, as [`TableState::totals`] gives
+/// them. [`Cell::Num`] with [`Num::wide`] and the column's scale shows a
+/// sum exactly.
+pub type TotalsFn = fn(&[i128; MAX_TOTALS], col: u8) -> Cell;
+
+/// A totals row pinned under a table's rows ([`crate::Table::totals`]):
+/// `label` in the first column shown, and `cell`'s cell in each of the
+/// others.
+#[derive(Clone, Copy)]
+pub struct Totals {
+    /// What the first column shows (`"Total"`, `"Filtered sum"`).
+    pub label: &'static str,
+    /// The cell each other column shows; never called for the first.
+    pub cell: TotalsFn,
+}
+
+impl Totals {
+    /// A totals row with `label` in its first column and `cell`'s cells in
+    /// the others.
+    #[must_use]
+    pub const fn new(label: &'static str, cell: TotalsFn) -> Self {
+        Self { label, cell }
+    }
+}
+
+impl PartialEq for Totals {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label && std::ptr::fn_addr_eq(self.cell, other.cell)
+    }
+}
+
+impl fmt::Debug for Totals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Totals")
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Event-rate ink classifier reading only event-rate cells (link state,
 /// generations) through `rd`.
 pub type InkFn<S, R> = fn(&Rd<'_, lane::Paint>, &S, &R) -> RowInk;
@@ -1101,8 +1143,26 @@ kui_core::state! {
         // columns, `0` for its own (`Col::chars`): the head's resize drag
         // writes it, and every Measure that lays out the columns reads it.
         widths: Local<[u16; MAX_COLS]>,
+        // The sums the totals row shows: a fed table's newest
+        // publication's, or what the app wrote. Only the totals row's
+        // Paint reads it.
+        totals_cell: Local<[i128; MAX_TOTALS]>,
         book: Untracked<Book>,
     }
+}
+
+/// Write `next` into the totals cell, marking it only when a sum changed;
+/// returns whether one did.
+fn write_totals(
+    cell: &mut Local<[i128; MAX_TOTALS]>,
+    marks: &mut Marks,
+    next: &[i128; MAX_TOTALS],
+) -> bool {
+    cell.edit_if(marks, |sums| {
+        let changed = sums != next;
+        *sums = *next;
+        (changed, changed)
+    })
 }
 
 impl TableState {
@@ -1151,6 +1211,7 @@ impl TableState {
             revealed_at: cx.local(0),
             sort_cell: cx.local(SortSpec::KEYS),
             widths: cx.local([0; MAX_COLS]),
+            totals_cell: cx.local([0; MAX_TOTALS]),
             book: Untracked::new(Book {
                 selected_slot: None,
                 pivot: Pivot::None,
@@ -1365,8 +1426,9 @@ impl TableState {
     /// A fed table's apply of the worker's publication in `msg` (design 1.5
     /// §3.6.3, steps 1 to 8): swap it in and hand the retired one back,
     /// then the cursor and pivot, the order the head marks (only when it
-    /// changed), the count, the anchor, a reveal made for the same frame,
-    /// and the realize. The caller settles the slots it re-keyed.
+    /// changed), the count, the totals (only when a sum changed), the
+    /// anchor, a reveal made for the same frame, and the realize. The
+    /// caller settles the slots it re-keyed.
     ///
     /// # Panics
     ///
@@ -1400,6 +1462,8 @@ impl TableState {
         // Step 8: the head's mark names the order now on glass, so it
         // changes in the frame that shows it.
         let sort = shown.sort();
+        // Step 4's sums, read while the box is in hand.
+        let totals = *shown.totals();
         // A released key is gone for good (a later insert may reuse it):
         // the cursor on one is lost. A key the query only filtered out
         // keeps the cursor, which shows it again when it comes back.
@@ -1423,6 +1487,9 @@ impl TableState {
         }
         self.sort_cell.set(marks, sort);
         self.list.set_count(marks, count);
+        // Step 4: the totals row's cell, marked only when a sum changed, so
+        // it repaints that row alone, once a publication at most.
+        write_totals(&mut self.totals_cell, marks, &totals);
         self.past_pool.set(marks, count > pool);
         if let Some(anchor) = anchor
             && !reordered
@@ -2312,6 +2379,40 @@ impl TableState {
     /// writes its own order, which replaces this.
     pub fn set_sort(&mut self, marks: &mut Marks, sort: SortSpec) -> bool {
         self.sort_cell.set(marks, sort)
+    }
+
+    /// The sums the totals row shows ([`crate::Table::totals`]), outside
+    /// the phases: a fed table's newest publication's, exact sums over the
+    /// rows its query keeps, in the spec's minor units; else the last
+    /// [`Self::set_totals`] (all `0` before any).
+    ///
+    /// A fed table's totals lag the values its rows show by up to one
+    /// publication: a write to a shown row reaches its slot in its own
+    /// frame, and the sums with the worker's next publication.
+    #[must_use]
+    pub fn totals(&self, lease: &Lease<'_>) -> [i128; MAX_TOTALS] {
+        *self.totals_cell.get(lease)
+    }
+
+    /// Set the sums an app-ordered table's totals row shows. Write them in
+    /// the same update as [`Self::set_rows`], so the row and the rows show
+    /// one state. Only the totals row repaints, and only when a sum
+    /// changed; returns whether one did.
+    ///
+    /// # Panics
+    ///
+    /// On a fed table ([`Self::fed`]): its sums are the worker's.
+    pub fn set_totals(&mut self, marks: &mut Marks, totals: [i128; MAX_TOTALS]) -> bool {
+        assert!(
+            matches!(self.book.get_mut().order, Order::Keyed(_)),
+            "TableState::set_totals on a fed table: its totals are the worker's"
+        );
+        write_totals(&mut self.totals_cell, marks, &totals)
+    }
+
+    /// The sums the totals row reads.
+    pub(crate) const fn totals_local(&self) -> &Local<[i128; MAX_TOTALS]> {
+        &self.totals_cell
     }
 
     /// Each column's width in points, by its place in the table's columns
