@@ -13,6 +13,8 @@ use kui_core::cells::Changes;
 use kui_core::inbox::{Budget, Closed, Inbox, Never, TryPushError};
 use kui_tokio::Sender;
 
+mod timing;
+
 const EVENTS: u32 = 10_000;
 
 fn one_worker() -> tokio::runtime::Runtime {
@@ -38,10 +40,12 @@ fn a_small_inbox_takes_a_long_stream_in_order() {
         }
     });
     let mut got = Vec::with_capacity(EVENTS as usize);
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    // Up to a minute of the test's own counted time (`timing`): a stop of
+    // the test run (a timing check's freeze) counts little of it (F-996).
+    let mut running = timing::Running::new();
     while got.len() < EVENTS as usize {
         assert!(
-            std::time::Instant::now() < deadline,
+            running.poll() < timing::MUST_COME,
             "stalled at {}",
             got.len()
         );
