@@ -14,6 +14,7 @@ use kui_audio::{
     PcmClip, RAMP_SAMPLES, RunState, Scope, Sent, Sound, SoundBank, Source, TRACE_CAPACITY,
     VoiceTrace,
 };
+use kui_frame::counted::{self, Counted, unspoiled, while_running};
 use kui_frame::timings::stamp_ns;
 
 static MAIN_BANK: SoundBank = SoundBank {
@@ -871,7 +872,7 @@ fn hundred_hidden_visible_flips_with_no_loop_start_nothing_with_control() {
     for exposure in 1..=3_u64 {
         slot.visible(ts);
         assert!(
-            fake.wait_until_state(RunState::Running, Duration::from_millis(500)),
+            reaches(|now| fake.wait_until_state(RunState::Running, now)),
             "exposure {exposure} must start output"
         );
         // Run one callback so loop plays, then hide and let output idle-stop.
@@ -881,8 +882,8 @@ fn hundred_hidden_visible_flips_with_no_loop_start_nothing_with_control() {
 
         slot.hidden();
         // Drive callbacks until IO acknowledges Quiesced and control stops.
-        let stop_deadline = Instant::now() + Duration::from_millis(500);
-        while fake.run_state() != RunState::Stopped && Instant::now() < stop_deadline {
+        let mut stop_counted = Counted::start();
+        while fake.run_state() != RunState::Stopped && stop_counted.read() < MUST_COME {
             let _ = fake.drive_callback(ts, ts, true);
             ts += 3_000_000;
             thread::sleep(Duration::from_millis(2));
@@ -1056,29 +1057,34 @@ fn dropped_unknown_at_io_loop_with_visible_window_keeps_output_running_over_thre
     // `unknown_at_io`, leaving the app loop slot live while window is visible.
     let id = tx.start_loop(LOOP_0, Scope::App).expect("loop");
     audio.unload(&MAIN_BANK);
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_millis(500)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
 
     let (_, _, res) = fake.drive_callback(1_000_000, 1_000_000, true);
     assert_eq!(res.drained, 1);
     assert_eq!(audio.stats().unknown_at_io, 1);
     assert_eq!(audio.stats().starts, 1);
 
-    // Wait over 3 * idle_tail while driving callbacks: `loops_live` keeps
-    // `wanted` true so output never stops and `starts` stays 1.
-    let end = Instant::now() + idle_tail * 4;
+    // Wait over 3 * idle_tail of counted time while driving callbacks:
+    // `loops_live` keeps `wanted` true so output never idle-stops and
+    // `starts` stays 1. A stop of the test run (a timing check's freeze)
+    // stops the callbacks too, and on the resume the control thread may see
+    // a stall and restart the unit (one stop and one start, both counted in
+    // `stall_restarts`): that is the stall path's work, not an idle stop.
+    let mut watched = Counted::start();
     let mut ts = 4_000_000_u64;
-    while Instant::now() < end {
+    while watched.read() < idle_tail * 4 {
         let _ = fake.drive_callback(ts, ts, true);
         ts += 3_000_000;
         thread::sleep(Duration::from_millis(2));
     }
-    assert_eq!(audio.stats().starts, 1);
-    assert_eq!(audio.stats().stops, 0);
+    let stats = audio.stats();
+    assert_eq!(stats.starts, 1 + stats.stall_restarts, "{stats:?}");
+    assert_eq!(stats.stops, stats.stall_restarts, "{stats:?}");
 
     // Once stopped, output stops after idle_tail.
     tx.stop_loop(id);
-    let stop_deadline = Instant::now() + Duration::from_millis(500);
-    while fake.run_state() != RunState::Stopped && Instant::now() < stop_deadline {
+    let mut stop_counted = Counted::start();
+    while fake.run_state() != RunState::Stopped && stop_counted.read() < MUST_COME {
         let _ = fake.drive_callback(ts, ts, true);
         ts += 3_000_000;
         thread::sleep(Duration::from_millis(2));
@@ -1092,6 +1098,17 @@ fn dropped_unknown_at_io_loop_with_visible_window_keeps_output_running_over_thre
 
 #[test]
 fn drop_with_live_loop_and_queued_command_joins_promptly_and_counts_leftover() {
+    unspoiled(drop_with_live_loop_once);
+}
+
+/// The drop's 500 ms bound, judged on counted time.
+const DROP_WITHIN: Duration = Duration::from_millis(500);
+
+/// One try of
+/// [`drop_with_live_loop_and_queued_command_joins_promptly_and_counts_leftover`]:
+/// `None` when a stop of the test run spoiled the drop's bound (its wall
+/// time reached [`DROP_WITHIN`] while its counted time did not).
+fn drop_with_live_loop_once() -> Option<()> {
     let cfg = AudioConfig {
         idle_tail: Duration::from_secs(10),
         ..Default::default()
@@ -1103,21 +1120,23 @@ fn drop_with_live_loop_and_queued_command_joins_promptly_and_counts_leftover() {
     slot.visible(0);
 
     let _loop_id = tx.start_loop(LOOP_0, Scope::App).expect("loop");
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_millis(500)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
     // Push an extra command that is never drained before drop.
     assert_eq!(tx.play(ALERT_0), Sent::Queued);
 
-    let t0 = Instant::now();
-    drop(audio);
-    let elapsed = t0.elapsed();
+    let ((), took) = while_running(|| drop(audio));
+    if took.spoiled(DROP_WITHIN) {
+        return None;
+    }
     assert!(
-        elapsed < Duration::from_millis(500),
-        "drop must join promptly, took {elapsed:?}"
+        took.counted < DROP_WITHIN,
+        "drop must join promptly, took {took:?}"
     );
     assert_eq!(fake.run_state(), RunState::Closed);
     assert!(!fake.is_started(), "drop path must stop started unit");
     assert!(fake.is_disposed(), "drop path must dispose unit");
     assert_eq!(tx.play(ALERT_0), Sent::NoOutput);
+    Some(())
 }
 
 #[test]
@@ -1152,7 +1171,7 @@ fn drop_while_start_is_blocked_on_barrier_joins_and_ends_closed() {
         drop(audio);
     });
     assert!(
-        fake.wait_until_state(RunState::Closed, Duration::from_millis(500)),
+        reaches(|now| fake.wait_until_state(RunState::Closed, now)),
         "drop must store Closed before start finishes"
     );
 
@@ -1303,7 +1322,7 @@ fn concurrent_drive_callback_and_audio_drop_never_races() {
                 assert!(fake.manual_start());
             } else {
                 assert_eq!(tx.play(ALERT_0), Sent::Queued);
-                assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+                assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
             }
 
             let done = Arc::new(AtomicBool::new(false));
@@ -1351,37 +1370,11 @@ fn concurrent_drive_callback_and_audio_drop_never_races() {
     }
 }
 
-/// The most a poll gap adds to [`Running`]: a stop of the machine (a timing
-/// check's freeze, a debugger) between two polls counts as this.
-const POLL_MOST: Duration = Duration::from_millis(100);
-
-/// How long, of a test's own running, it waits for what must come.
+/// How long, of a test's own running, it waits for what must come: counted
+/// time (kui-frame's `counted`), each poll gap counted up to 100 ms, so a
+/// stop of the whole process (child and parent stopped together) can
+/// neither run a wait out nor end it early (F-996).
 const MUST_COME: Duration = Duration::from_mins(1);
-
-/// A test's own running time: the sum of its polls' gaps, each counted up to
-/// [`POLL_MOST`], so a stop of the whole process (child and parent stopped
-/// together) can neither run a wait out nor end it early (F-996).
-struct Running {
-    last: Instant,
-    ran: Duration,
-}
-
-impl Running {
-    fn new() -> Self {
-        Self {
-            last: Instant::now(),
-            ran: Duration::ZERO,
-        }
-    }
-
-    /// The time run so far, this poll's share added.
-    fn poll(&mut self) -> Duration {
-        let now = Instant::now();
-        self.ran += now.saturating_duration_since(self.last).min(POLL_MOST);
-        self.last = now;
-        self.ran
-    }
-}
 
 /// Whether this is the timing check's strict run (`KUI_TIMING_STRICT=1`, in
 /// its quiet window): wall-clock bounds that are a test's purpose hold only
@@ -1391,15 +1384,14 @@ fn strict() -> bool {
 }
 
 /// Wait, for up to [`MUST_COME`] of this test's own running, until `done`.
-fn until(mut done: impl FnMut() -> bool) -> bool {
-    let mut running = Running::new();
-    while running.poll() < MUST_COME {
-        if done() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    false
+fn until(done: impl FnMut() -> bool) -> bool {
+    counted::until(MUST_COME, done)
+}
+
+/// Waits up to [`MUST_COME`] of counted time for a fake's `wait_until_*`
+/// check to hold, asking it with a zero timeout (one look) each poll.
+fn reaches(look: impl Fn(Duration) -> bool) -> bool {
+    until(|| look(Duration::ZERO))
 }
 
 /// How many tries
@@ -1492,9 +1484,9 @@ fn idle_stop_on_the_scripted_clock_once() -> (Option<u32>, Duration) {
         let now = clock.fetch_add(tick_ns, Ordering::AcqRel) + tick_ns;
         callback(&mut fake, now);
         let wakes = audio.control_wakes();
-        let mut running = Running::new();
+        let mut running = Counted::start();
         while audio.control_wakes() < wakes + 2 {
-            assert!(running.poll() < MUST_COME, "the control thread wakes");
+            assert!(running.read() < MUST_COME, "the control thread wakes");
             fake.wake_control();
             thread::sleep(Duration::from_millis(1));
             callback(&mut fake, now);
@@ -1547,9 +1539,9 @@ fn idle_stop_fires_at_one_idle_tail_not_two() {
     assert_eq!(r_done.active_voices, 0, "ALERT_0 must finish on callback 4");
 
     // Drive silent callbacks using real `stamp_ns` until `RunState::Stopped`.
-    let mut running = Running::new();
+    let mut running = Counted::start();
     let mut stopped_at = None;
-    while running.poll() < MUST_COME {
+    while running.read() < MUST_COME {
         if fake.run_state() == RunState::Stopped {
             stopped_at = Some(Instant::now());
             break;

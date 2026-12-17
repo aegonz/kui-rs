@@ -30,9 +30,12 @@ testing = []
 kui-frame.workspace = true
 kui-types.workspace = true
 
-# The `testing` feature for this crate's own tests and benches.
+# The `testing` feature for this crate's own tests and benches, and
+# counted time for the tests' waits (kui-frame's `counted`, behind its
+# `testing` feature): a stop of the test run counts at most one poll gap.
 [dev-dependencies]
 kui-audio = { path = ".", features = ["testing"] }
+kui-frame = { workspace = true, features = ["testing"] }
 
 # Only non-loom builds pull allocation counters and Criterion benchmarks so
 # `--cfg loom` stays minimal and fast.

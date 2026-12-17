@@ -7,11 +7,24 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
+use kui_frame::counted::until;
+
 use kui_audio::testing::{FakeOutput, FakeOutputConfig};
 use kui_audio::{
     AudioConfig, Clip, LoadError, MAX_BANK_BYTES, MAX_CLIP_DURATION_SECS, PcmClip, RunState, Scope,
     Sent, Sound, SoundBank, decode_wav, resample_channel, resample_clip,
 };
+
+/// How long a wait for something that must come may run, in counted time
+/// (kui-frame's `counted`): a stop of the test run, as a timing check's
+/// freeze stops it whole, counts at most one poll gap.
+const MUST_COME: Duration = Duration::from_mins(1);
+
+/// Waits up to [`MUST_COME`] of counted time for a fake's `wait_until_*`
+/// check to hold, asking it with a zero timeout (one look) each poll.
+fn reaches(look: impl Fn(Duration) -> bool) -> bool {
+    until(MUST_COME, || look(Duration::ZERO))
+}
 
 // ---------------------------------------------------------------------------
 // Synthetic WAV builders (zero external fixtures)
@@ -713,7 +726,7 @@ fn rate_change_worker_resamples_concurrently_and_preserves_live_loop_and_queued_
     let slot = tx.window_slot().expect("slot");
     slot.visible(0);
     let _loop_id = tx.start_loop(WAV_LOOP, Scope::App).expect("start loop");
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
 
     // Drive a callback at 44.1 kHz to place the live app loop (DC ~0.5).
     let mut ts = 10_000_000_u64;
@@ -762,11 +775,11 @@ fn rate_change_worker_resamples_concurrently_and_preserves_live_loop_and_queued_
     release_worker.wait();
 
     assert!(
-        fake.wait_until_sample_rate(48_000, Duration::from_secs(2)),
+        reaches(|now| fake.wait_until_sample_rate(48_000, now)),
         "rate swap must complete to 48_000 Hz"
     );
     assert!(
-        fake.wait_until_state(RunState::Running, Duration::from_secs(1)),
+        reaches(|now| fake.wait_until_state(RunState::Running, now)),
         "output must return to Running after forced restart"
     );
     assert!(
@@ -881,10 +894,7 @@ fn failed_rate_change_resample_settles_without_respawning_and_recovers_after_unl
         .expect("10.8 MiB bank loads cleanly at 48 kHz");
 
     fake.request_rate_change(96_000);
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while spawns.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    let _ = until(MUST_COME, || spawns.load(Ordering::Acquire) != 0);
     assert_eq!(spawns.load(Ordering::Acquire), 1);
 
     // Wait well past any spin-loop window: the failed resample MUST settle
@@ -901,7 +911,7 @@ fn failed_rate_change_resample_settles_without_respawning_and_recovers_after_unl
     // to re-arm and complete the pending 96 kHz swap cleanly.
     audio.unload(&BIG_BANK);
     assert!(
-        fake.wait_until_sample_rate(96_000, Duration::from_secs(2)),
+        reaches(|now| fake.wait_until_sample_rate(96_000, now)),
         "rate swap must recover once oversized bank is unloaded"
     );
     assert_eq!(spawns.load(Ordering::Acquire), 2);
@@ -954,7 +964,7 @@ fn stale_rate_resample_does_not_interrupt_live_output() {
         .load_pcm(&STALE_A, vec![PcmClip::mono(vec![0.5; 256]).expect("a")])
         .expect("load a");
     audio.hold_warm(true);
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
     let stops_before = audio.stats().stops;
 
     fake.request_rate_change(96_000);
@@ -967,10 +977,10 @@ fn stale_rate_resample_does_not_interrupt_live_output() {
     release.wait();
 
     assert!(
-        fake.wait_until_sample_rate(96_000, Duration::from_secs(2)),
+        reaches(|now| fake.wait_until_sample_rate(96_000, now)),
         "rate swap must complete with fresh source snapshot"
     );
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
     assert_eq!(
         calls.load(Ordering::Acquire),
         2,
@@ -1047,7 +1057,7 @@ fn load_pcm_concurrent_with_rate_swap_and_stopped_callback_gate() {
         )
         .expect("load other");
     audio.hold_warm(true);
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
 
     let done = Arc::new(AtomicBool::new(false));
     let done_io = Arc::clone(&done);
@@ -1083,7 +1093,7 @@ fn load_pcm_concurrent_with_rate_swap_and_stopped_callback_gate() {
     done.store(true, Ordering::Release);
     let fake = io_thread.join().expect("io join");
     fake.request_rate_change(96_000);
-    assert!(fake.wait_until_sample_rate(96_000, Duration::from_secs(2)));
+    assert!(reaches(|now| fake.wait_until_sample_rate(96_000, now)));
     drop(audio);
     assert!(fake.is_disposed());
 }

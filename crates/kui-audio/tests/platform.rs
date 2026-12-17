@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use kui_frame::counted::until;
+
 use kui_audio::testing::{
     FakeDeviceSpec, FakeOutput, FakeOutputConfig, FakePropertySource, UiSoundPref,
     interpret_ui_sound_pref,
@@ -23,6 +25,17 @@ use kui_audio::{
     Audio, AudioConfig, Clip, OutputLatency, PcmClip, RunState, Scope, Sent, Sound, SoundBank,
     Source,
 };
+
+/// How long a wait for something that must come may run, in counted time
+/// (kui-frame's `counted`): a stop of the test run, as a timing check's
+/// freeze stops it whole, counts at most one poll gap.
+const MUST_COME: Duration = Duration::from_mins(1);
+
+/// Waits up to [`MUST_COME`] of counted time for a fake's `wait_until_*`
+/// check to hold, asking it with a zero timeout (one look) each poll.
+fn reaches(look: impl Fn(Duration) -> bool) -> bool {
+    until(MUST_COME, || look(Duration::ZERO))
+}
 
 static PLAT_BANK: SoundBank = SoundBank {
     name: "platform-test-bank",
@@ -159,14 +172,14 @@ fn fake_property_source_overload_device_change_alive_return_and_service_reset() 
     // 2. `hold_warm(true)` on a stopped unit starts it and writes
     // `SleepingIsAllowed = 1`.
     audio.hold_warm(true);
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     assert!(src.sleeping_allowed_writes() >= 1);
     assert_eq!(src.last_sleeping_allowed(), Some(true));
 
     // 3. Default-device change detaches old listeners, attaches new listeners,
     // re-requests buffer size, re-reads latencies, and swaps to the new rate.
     src.switch_default_device(Some(dev2));
-    assert!(src.wait_until_sample_rate(96_000, Duration::from_secs(2)));
+    assert!(reaches(|now| src.wait_until_sample_rate(96_000, now)));
     assert_eq!(src.device_listener_detaches(10), 1);
     assert_eq!(src.device_listener_attaches(20), 1);
     assert_eq!(src.buffer_size_requests(20), 1);
@@ -177,7 +190,7 @@ fn fake_property_source_overload_device_change_alive_return_and_service_reset() 
     // 4. Dead device (`DeviceIsAlive = false`) transitions to `NoOutput`.
     audio.hold_warm(false);
     src.set_device_alive(20, false);
-    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::NoOutput, now)));
     let tx = audio.tx();
     assert_eq!(tx.play(PLAT_ALERT), Sent::NoOutput);
 
@@ -185,7 +198,7 @@ fn fake_property_source_overload_device_change_alive_return_and_service_reset() 
     // is unchanged, and a later `play` answers `Queued`, starts, and plays!
     let starts_before_return = audio.stats().starts;
     src.set_device_alive(20, true);
-    assert!(src.wait_until_state(RunState::Stopped, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Stopped, now)));
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(
         audio.stats().starts,
@@ -193,7 +206,7 @@ fn fake_property_source_overload_device_change_alive_return_and_service_reset() 
         "returning with nothing wanted must stay Stopped without starting"
     );
     assert_eq!(tx.play(PLAT_ALERT), Sent::Queued);
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     assert_eq!(audio.stats().starts, starts_before_return + 1);
     let (l, _, res) = src.drive_callback(10_000_000, 10_000_000, true);
     assert_eq!(res.drained, 1);
@@ -211,10 +224,7 @@ fn fake_property_source_overload_device_change_alive_return_and_service_reset() 
     let starts_before = audio.stats().starts;
     let stall_before = audio.stats().stall_restarts;
     src.fire_service_restarted();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while audio.stats().starts == starts_before && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    let _ = until(MUST_COME, || audio.stats().starts != starts_before);
     assert_eq!(audio.stats().starts, starts_before + 1);
     assert_eq!(
         audio.stats().stall_restarts,
@@ -226,7 +236,7 @@ fn fake_property_source_overload_device_change_alive_return_and_service_reset() 
 
     src.set_device_alive(20, false);
     assert!(
-        src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)),
+        reaches(|now| src.wait_until_state(RunState::NoOutput, now)),
         "device loss after service restart must still reach NoOutput"
     );
 }
@@ -274,7 +284,7 @@ fn ui_sound_preference_silences_feel_never_app_and_absent_reads_on() {
     // Setting OS pref to `false` refreshes on start: silences `Feel`, NEVER `App`.
     src.set_ui_sounds_pref(Some(UiSoundPref::Bool(false)));
     audio.hold_warm(true);
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     assert!(!audio.ui_sounds_enabled());
 
     let tx = audio.tx();
@@ -317,7 +327,7 @@ fn stall_restart_triggers_at_500ms_and_not_at_400ms_or_300ms_after_device_event(
     load_plat_bank(&audio);
 
     audio.hold_warm(true);
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
 
     // Run one callback at t = 1.0 s so `last_entry_ns = 1_000_000_000`, then
     // withhold further callbacks while queuing an alert.
@@ -353,16 +363,13 @@ fn stall_restart_triggers_at_500ms_and_not_at_400ms_or_300ms_after_device_event(
     // past last callback) -> must restart through `Starting` and count 1.
     clock.store(1_900_000_000, Ordering::Release);
     fake.wake_control();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while audio.stats().stall_restarts == 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    let _ = until(MUST_COME, || audio.stats().stall_restarts != 0);
     assert_eq!(
         audio.stats().stall_restarts,
         1,
         "500 ms stall must restart output once"
     );
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
     assert_eq!(audio.stats().starts, starts_before + 1);
 
     // Once callbacks return, the queued alert that sat in the ring across the
@@ -412,12 +419,12 @@ fn no_output_return_at_new_rate_starts_at_old_bank_rate_until_resample_commits()
     .expect("open FakePropertySource");
     load_plat_bank(&audio);
     audio.hold_warm(true);
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     assert_eq!(src.applied_rates(), vec![48_000]);
 
     // Device dies -> NoOutput while `hold_warm(true)` stays wanted.
     src.set_device_alive(10, false);
-    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::NoOutput, now)));
 
     // Pause the 96 kHz resample worker on a barrier so we can observe the exact
     // client stream format applied when leaving `NoOutput`.
@@ -449,7 +456,7 @@ fn no_output_return_at_new_rate_starts_at_old_bank_rate_until_resample_commits()
 
     // Wait for resample worker to enter barrier and control to start the unit.
     entered.wait();
-    let became_running = src.wait_until_state(RunState::Running, Duration::from_secs(1));
+    let became_running = reaches(|now| src.wait_until_state(RunState::Running, now));
     let rates_before_commit = src.applied_rates();
     // Always release the resample worker BEFORE asserting so a failure unwinds
     // without deadlocking `Audio::drop` on the background worker join.
@@ -465,7 +472,7 @@ fn no_output_return_at_new_rate_starts_at_old_bank_rate_until_resample_commits()
     );
 
     // Resampler now commits 96 kHz banks and switches AUHAL format to 96 kHz.
-    assert!(src.wait_until_sample_rate(96_000, Duration::from_secs(2)));
+    assert!(reaches(|now| src.wait_until_sample_rate(96_000, now)));
     assert_eq!(src.applied_rates(), vec![48_000, 48_000, 96_000]);
 
     // `FLAG_DEVICE_ALIVE` false -> true refreshes buffer size and latency.
@@ -473,9 +480,9 @@ fn no_output_return_at_new_rate_starts_at_old_bank_rate_until_resample_commits()
     let buf_reqs_before = src.buffer_size_requests(20);
     let lat_reads_before = src.latency_reads(20);
     src.set_device_alive(20, false);
-    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::NoOutput, now)));
     src.set_device_alive(20, true);
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     assert!(
         src.buffer_size_requests(20) > buf_reqs_before,
         "FLAG_DEVICE_ALIVE return must re-request buffer frames"
@@ -492,11 +499,11 @@ fn no_output_return_at_new_rate_starts_at_old_bank_rate_until_resample_commits()
         ..dev20
     };
     src.switch_default_device(Some(dev30_dead));
-    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::NoOutput, now)));
     let starts_before_sr = audio.stats().starts;
     src.set_device_alive_silent(30, true);
     src.fire_service_restarted();
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(
         audio.stats().starts,
@@ -529,7 +536,7 @@ fn stall_restart_under_long_idle_tail_wakes_within_stall_budget() {
     .expect("open FakeOutput");
     load_plat_bank(&audio);
     audio.hold_warm(true);
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
 
     // Drive one real-time callback, then withhold callbacks WITHOUT waking
     // control manually — the park timeout itself must clamp to `STALL_THRESHOLD_NS`.
@@ -552,7 +559,7 @@ fn stall_restart_under_long_idle_tail_wakes_within_stall_budget() {
         "stalled Running output with 30 s idle_tail must restart within 1.5 s (elapsed {:?})",
         wait_start.elapsed()
     );
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
 
     // First callback after stall restart sees the bumped `start_epoch` and
     // deduplicates the 3 queued feel cues to 1 live voice.

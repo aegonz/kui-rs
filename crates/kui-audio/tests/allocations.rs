@@ -11,11 +11,24 @@
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
+use kui_frame::counted::until;
+
 use kui_audio::testing::{FakeOutput, FakeOutputConfig};
 use kui_audio::{
     AudioConfig, Clip, MAX_VOICES, PcmClip, RunState, Scope, Sent, Sound, SoundBank, Source,
 };
 use kui_counters::alloc::{Counting, Snapshot};
+
+/// How long a wait for something that must come may run, in counted time
+/// (kui-frame's `counted`): a stop of the test run, as a timing check's
+/// freeze stops it whole, counts at most one poll gap.
+const MUST_COME: Duration = Duration::from_mins(1);
+
+/// Waits up to [`MUST_COME`] of counted time for a fake's `wait_until_*`
+/// check to hold, asking it with a zero timeout (one look) each poll.
+fn reaches(look: impl Fn(Duration) -> bool) -> bool {
+    until(MUST_COME, || look(Duration::ZERO))
+}
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -311,7 +324,7 @@ fn rate_change_resample_worker_zero_allocations_on_io_thread() {
     let slot = tx.window_slot().expect("slot");
     slot.visible(0);
     let _loop_id = tx.start_loop(WAV_44K_SOUND, Scope::App).expect("loop");
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
 
     let mut left = vec![0.0_f32; 128];
     let mut right = vec![0.0_f32; 128];
@@ -343,8 +356,8 @@ fn rate_change_resample_worker_zero_allocations_on_io_thread() {
     );
 
     release.wait();
-    assert!(fake.wait_until_sample_rate(48_000, Duration::from_secs(2)));
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_sample_rate(48_000, now)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
 
     // Measure IO callbacks across the post-swap rebind & voice scaling.
     let before_swap = Snapshot::now();
