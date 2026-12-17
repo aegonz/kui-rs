@@ -1640,6 +1640,7 @@ name = "kui-reference"
 version = "1.0.0-alpha.2"
 dependencies = [
  "kui",
+ "serde",
  "tokio",
 ]
 

@@ -17,15 +17,26 @@
 //! - `Tab` / `Shift+Tab` focus traversal across Increment -> Name -> Note ->
 //!   Submit.
 //!
+//! What it keeps across launches ([`run`]): its window's place and size
+//! (the facade's `persist` session, with no line of its own), and in its
+//! own store ([`Keep`], `reference.json` in its data folder) the counter
+//! and the two fields' text. The submissions start over at each launch.
+//! A run that keeps no session (`KUI_SESSION=off`, as measuring runs set)
+//! keeps none of these either: it opens at the defaults and writes nothing.
+//!
 //! [`monitor`] is a second screen: a system-monitor dashboard whose tile kinds
 //! switch tiers as the window resizes (`cargo run -p kui-reference --example
 //! dashboard`).
 
 pub mod monitor;
 
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use kui::app::{LastLaunch, LaunchCx};
+use kui::persist::{Persisted, Store, StoreOptions};
 use kui::prelude::*;
+use serde::{Deserialize, Serialize};
 
 /// The window's theme: Dark Titanium chrome, Persimmon accent, Soft Rubber feel.
 pub const THEME: Theme = kui::theme_rubber::THEME;
@@ -93,6 +104,104 @@ pub fn app() -> App {
         .size(WINDOW_SIZE.width, WINDOW_SIZE.height)
         .resizable(true)
         .styles(&AppStyles::styles())
+}
+
+/// Run the reference app until its window closes: [`app`]'s window, its
+/// root [`Reference::keeping`] over the app's scope, [`Keep`] (`main`).
+///
+/// The scope comes from `kui::app::run_scoped`, as the facade has no
+/// scoped run of its own yet (B2f's `Setup::scope()`); the window and its
+/// session are [`App::run`]'s.
+///
+/// # Errors
+///
+/// As [`App::run`]'s.
+pub fn run() -> Result<(), RunError> {
+    let app = app();
+    kui::app::run_scoped(
+        app.options(),
+        Keep::open,
+        move |cx, keep| app.setup(cx, |setup| Reference::keeping(setup, keep)),
+        |_, _| {},
+    )
+}
+
+/// What the reference app keeps across launches, in `reference.json` in
+/// its data folder: the counter and the two fields' text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+    /// The counter's value.
+    pub count: u32,
+    /// The `Name` field's text.
+    pub name: String,
+    /// The `Note` field's text.
+    pub note: String,
+}
+
+impl Persisted for Kept {
+    const NAME: &'static str = "reference";
+    const VERSION: u32 = 1;
+}
+
+/// The reference app's scope: the store of what it keeps ([`Kept`]), when
+/// the run keeps anything.
+#[derive(Debug)]
+pub struct Keep {
+    store: Option<Store<Kept>>,
+}
+
+impl Keep {
+    /// The scope's closure ([`run`]): [`Self::open_in`] with the run's
+    /// session and the app's data folder.
+    pub fn open(cx: &mut LaunchCx<'_>) -> Self {
+        Self::open_in(cx.last_launch(), cx.identity().data_dir())
+    }
+
+    /// The store in `dir`, unless the run keeps no session (`last` is
+    /// [`LastLaunch::Off`]: `KUI_SESSION=off`, a session of `None`, or no
+    /// data folder) or there is no `dir`. A run that restores no window
+    /// restores none of the app's state either, so a measuring run opens
+    /// the same screen every time and writes nothing. A store that cannot
+    /// open (another instance of the app holds it, or the folder cannot be
+    /// made) keeps nothing this run.
+    #[must_use]
+    pub fn open_in(last: LastLaunch, dir: Option<&Path>) -> Self {
+        let store = match (last, dir) {
+            (LastLaunch::Off, _) | (_, None) => None,
+            (_, Some(dir)) => Store::open(dir, StoreOptions::default())
+                .ok()
+                .map(|(store, _)| store),
+        };
+        Self { store }
+    }
+
+    /// Whether this run keeps anything: its store is open.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// What the last launch kept, or the defaults with no store open.
+    #[must_use]
+    pub fn kept(&self) -> Kept {
+        self.store
+            .as_ref()
+            .map_or_else(Kept::default, |store| store.read(Kept::clone))
+    }
+
+    /// Keep `kept`, with a store open: its save thread writes it, and the
+    /// run's exit flush makes it durable.
+    pub fn keep(&self, kept: Kept) {
+        if let Some(store) = &self.store {
+            store.set(kept);
+        }
+    }
+}
+
+/// `text` cut to [`FIELD_CAPACITY`] bytes, on a character's boundary: a
+/// kept text that a hand edit made longer than a field holds.
+fn clamped(text: &str) -> &str {
+    &text[..text.floor_char_boundary(FIELD_CAPACITY)]
 }
 
 state! {
@@ -201,6 +310,36 @@ impl Reference {
             scroll,
             styles: AppStyles::IDS,
         }
+    }
+
+    /// [`Self::new`], starting from what `keep` kept (the counter and the
+    /// fields' text, each field's cut to [`FIELD_CAPACITY`] bytes) and
+    /// keeping them again as the window closes. With no store open it is
+    /// [`Self::new`]: the defaults, and nothing kept.
+    #[must_use]
+    pub fn keeping(cx: &mut Setup<'_, '_>, keep: &Arc<Keep>) -> Self {
+        let screen = Self::new(cx);
+        if !keep.is_open() {
+            return screen;
+        }
+        let kept = keep.kept();
+        let _ = cx.update(screen.app, |app, marks| {
+            let _ = app.count.set(marks, kept.count);
+            let _ = app.count_text.set(marks, format_count(kept.count));
+            let _ = app.name.set_text(marks, clamped(&kept.name));
+            let _ = app.note.set_text(marks, clamped(&kept.note));
+        });
+        let keep = Arc::clone(keep);
+        cx.on_close(move |lease| {
+            if let Some(app) = lease.state(screen.app) {
+                keep.keep(Kept {
+                    count: *app.count.get(lease),
+                    name: app.name.text(lease).to_owned(),
+                    note: app.note.text(lease).to_owned(),
+                });
+            }
+        });
+        screen
     }
 
     /// Counter and form state handle.

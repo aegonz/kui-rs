@@ -31,6 +31,8 @@ url_schemes = ["kuiref"]
 # The facade's reserved `table` and `actions` features, empty until MT-12
 # and MT-27 fill them.
 kui = { workspace = true, features = ["table", "actions"] }
+# What the app keeps across launches: `Kept`, a kui-persist store's type.
+serde.workspace = true
 
 [dev-dependencies]
 # The tests run kui-app's harness through `kui::testing`, and the login
