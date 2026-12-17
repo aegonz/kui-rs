@@ -27,7 +27,7 @@ use kui_tokio::outbox;
 use kui_types::FramePath;
 use kui_types::wake_defer::{self, counts};
 
-const SOON: Duration = Duration::from_secs(2);
+mod timing;
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -38,16 +38,11 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("a runtime")
 }
 
-/// Wait until `taken` reads `n`.
+/// Wait until `taken` reads `n`, for up to a minute of the test's own
+/// counted time (`timing`): a stop of the test run (a timing check's
+/// freeze) counts little of it (F-996).
 fn taken_by_then(taken: &AtomicU64, n: u64) -> bool {
-    let until = Instant::now() + SOON;
-    while Instant::now() < until {
-        if taken.load(Ordering::Acquire) >= n {
-            return true;
-        }
-        std::thread::sleep(Duration::from_micros(100));
-    }
-    taken.load(Ordering::Acquire) >= n
+    timing::until(|| taken.load(Ordering::Acquire) >= n)
 }
 
 /// The consumer took nothing more for `span`.

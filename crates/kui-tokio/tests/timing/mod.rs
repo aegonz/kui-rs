@@ -1,5 +1,5 @@
 //! Orderings and time that a stopped or loaded machine cannot break
-//! (F-996), for the call and keyed-calls tests.
+//! (F-996), for the tests that wait on a runtime, a task or a socket.
 //!
 //! While a timing check or a window run holds the machine, its fence stops
 //! other test runs (SIGSTOP), threads and runtime workers together, for
@@ -174,11 +174,29 @@ impl Drop for Go {
 /// `rx`'s next message, waiting up to [`MUST_COME`] of [`Running`] time:
 /// a stop of the machine while it waits counts little.
 pub fn recv<T>(rx: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvTimeoutError> {
+    recv_took(rx).0
+}
+
+/// [`recv`], and the [`Running`] time it waited.
+pub fn recv_took<T>(rx: &mpsc::Receiver<T>) -> (Result<T, mpsc::RecvTimeoutError>, Duration) {
     let mut running = Running::new();
     loop {
         match rx.recv_timeout(Duration::from_millis(5)) {
             Err(mpsc::RecvTimeoutError::Timeout) if running.poll() < MUST_COME => {}
-            other => return other,
+            other => return (other, running.poll()),
         }
     }
+}
+
+/// Polls `done` every millisecond until it holds, for up to [`MUST_COME`]
+/// of [`Running`] time; whether it held.
+pub fn until(mut done: impl FnMut() -> bool) -> bool {
+    let mut running = Running::new();
+    while running.poll() < MUST_COME {
+        if done() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    done()
 }

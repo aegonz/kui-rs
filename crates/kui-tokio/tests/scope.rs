@@ -2,6 +2,12 @@
 //! state that owns them, with a parent's cancel or close, at a grace's end,
 //! and with a window's close; a cancelled scope refuses new tasks; a close
 //! is bounded and returns early when it can; a panic is logged once.
+//!
+//! Each wait for a task's end polls for up to a minute of the test's own
+//! counted time (`timing`): a stop of the test run (a timing check's
+//! freeze) counts little of it (F-996).
+
+mod timing;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -13,8 +19,6 @@ use kui_core::inbox::{Inbox, Never};
 use kui_core::phase::{Config, Untracked};
 use kui_tokio::{Cancelled, Scope, Sender};
 use tokio::runtime::{Builder, Handle, Runtime};
-
-const SOON: Duration = Duration::from_secs(1);
 
 fn workers() -> Runtime {
     Builder::new_multi_thread()
@@ -87,8 +91,8 @@ kui_core::state! {
 
 /// B5: removing the state that owns a scope ends its task, parked on a
 /// full inbox in `ready()`: the inbox closes first (it gets `Closed`, with
-/// a grace to see it), and the task ends within a second, its canary
-/// dropped. With no grace the task is ended at once.
+/// a grace to see it), and the task ends well inside the grace (in counted
+/// time), its canary dropped. With no grace the task is ended at once.
 #[test]
 fn removing_the_state_ends_a_task_parked_in_ready() {
     for grace in [Duration::ZERO, Duration::from_secs(5)] {
@@ -118,18 +122,17 @@ fn removing_the_state_ends_a_task_parked_in_ready() {
             });
             st
         });
-        parking.recv_timeout(SOON).expect("the task started");
+        timing::recv(&parking).expect("the task started");
         std::thread::sleep(Duration::from_millis(20));
         harness.edit(|lease| assert!(lease.remove_state(st)));
-        dropped
-            .recv_timeout(SOON)
-            .expect("the task's canary dropped within 1 s");
+        let (ended, took) = timing::recv_took(&dropped);
+        ended.expect("the task's canary dropped");
         if !grace.is_zero() {
-            assert_eq!(
-                seen.recv_timeout(SOON),
-                Ok(true),
-                "the parked send saw Closed"
+            assert!(
+                took < grace,
+                "the task ended at the grace's end ({took:?} counted), not on Closed"
             );
+            assert_eq!(timing::recv(&seen), Ok(true), "the parked send saw Closed");
         }
     }
 }
@@ -163,9 +166,7 @@ fn a_window_close_ends_every_task() {
     });
     drop(harness);
     for (i, dropped) in dropped.iter().enumerate() {
-        dropped
-            .recv_timeout(SOON)
-            .unwrap_or_else(|_| panic!("canary {i} lived on"));
+        timing::recv(dropped).unwrap_or_else(|_| panic!("canary {i} lived on"));
     }
 }
 
@@ -180,7 +181,7 @@ fn a_parents_cancel_ends_its_childrens_tasks() {
     child.spawn(|_| stuck(canary)).expect("an open scope");
     assert_eq!((parent.live(), child.live()), (1, 1));
     parent.cancel();
-    dropped.recv_timeout(SOON).expect("the child's task ended");
+    timing::recv(&dropped).expect("the child's task ended");
     assert_eq!(
         child.spawn(|_| async {}),
         Err(Cancelled),
@@ -190,11 +191,7 @@ fn a_parents_cancel_ends_its_childrens_tasks() {
 }
 
 fn wait_until(done: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + SOON;
-    while !done() {
-        assert!(std::time::Instant::now() < deadline, "timed out");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    assert!(timing::until(done), "timed out");
 }
 
 /// A grace (paused clock): the drop cancels the soft token, the task sends
@@ -259,7 +256,7 @@ fn a_close_dropped_unpolled_still_ends_the_subtree() {
     let (canary, dropped) = canary();
     scope.spawn(|_| stuck(canary)).expect("an open scope");
     drop(scope.close(Duration::from_mins(1)));
-    dropped.recv_timeout(SOON).expect("the stuck task ended");
+    timing::recv(&dropped).expect("the stuck task ended");
 }
 
 /// A parent's close counts a live child's stuck task: it waits `within`,
@@ -350,7 +347,7 @@ fn a_deep_task_counts_in_every_ancestor() {
         .expect("an open scope");
     assert!(chain.iter().all(|scope| scope.live() == 1), "{chain:?}");
     chain[0].cancel();
-    dropped.recv_timeout(SOON).expect("the deep task ended");
+    timing::recv(&dropped).expect("the deep task ended");
     wait_until(|| chain.iter().all(|scope| scope.live() == 0));
 }
 
@@ -448,19 +445,15 @@ fn a_panic_is_logged_once_and_the_siblings_run_on() {
             panic!("planted");
         })
         .expect("an open scope");
-    planted_dropped
-        .recv_timeout(SOON)
-        .expect("the panicked task ended");
+    timing::recv(&planted_dropped).expect("the panicked task ended");
     wait_until(|| scope.live() == 1);
     assert_eq!(errors.0.load(Ordering::SeqCst) - before, 1, "logged once");
     go.send(()).expect("the sibling waits");
-    ticks.recv_timeout(SOON).expect("the sibling ran on");
+    timing::recv(&ticks).expect("the sibling ran on");
     let (canary, dropped) = canary();
     scope.spawn(|_| stuck(canary)).expect("an open scope");
     scope.cancel();
-    dropped
-        .recv_timeout(SOON)
-        .expect("the cancelled task ended");
+    timing::recv(&dropped).expect("the cancelled task ended");
     assert_eq!(
         errors.0.load(Ordering::SeqCst) - before,
         1,

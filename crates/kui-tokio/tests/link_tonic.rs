@@ -6,7 +6,9 @@
 //! stream, a refused connect is `Unavailable`, and HTTP/2 keepalive finds a
 //! half-open connection.
 //!
-//! Real sockets and real time: each wait is bounded and polls.
+//! Real sockets and real time: each wait polls, bounded in the test's own
+//! counted time (`timing`), which a stop of the test run (a timing check's
+//! freeze) barely moves (F-996).
 
 use std::convert::Infallible;
 use std::future::{Future, Ready, ready};
@@ -41,6 +43,8 @@ use tonic::server::{Grpc, ServerStreamingService, UnaryService};
 use tonic::transport::Endpoint;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Code, Status};
+
+mod timing;
 
 const STREAM: &str = "/kui.test.Feed/Stream";
 const ECHO: &str = "/kui.test.Feed/Echo";
@@ -491,15 +495,16 @@ impl App {
         });
     }
 
-    /// Drains until `done`, for at most 5 s; true if done.
+    /// Drains until `done`, for up to a minute of the test's own counted
+    /// time (`timing`); true if done.
     fn until(&mut self, rt: &Runtime, mut done: impl FnMut(&Self) -> bool) -> bool {
-        let end = Instant::now() + Duration::from_secs(5);
+        let mut running = timing::Running::new();
         loop {
             self.drain();
             if done(self) {
                 return true;
             }
-            if Instant::now() >= end {
+            if running.poll() >= timing::MUST_COME {
                 return false;
             }
             rt.block_on(async { tokio::time::sleep(ms(1)).await });
@@ -529,11 +534,13 @@ fn runtime() -> Runtime {
         .expect("a runtime")
 }
 
-/// Waits (real time, at most 5 s) until `done`; true if done.
+/// Waits until `done`, for up to a minute of the test's own counted time
+/// (`timing`: a stop of the test run, a timing check's freeze, counts
+/// little of it); true if done.
 fn wait(rt: &Runtime, mut done: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(5);
+    let mut running = timing::Running::new();
     while !done() {
-        if Instant::now() >= end {
+        if running.poll() >= timing::MUST_COME {
             return false;
         }
         rt.block_on(async { tokio::time::sleep(ms(1)).await });
@@ -770,7 +777,9 @@ fn proxy(rt: &Runtime, to: SocketAddr) -> Proxy {
 }
 
 /// How long a frozen path takes to fail the stream under `profile`, or
-/// `None` within 1.5 s.
+/// `None` within 1.5 s, both in the test's own counted time (`timing`): a
+/// stop of the test run inside the window counts little of it, and the
+/// keepalive's overdue ping goes out at the resume.
 fn half_open(profile: Profile) -> Option<Duration> {
     let rt = runtime();
     let server = serve(&rt);
@@ -781,16 +790,20 @@ fn half_open(profile: Profile) -> Option<Duration> {
     send(&first, &[Item::Open(1)]);
     assert!(app.until(&rt, |app| app.states() == [live(1)]));
     path.frozen.store(true, Ordering::Relaxed);
-    let at = Instant::now();
+    let mut running = timing::Running::new();
+    let mut took = Duration::ZERO;
     let failed = wait(&rt, || {
-        !lock(&app.ends).is_empty() || at.elapsed() > ms(1_500)
+        took = running.poll();
+        !lock(&app.ends).is_empty() || took > ms(1_500)
     });
-    (failed && !app.ends().is_empty()).then(|| at.elapsed())
+    (failed && !app.ends().is_empty()).then_some(took)
 }
 
 /// HTTP/2 keepalive finds a half-open connection: with pings every 100 ms
 /// and a 200 ms timeout, the frozen path fails the stream within 1.5 s.
-/// The control: with pings every minute the link stays Live.
+/// The control: with pings every hour the link stays Live (an hour, not a
+/// minute: a timing check's freeze stops the test run for minutes, and an
+/// overdue ping at the resume would end the stream).
 #[test]
 fn keepalive_finds_a_half_open_connection() {
     let quick = Profile {
@@ -801,7 +814,7 @@ fn keepalive_finds_a_half_open_connection() {
     let found = half_open(quick).expect("the frozen path fails the stream");
     eprintln!("keepalive: the frozen path failed the stream after {found:?}");
     let slow = Profile {
-        keepalive: Duration::from_mins(1),
+        keepalive: Duration::from_hours(1),
         ..quick
     };
     assert_eq!(half_open(slow), None, "control: no ping, no end");

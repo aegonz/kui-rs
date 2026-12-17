@@ -21,11 +21,15 @@
 //!
 //! The controls: a planted `Box` is counted, its free too; a `try_send` by
 //! value frees the payload it displaces, which shows as one free.
+//!
+//! Each wait polls for up to a minute of the test's own counted time
+//! (`timing`): a stop of the test run (a timing check's freeze) counts
+//! little of it (F-996).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kui_app::testing::{Env, Harness};
 use kui_core::cells::Local;
@@ -36,6 +40,8 @@ use kui_tokio::calls::{Calls, Rows};
 use kui_tokio::latest_table::LatestTable;
 use kui_tokio::outbox::{self, Rejected};
 use kui_tokio::{Call, Failure, Remote, Scope, Sender, Serve};
+
+mod timing;
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -134,9 +140,7 @@ fn steady_frames_with_parked_tasks_allocate_and_free_nothing() {
         });
     });
     for _ in 0..4 {
-        parked
-            .recv_timeout(Duration::from_secs(1))
-            .expect("a task started");
+        timing::recv(&parked).expect("a task started");
     }
     std::thread::sleep(Duration::from_millis(20));
     harness.assert_idle(0);
@@ -237,11 +241,11 @@ fn ten_thousand_queue_sends_with_held_wakes_allocate_and_free_nothing() {
     // A lost wake leaves the queue full: fail, rather than spin forever.
     let send = |tx: &mut outbox::Queue<Vec<u8>>, round: u32| {
         let frame = kui_types::wake_defer::scope();
-        let until = Instant::now() + Duration::from_secs(2);
+        let mut running = timing::Running::new();
         while tx.try_send_with(fill(round)) == Err(Rejected::Full(())) {
             assert!(
-                Instant::now() < until,
-                "the consumer took nothing for 2 s: a held wake was lost"
+                running.poll() < timing::MUST_COME,
+                "the consumer took nothing for a counted minute: a held wake was lost"
             );
             std::thread::yield_now();
         }
@@ -285,26 +289,46 @@ fn a_scope_that_fills_every_hold_slot_and_overflows_allocates_and_frees_nothing(
         .build()
         .expect("a runtime");
     let taken = Arc::new(AtomicU64::new(0));
+    // Each consumer's flag: set when its receive found its queue empty and
+    // left its waker (it parked), cleared when it takes. The flag is
+    // cleared before `taken` moves, so a test that sees every send taken
+    // and every flag set knows each consumer parked after its take.
+    let waiting: Arc<Vec<AtomicBool>> =
+        Arc::new((0..QUEUES).map(|_| AtomicBool::new(false)).collect());
     let mut txs: Vec<_> = (0..QUEUES)
-        .map(|_| {
+        .map(|i| {
             let (tx, mut rx) = outbox::queue::<u64>(8);
-            let taken = Arc::clone(&taken);
+            let (taken, waiting) = (Arc::clone(&taken), Arc::clone(&waiting));
             runtime.spawn(async move {
-                while rx.recv().await.is_some() {
+                // `recv`, saying when it parks.
+                while std::future::poll_fn(|cx| {
+                    let got = rx.poll_recv(cx);
+                    waiting[i].store(got.is_pending(), Ordering::Release);
+                    got
+                })
+                .await
+                .is_some()
+                {
                     taken.fetch_add(1, Ordering::Release);
                 }
             });
             tx
         })
         .collect();
-    // Every consumer has taken what was sent and parked: a lost wake fails.
+    // Every consumer has taken what was sent and parked again: a lost wake
+    // fails. An ordering, not a sleep: a consumer still awake at the next
+    // frame's send would need no wake, and its slot would not fill.
     let parked = |sent: u64| {
-        let until = Instant::now() + Duration::from_secs(2);
-        while taken.load(Ordering::Acquire) < sent {
-            assert!(Instant::now() < until, "a consumer was never woken");
+        let mut running = timing::Running::new();
+        while taken.load(Ordering::Acquire) < sent
+            || !waiting.iter().all(|parked| parked.load(Ordering::Acquire))
+        {
+            assert!(
+                running.poll() < timing::MUST_COME,
+                "a consumer was never woken, or never parked"
+            );
             std::thread::yield_now();
         }
-        std::thread::sleep(Duration::from_millis(1));
     };
     // One frame: a send to every queue inside one scope. Returns the
     // wakers held before the scope's end and the wakes that overflowed.
@@ -488,9 +512,9 @@ fn plain_calls(held: bool) -> (u64, u64, u64) {
         });
         drop(frame);
         let mut counts = Snapshot::now().since(before);
-        let until = std::time::Instant::now() + Duration::from_secs(2);
+        let mut running = timing::Running::new();
         while !settled(harness, n) {
-            assert!(std::time::Instant::now() < until, "call {n} never settled");
+            assert!(running.poll() < timing::MUST_COME, "call {n} never settled");
             counts.add(harness.step().allocs);
             std::thread::yield_now();
         }
@@ -568,10 +592,10 @@ fn heap_calls(fail_every: u64) -> ((u64, u64), Remote<String, String>) {
             });
         });
         let mut counts = Snapshot::now().since(before);
-        let until = std::time::Instant::now() + Duration::from_secs(2);
+        let mut running = timing::Running::new();
         // The probe's clone is outside the counted regions.
         while remote(harness).is_pending() {
-            assert!(std::time::Instant::now() < until, "call {n} never settled");
+            assert!(running.poll() < timing::MUST_COME, "call {n} never settled");
             counts.add(harness.step().allocs);
             std::thread::yield_now();
         }
@@ -708,9 +732,12 @@ fn keyed_rounds(plant: Option<u64>) -> (u64, u64, u64) {
         });
         drop(frame);
         let mut counts = Snapshot::now().since(before);
-        let until = std::time::Instant::now() + Duration::from_secs(2);
+        let mut running = timing::Running::new();
         while pending(harness) > 0 {
-            assert!(std::time::Instant::now() < until, "round {n} never settled");
+            assert!(
+                running.poll() < timing::MUST_COME,
+                "round {n} never settled"
+            );
             counts.add(harness.step().allocs);
             std::thread::yield_now();
         }
@@ -797,10 +824,10 @@ fn a_tables_owed_answers_are_reserved_on_its_worker() {
     let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
     let polls = Arc::new(Polls::default());
     let (table, st) = owing(&mut harness, &runtime, &polls);
-    let until = Instant::now() + Duration::from_secs(5);
     let wait = |harness: &mut Harness, what: &str, done: &dyn Fn(&mut Harness) -> bool| {
+        let mut running = timing::Running::new();
         while !done(harness) {
-            assert!(Instant::now() < until, "{what} never happened");
+            assert!(running.poll() < timing::MUST_COME, "{what} never happened");
             harness.step();
             std::thread::yield_now();
         }
