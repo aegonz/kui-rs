@@ -1644,6 +1644,8 @@ impl CoreWindow {
     /// since they last ran ([`Phases::take_locale_change`]), if anything
     /// did; again for a pin one of them makes, [`LOCALE_ROUNDS`] runs at
     /// most (past those, the pin stays owed to the next settle).
+    #[cold]
+    #[inline(never)]
     fn settle_locale(&mut self, mut change: LocaleChange) {
         for _ in 0..LOCALE_ROUNDS {
             change = change.union(self.phases.take_locale_change());
@@ -1657,7 +1659,9 @@ impl CoreWindow {
 
     /// Set the host's facts, with the app's locale handlers run before
     /// their readers are marked ([`Phases::set_facts_then`]), so a write of
-    /// theirs that no node reads asks for no frame either.
+    /// theirs that no node reads asks for no frame either. A pin one of
+    /// them made runs them again here: its mark went with the facts', so
+    /// no frame may come to settle it.
     #[cold]
     #[inline(never)]
     fn apply_locale(&mut self, facts: &kui_locale::LocaleFacts) {
@@ -1670,6 +1674,7 @@ impl CoreWindow {
             handler(&mut LocaleCx { lease, change });
         });
         self.on_locale = Some(handler);
+        self.settle_locale(LocaleChange::NONE);
     }
 
     #[cold]

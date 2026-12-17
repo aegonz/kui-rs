@@ -81,6 +81,29 @@ impl Body for Root {
     }
 }
 
+/// A pointer node that pins `pin` in its handler of the first Enter it
+/// gets, and logs it.
+struct Pinner {
+    pin: Option<Arc<Locale>>,
+    log: Log,
+}
+
+impl Body for Pinner {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(50.0, 50.0)
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        if let Event::Enter = event
+            && let Some(pin) = self.pin.take()
+        {
+            self.log.lock().expect("log").push("enter".to_owned());
+            assert!(cx.lease().pin_locale(Some(pin)));
+        }
+        Handled::No
+    }
+}
+
 /// Where a window's app code pins a locale: the routes a pin takes in an
 /// app, each settled by the window on its own.
 #[derive(Default)]
@@ -199,6 +222,17 @@ fn french() -> Arc<Locale> {
         Locale::builder()
             .id("fr_FR", "fr", "FR")
             .marks(',', '\u{202f}')
+            .build()
+            .0,
+    )
+}
+
+/// A locale whose decimal mark is a dot, as the ASCII one's is.
+fn swiss() -> Arc<Locale> {
+    Arc::new(
+        Locale::builder()
+            .id("de_CH", "de", "CH")
+            .marks('.', '\u{2019}')
             .build()
             .0,
     )
@@ -577,12 +611,13 @@ fn a_pin_in_a_click_handler_runs_the_handlers_before_its_frame() {
 
 /// A pin a locale handler makes runs the handlers again in the same
 /// settle, before the frame: a handler that sends one locale on to
-/// another (a redirect) shows the second, with the handlers' text in it.
+/// another (a redirect, German's comma to a dot) shows the second, with
+/// the handlers' text in it.
 #[test]
 fn a_handlers_own_pin_runs_them_again_before_the_frame() {
     let (mut harness, log, labels) = window_with(Pins {
         click: Some(german()),
-        redirect: Some((german(), french())),
+        redirect: Some((german(), swiss())),
         ..Pins::default()
     });
     let label = mount(&mut harness, Reads::Label(labels));
@@ -592,8 +627,68 @@ fn a_handlers_own_pin_runs_them_again_before_the_frame() {
     harness.pointer_click(100.0, 100.0);
     let _ = harness.step();
     assert_eq!(taken(&log), ["down", "locale locale", "locale locale"]);
-    assert_eq!(reader(&harness, locale).locale, "fr_FR");
-    assert_eq!(reader(&harness, label).label, "1,5", "in the same frame");
+    assert_eq!(reader(&harness, locale).locale, "de_CH");
+    assert_eq!(reader(&harness, label).label, "1.5", "in the same frame");
+}
+
+/// A pin a locale handler makes as the OS's locale changes runs the
+/// handlers again in that event, though no node reads the locale: the
+/// pin's mark went with the facts', so no frame would come to settle it.
+#[test]
+fn a_handlers_pin_in_an_os_change_runs_them_again_in_it() {
+    let (mut harness, log, labels) = window_with(Pins {
+        redirect: Some((german(), swiss())),
+        ..Pins::default()
+    });
+    let _ = harness.steps(4);
+    harness.locale(facts(&german(), day(16), 0, 1));
+    let _ = harness.steps(2);
+    assert_eq!(taken(&log), ["locale locale today", "locale locale"]);
+    assert_eq!(label_now(&mut harness, labels), "1.5", "the redirect's");
+}
+
+/// A pin made in an Enter the hover's re-test delivers after a frame (a
+/// node mounted under a resting pointer) runs the handlers before the
+/// frame that shows it: every frame builds by dispatching first, so no
+/// frame shows the locale's readers in the pinned locale beside the
+/// handlers' text in the old one.
+#[test]
+fn a_pin_in_a_hover_retests_enter_shows_no_mixed_frame() {
+    let (mut harness, log, labels) = window(None);
+    let label = mount(&mut harness, Reads::Label(labels));
+    let locale = mount(&mut harness, Reads::Locale);
+    harness.pointer_move(20.0, 20.0);
+    let _ = harness.steps(4);
+    let _ = taken(&log);
+
+    let pinner = Pinner {
+        pin: Some(german()),
+        log: Arc::clone(&log),
+    };
+    harness.edit(|lease| {
+        let root = lease.root();
+        let spec = MountSpec {
+            flags: NodeFlags::POINTER,
+            ..MountSpec::new(NodeKind::new(2)).segment(SegmentSpec::default())
+        };
+        lease
+            .mount(Some(root), At::End, spec, pinner)
+            .expect("the pinner mounts");
+    });
+    for step in 0..6 {
+        let _ = harness.step();
+        let shown = (
+            reader(&harness, locale).locale.clone(),
+            reader(&harness, label).label.clone(),
+        );
+        assert!(
+            shown.0 != "de_DE" || shown.1 == "1,5",
+            "step {step}: a mixed frame {shown:?}"
+        );
+    }
+    assert_eq!(taken(&log), ["enter", "locale locale"]);
+    assert_eq!(reader(&harness, locale).locale, "de_DE");
+    assert_eq!(reader(&harness, label).label, "1,5");
 }
 
 /// Council I2: a pin in an app event's handler runs the locale handlers in
@@ -633,7 +728,7 @@ fn a_pin_in_an_appearance_handler_runs_the_handlers_with_it() {
     harness.run_until(now);
     let builds = harness.core().builds();
 
-    harness.color_scheme(SystemColorScheme::Dark);
+    harness.color_scheme(SystemColorScheme::Light);
     let _ = harness.steps(2);
     assert_eq!(taken(&log), ["appearance", "locale locale"]);
     assert_eq!(label_now(&mut harness, labels), "1,5");
