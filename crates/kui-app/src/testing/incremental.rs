@@ -5880,6 +5880,9 @@ pub enum Check {
     /// The window's states are not the model's: their count, or a pane's
     /// owned value.
     States,
+    /// The window's focus is not the model's: an arm's pop-up root or none
+    /// ([`portals::Arm`]).
+    Focus,
 }
 
 /// A run's shape.
@@ -6321,7 +6324,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
     let mut batch = Vec::with_capacity(8);
     let mut removed = Vec::new();
     let mut failures = Vec::new();
-    let mut fresh_owed = false;
+    let mut fresh_owed = None;
     while summary.ops < run.ops {
         let (woke, quiet, structure) = next_batch(
             &mut rng,
@@ -6380,6 +6383,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
         check_step(&reference, &live, seen.step.builds != 0, &mut failures);
         if run.portals {
             check_pops(&reference, &mut live, &mut failures);
+            check_focus(&reference, &live, &mut failures);
         }
         check_hits(
             &reference,
@@ -6402,17 +6406,14 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
             summary.segment_removals += last.removed.len() as u64;
         }
         before = want_drawn;
-        // A fresh window runs what the live one deferred: the comparison
-        // waits for a step with nothing deferred.
-        fresh_owed |= summary.steps % run.fresh_every == 0;
-        // A pop-up owed or fading puts it off too: a fresh window
-        // declares the open ones only.
-        if fresh_owed && reference.deferred.is_empty() && reference.pops.settled() {
-            fresh_owed = false;
-            summary.fresh += 1;
-            let sets = check_fresh(&reference, &live, &mut failures);
-            reference.pops.count_fresh(sets);
-        }
+        fresh_owed = fresh_step(
+            run,
+            &mut reference,
+            &live,
+            &mut summary,
+            &mut failures,
+            fresh_owed,
+        );
         failures.retain(|(check, _)| !run.ignore.contains(check));
         if !failures.is_empty() {
             return Err(Failure::new(run, &summary, failures, batch));
@@ -6770,6 +6771,47 @@ fn check_hits(
     summary.indexed += u64::from(live.phases().hit_indexes() > 0);
 }
 
+/// The fresh comparison owed every `run.fresh_every` steps (`owed`: none,
+/// or whether it was put off), made at the first step with nothing
+/// deferred (a fresh window runs what the live one deferred) and no
+/// pop-up owed or fading (a fresh window declares the open ones only).
+/// A replay that would close a popover the live window keeps open puts it
+/// off too, counted once ([`Reference::fresh_refocuses`]): the pop-ups'
+/// runs hold a floor on the share made at once, and a comparison put off
+/// must differ, or the skip hid nothing and fails. Returns `owed` after
+/// the step.
+fn fresh_step(
+    run: &Run,
+    reference: &mut Reference,
+    live: &Live,
+    summary: &mut Summary,
+    failures: &mut Vec<(Check, String)>,
+    owed: Option<bool>,
+) -> Option<bool> {
+    let due = summary.steps.is_multiple_of(run.fresh_every);
+    let owed = owed.or(due.then_some(false));
+    let put_off = owed?;
+    if !reference.deferred.is_empty() || !reference.pops.settled() {
+        return owed;
+    }
+    if run.portals && reference.fresh_refocuses() {
+        if !put_off {
+            reference.skip_fresh();
+        }
+        let mut seen = Vec::new();
+        check_fresh(reference, live, &mut seen);
+        if seen.is_empty() {
+            let detail = "a fresh check put off for the focus found the windows equal";
+            failures.push((Check::Fresh, detail.to_owned()));
+        }
+        return Some(true);
+    }
+    summary.fresh += 1;
+    let sets = check_fresh(reference, live, failures);
+    reference.pops.count_fresh(sets);
+    None
+}
+
 /// A fresh window rebuilt from the model's ops, against the live one.
 /// Returns whether its pop-up roots were compared as a set (their opening
 /// order could not be replayed).
@@ -6873,6 +6915,21 @@ fn check_fresh(reference: &Reference, live: &Live, failures: &mut Vec<(Check, St
         ));
     }
     !faithful
+}
+
+/// The window's focus against the model's.
+fn check_focus(reference: &Reference, live: &Live, failures: &mut Vec<(Check, String)>) {
+    let seen = live.phases().focused().map(|id| live.key_of(id));
+    let want = reference.pops.focus();
+    if seen != want {
+        failures.push((
+            Check::Focus,
+            format!(
+                "the window's focus {seen:?}; the model's {want:?}: {}",
+                reference.pops.focus_story()
+            ),
+        ));
+    }
 }
 
 /// The window's pop-up table against the model's: its counts, and the

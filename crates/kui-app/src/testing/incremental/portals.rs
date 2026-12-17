@@ -16,21 +16,35 @@
 //! - the opening placement and the anchor pass, with anchor visibility
 //!   from the model's own rects;
 //! - the hide rows, and the enters and exits on the frame clock, by the
-//!   rows they write (what a row shows is a record, out of scope).
+//!   rows they write (what a row shows is a record, out of scope);
+//! - the focus the arms take and give back (`focus`): a pop-up is drawn
+//!   generic, or as a widget's preset ([`Arm`]): a popover, whose close
+//!   when the focus leaves it the model follows, or a sheet, modal.
 //!
 //! Pop-up nodes are not model nodes: the model projects them from its
-//! table, and [`Check::Popups`](super::Check::Popups) and
-//! [`Check::States`](super::Check::States) check the table's counts and the
-//! owned states.
+//! table, and [`Check::Popups`](super::Check::Popups),
+//! [`Check::States`](super::Check::States) and
+//! [`Check::Focus`](super::Check::Focus) check the table's counts, the
+//! owned states and the focus. A fresh comparison whose replay would
+//! close a popover the live window keeps open is put off, and counted
+//! ([`Cover::fresh_skipped`]): the runs hold a floor on its share.
 //!
 //! Out of scope, for a later change: panes that paint or take hits,
 //! hits through the placement offset, input, the anchor-move dismissal,
-//! and records or FULL replays under a placement row. A refusal in a
+//! and records or FULL replays under a placement row; the arms' gap,
+//! margin and dim, which show only in a placement row; a focus on a model
+//! node (an arm is anchored to a window edge and never declared in a
+//! generic pop-up, so a close never gives the focus to its anchor); and
+//! the tooltip and toast presets. A refusal in a
 //! fading root cannot be reached by these draws: a pane in one builds only
 //! for an owned-state write, and names nothing there. The quiet unmounts
 //! the table makes are outside the retired-id and freed-row checks. The
 //! draws never re-declare an entry whose content holds a modal (the fresh
-//! window could not open the modal before its host's new root).
+//! window could not open the modal before its host's new root). The
+//! model hands a return target on ([`Cover::hand_ons`]), but no run gives
+//! the focus back to one: a core that handed none on passes every seed,
+//! and the core's own pop-up tests check that restore
+//! (`a_menu_swapped_for_a_sheet_hands_on_its_return_target`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,7 +55,7 @@ use kui_core::input::{Event, Handled, Point};
 use kui_core::layout::{Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, NodeTable, RecordReserve};
 use kui_core::overlay::{
-    Anchor, Dismiss, Edge, Hits, MAX_POPUPS, Motion, Place as Rules, PopupSpec, Side, Tier,
+    Anchor, Dismiss, Edge, Focus, Hits, MAX_POPUPS, Motion, Place as Rules, PopupSpec, Side, Tier,
 };
 use std::time::Duration;
 
@@ -51,6 +65,8 @@ use kui_core::phase::{
 };
 
 use super::{Env, Key, Leaf, Live, Op, Place, Projected, Reference, Rng, Root, Run};
+
+mod focus;
 
 /// An owner's kind: plain by every rule (see `rules`), drawn only here.
 pub const OWNER_KIND: u16 = 20;
@@ -146,6 +162,90 @@ const EDGES: [Edge; 9] = [
     Edge::Center,
 ];
 
+/// Which control's preset a pop-up is drawn as.
+///
+/// Design 1.4 §12: each pop-up control joins the random sequence. A
+/// generic pop-up's tier, hit rule, modality and resize rule are drawn
+/// freely; an arm's are its control's preset
+/// (`kui_widgets::popup::Popup`), which [`arm_spec`] copies and a test of
+/// the crate pins against the widgets'.
+///
+/// What an arm adds to the model is its focus ([`Focus::Into`]): the
+/// focus goes into it at its opening and back at its close, and a
+/// popover closes when the focus leaves it ([`Dismiss::FOCUS_OUT`]). Its
+/// other rules wait for input, which the oracle sends none of, and its
+/// gap, margin and dim show in its placement row, which the model does
+/// not hold (see the module doc). An arm is anchored to a window edge, and
+/// a generic pop-up never declares one, so the focus is only ever an arm's
+/// root or nowhere: a model node never takes it. The menu and alert
+/// presets are not drawn: the alert's spec is the sheet's (its answers
+/// show only with input), and the menu, a popover that blocks hits, joins
+/// with the tooltip and toast presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arm {
+    /// Drawn freely; it keeps the focus where it is.
+    Generic,
+    /// A popover: [`Tier::Float`], passing presses outside it, the focus
+    /// into it, closed by the focus leaving it.
+    Popover,
+    /// A sheet: [`Tier::Modal`] and modal, blocking, at the window's
+    /// centre, the focus into it.
+    Sheet,
+}
+
+impl Arm {
+    /// Where the focus goes at its opening: into an arm. A new rule mounts
+    /// a kept pop-up anew (`Phases::name_popup`).
+    pub const fn focus(self) -> Focus {
+        match self {
+            Self::Generic => Focus::Keep,
+            Self::Popover | Self::Sheet => Focus::Into,
+        }
+    }
+
+    /// It takes the focus at its opening ([`Focus::Into`]).
+    pub const fn takes_focus(self) -> bool {
+        matches!(self.focus(), Focus::Into)
+    }
+
+    /// It closes when the focus leaves it ([`Dismiss::FOCUS_OUT`]).
+    pub const fn focus_out(self) -> bool {
+        matches!(self, Self::Popover)
+    }
+}
+
+/// The spec of `arm`'s preset at `anchor`.
+///
+/// Its enter and exit `motions` stand in place of the theme's:
+/// [`Arm::Generic`] is [`PopupSpec::new`] below its anchor. The widgets'
+/// presets with no theme metrics give the same spec (a test of the crate
+/// holds them equal).
+#[must_use]
+pub const fn arm_spec(arm: Arm, anchor: Anchor, motions: [Motion; 2]) -> PopupSpec {
+    let mut spec = PopupSpec::new(anchor, Rules::new(Side::Below));
+    match arm {
+        Arm::Generic => {}
+        Arm::Popover => {
+            spec.place.gap = 4.0;
+            spec.focus = Focus::Into;
+            spec.dismiss = Dismiss::OUTSIDE_PRESS
+                .with(Dismiss::CANCEL)
+                .with(Dismiss::FOCUS_OUT)
+                .with(Dismiss::KEY_ELSEWHERE);
+        }
+        Arm::Sheet => {
+            spec.tier = Tier::Modal;
+            spec.hits = Hits::Block;
+            spec.modal = true;
+            spec.focus = Focus::Into;
+            spec.dismiss = Dismiss::CANCEL;
+        }
+    }
+    spec.enter = motions[0];
+    spec.exit = motions[1];
+    spec
+}
+
 /// What a pop-up is placed against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Aim {
@@ -178,6 +278,9 @@ pub struct Pop {
     pub size: u8,
     /// Its pane owns a state, made holding this value at its mount.
     pub seed: Option<u8>,
+    /// The control it is drawn as: its tier, hit rule, modality and resize
+    /// rule are that control's.
+    pub arm: Arm,
 }
 
 impl Pop {
@@ -225,6 +328,9 @@ pub enum Edit {
     Inner(u8, Option<Pop>),
     /// The key's pane's pop-up.
     Sub(u8, Option<Pop>),
+    /// The key's entry out and a new one last, in one Build: a sheet
+    /// swapped for the popover that opened it.
+    Swap(u8, Decl),
 }
 
 impl Edit {
@@ -236,7 +342,7 @@ impl Edit {
     /// The key of the entry it changes.
     const fn pkey(&self) -> u8 {
         match *self {
-            Self::Open(decl) => decl.pkey,
+            Self::Open(decl) | Self::Swap(_, decl) => decl.pkey,
             Self::Close(pkey)
             | Self::Respec(pkey, _)
             | Self::Inner(pkey, _)
@@ -330,6 +436,15 @@ pub(super) fn edit_list(
             sub: opt(decl.sub)?,
         }),
         Edit::Close(pkey) => decls.retain(|decl| decl.pkey != pkey),
+        Edit::Swap(pkey, decl) => {
+            decls.retain(|decl| decl.pkey != pkey);
+            decls.push(LiveDecl {
+                pkey: decl.pkey,
+                pop: resolve(decl.pop, ids)?,
+                inner: opt(decl.inner)?,
+                sub: opt(decl.sub)?,
+            });
+        }
         Edit::Respec(pkey, pop) => {
             let at = find(decls, pkey)?;
             decls[at].pop = resolve(pop, ids)?;
@@ -346,19 +461,29 @@ pub(super) fn edit_list(
     Ok(())
 }
 
-/// `pop`'s spec, placed against `anchor`.
+/// `pop`'s spec, placed against `anchor`: an arm's preset, or a generic
+/// pop-up's drawn rules.
 fn popup_spec(pop: &Pop, anchor: Anchor) -> PopupSpec {
-    let mut spec = PopupSpec::new(anchor, Rules::new(Side::Below));
-    spec.tier = pop.tier;
-    spec.hits = if pop.block { Hits::Block } else { Hits::Pass };
-    spec.modal = pop.modal;
-    spec.dismiss = if pop.resize {
-        Dismiss::RESIZE
-    } else {
-        Dismiss::NONE
-    };
-    spec.enter = pop.enter();
-    spec.exit = pop.exit();
+    let mut spec = arm_spec(pop.arm, anchor, [pop.enter(), pop.exit()]);
+    if pop.arm == Arm::Generic {
+        spec.tier = pop.tier;
+        spec.hits = if pop.block { Hits::Block } else { Hits::Pass };
+        spec.modal = pop.modal;
+        spec.dismiss = if pop.resize {
+            Dismiss::RESIZE
+        } else {
+            Dismiss::NONE
+        };
+    }
+    debug_assert!(
+        (
+            spec.tier,
+            spec.hits == Hits::Block,
+            spec.modal,
+            spec.dismiss.contains(Dismiss::RESIZE)
+        ) == (pop.tier, pop.block, pop.modal, pop.resize),
+        "an arm drawn with other rules than its preset's: {pop:?}"
+    );
     spec
 }
 
@@ -665,6 +790,8 @@ enum Why {
     AnchorGone,
     /// A modal opened over it.
     Modal,
+    /// The focus left it ([`Dismiss::FOCUS_OUT`]).
+    FocusOut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -815,6 +942,13 @@ struct Entry {
     drawn: Pose,
     /// Its opening's stamp.
     opened: u64,
+    /// The focus its opening placement took it from, followed back past
+    /// the pop-ups then on their way out: where its close gives it back.
+    ret: Option<Key>,
+    /// Its opening asked the focus into it.
+    took: bool,
+    /// Its fade gave up the input it held (`Phases::retire_root`).
+    retired: bool,
 }
 
 /// What a portal run covered.
@@ -832,8 +966,8 @@ pub struct Cover {
     pub exiting: u64,
     /// Fades evicted from a full table.
     pub evictions: u64,
-    /// Owes, by reason: resize, anchor gone, modal.
-    pub owed: [u64; 3],
+    /// Owes, by reason: resize, anchor gone, modal, the focus gone out.
+    pub owed: [u64; 4],
     /// Pop-ups opened in a content, and in a pane.
     pub nested: [u64; 2],
     /// Entries removed with their owner.
@@ -864,6 +998,31 @@ pub struct Cover {
     /// Motions ended at a frame that showed as their end before their
     /// time was up.
     pub early_ends: u64,
+    /// Arms opened: popovers and sheets.
+    pub arms: [u64; 2],
+    /// Focus moves: into a pop-up, back to one, and to none.
+    pub focus_moves: [u64; 3],
+    /// Closes that asked the focus back, and those whose ask landed.
+    pub restores: [u64; 2],
+    /// Asks the modal trap refused: a pop-up below a modal one.
+    pub trapped: u64,
+    /// Focuses a modal root's mount cleared.
+    pub modal_clears: u64,
+    /// Fades that gave up a focus in them.
+    pub retires: u64,
+    /// Focuses that went with their unmounted pop-up.
+    pub dropped: u64,
+    /// Fresh checks put off, each once: replayed one pop-up a step, the
+    /// fresh window's focus would close a popover the live window keeps
+    /// open.
+    pub fresh_skipped: u64,
+    /// Openings whose return target was followed back past a pop-up on
+    /// its way out to another node.
+    pub chased: u64,
+    /// Restores asked to a node below the closing pop-up, a modal one.
+    pub restores_past_modal: u64,
+    /// Return targets a pop-up a modal's opening closed handed on.
+    pub hand_ons: u64,
 }
 
 /// The model's pop-up table, beside the [`Reference`]'s nodes.
@@ -910,7 +1069,34 @@ pub(super) struct Pops {
     latched_names: u32,
     /// The frame clock, in steps.
     step: u64,
+    /// The node with the focus, as kui-core's dispatch keeps it (an arm's
+    /// root, or none: see [`Arm`]).
+    focus: Option<Key>,
+    /// The focus ask waiting (`Asked`).
+    asked: Ask,
+    /// A modal root mounted since the last focus check.
+    modal_clear: bool,
     cover: Cover,
+}
+
+/// A focus ask waiting, as kui-core's `Asked`: the oracle sends no input
+/// and no program ask, so it never clears.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Ask {
+    #[default]
+    No,
+    /// An opening's ask into its root.
+    To(Key),
+    /// A close's ask back: the weakest.
+    Restore(Key),
+    /// A fade gave up the focus in it: weaker still.
+    Retire,
+}
+
+impl Ask {
+    const fn waits(self) -> bool {
+        !matches!(self, Self::No)
+    }
 }
 
 /// The viewport as the anchor pass compares it.
@@ -926,7 +1112,11 @@ fn view_of(reference: &Reference) -> [u32; 3] {
 impl Pops {
     /// Whether the table holds no pop-up, no list and no unmount to settle.
     fn idle(&self) -> bool {
-        self.list.is_empty() && self.decls.is_empty() && self.gone.is_empty()
+        self.list.is_empty()
+            && self.decls.is_empty()
+            && self.gone.is_empty()
+            && self.focus.is_none()
+            && !self.asked.waits()
     }
 
     /// Whether `key` is an owner (a model node with a list).
@@ -1115,12 +1305,14 @@ impl Pops {
         }
     }
 
-    /// Entry `i` starts its exit as `life`, from the pose drawn; the
-    /// pop-ups declared in its tree close with it.
-    fn start_fade(&mut self, i: usize, life: Life) {
+    /// Entry `i` starts its exit as `life`, from the pose drawn, its input
+    /// given up already when `retired` (a dismissal's); the pop-ups
+    /// declared in its tree close with it.
+    fn start_fade(&mut self, i: usize, life: Life, retired: bool) {
         let exit = self.exit_of(i).unwrap_or(Move::REST);
         let e = &mut self.list[i];
         e.life = life;
+        e.retired = retired;
         self.cover.cut_enters += u64::from(!e.motion.done);
         e.motion = exit;
         if life == Life::Closing {
@@ -1141,7 +1333,7 @@ impl Pops {
                 return;
             };
             if self.will_fade(j) {
-                self.start_fade(j, Life::Exiting);
+                self.start_fade(j, Life::Exiting, false);
                 continue;
             }
             let e = self.list.remove(j);
@@ -1248,10 +1440,20 @@ impl Pops {
             motion: Move::REST,
             drawn: Pose::REST,
             opened: self.stamps,
+            ret: None,
+            took: false,
+            retired: false,
         });
         if let Some(seed) = pop.seed {
             self.values.insert(pane, seed);
         }
+        match pop.arm {
+            Arm::Generic => {}
+            Arm::Popover => self.cover.arms[0] += 1,
+            Arm::Sheet => self.cover.arms[1] += 1,
+        }
+        // Its mount clears a focus below it at the next focus check.
+        self.modal_clear |= pop.modal;
         if pop.modal {
             for i in 0..new {
                 let e = self.list[i];
@@ -1275,8 +1477,10 @@ impl Pops {
     }
 
     /// `owner`'s pop-up `key` named in `host`'s children with `pop`, its
-    /// root at `depth` (`Kids::portal`): kept, mounted anew or closed.
-    /// Returns its root when it is open, for its content.
+    /// root at `depth` (`Kids::portal`): kept, mounted anew or closed. A
+    /// new tier, hit rule, modality or focus rule mounts it anew, as
+    /// `Phases::name_popup` does. Returns its root when it is open, for
+    /// its content.
     fn name(
         &mut self,
         (owner, host): (Key, Key),
@@ -1304,6 +1508,7 @@ impl Pops {
             || under
             || e.pop.block != pop.block
             || e.pop.modal != pop.modal
+            || e.pop.arm.focus() != pop.arm.focus()
         {
             self.list.remove(i);
             self.cover.remounts += 1;
@@ -1349,9 +1554,20 @@ impl Pops {
                 continue;
             }
             let root = e.root.filter(|_| e.life != Life::Latched);
-            if root.is_some() && self.will_fade(i) {
-                self.start_fade(i, Life::Exiting);
-                continue;
+            if let Some(root) = root {
+                // A modal's opening closed it: what it took is below that
+                // modal, and it gives nothing back.
+                let gives = e.life != Life::Owed(Why::Modal);
+                if gives {
+                    self.restore_focus(i, root);
+                }
+                if self.will_fade(i) {
+                    self.start_fade(i, Life::Exiting, false);
+                    continue;
+                }
+                if !gives {
+                    self.hand_on(root, e.ret);
+                }
             }
             self.list.remove(i);
             if let Some(root) = root {
@@ -1364,19 +1580,30 @@ impl Pops {
         }
     }
 
-    /// The dispatch: fades drawn to their end unmount, then each owed
-    /// dismissal is delivered in table order (the pop-up fades, or is
-    /// latched and unmounts), then the fades done settle again.
+    /// The dispatch, after kui-app's re-test: fades drawn to their end
+    /// unmount, then each owed dismissal is delivered in table order (the
+    /// pop-up asks the focus back, then fades and gives up its input, or is
+    /// latched and unmounts), then the fades done settle again. The focus
+    /// ask waiting is taken after each of the three.
     fn dispatch(&mut self) {
+        self.retire_fading();
         self.settle_done();
+        self.take_asked();
+        let delivers = self.list.iter().any(|e| matches!(e.life, Life::Owed(_)));
         while let Some(i) = self
             .list
             .iter()
             .position(|e| matches!(e.life, Life::Owed(_)))
         {
             let root = self.list[i].root;
-            if root.is_some() && self.will_fade(i) {
-                self.start_fade(i, Life::Closing);
+            if let Some(root) = root
+                && self.list[i].life != Life::Owed(Why::Modal)
+            {
+                self.restore_focus(i, root);
+            }
+            if let Some(root) = root.filter(|_| self.will_fade(i)) {
+                self.start_fade(i, Life::Closing, true);
+                self.retire(root);
                 continue;
             }
             self.list[i].life = Life::Latched;
@@ -1387,7 +1614,12 @@ impl Pops {
                 self.unmount_root(root);
             }
         }
+        if delivers {
+            self.take_asked();
+        }
+        self.retire_fading();
         self.settle_done();
+        self.take_asked();
     }
 
     /// Each fade a frame drew to its end: a closing one latches, an
@@ -1591,6 +1823,7 @@ impl Pops {
             }
         };
         replay.ops.push(op);
+        replay.played.push(e);
         for hosted in replay.waiting.remove(&e.opened).unwrap_or_default() {
             self.replay_one(hosted, open, replay);
         }
@@ -1602,6 +1835,8 @@ impl Pops {
 struct Replay<'a> {
     /// The ops, one step each.
     ops: Vec<Op>,
+    /// The pop-ups the ops open, in their order.
+    played: Vec<&'a Entry>,
     /// The pop-ups opened, by opening stamp.
     done: BTreeSet<u64>,
     /// The pop-ups waiting for a host to open, by the host's stamp.
@@ -1741,6 +1976,9 @@ impl Reference {
                 self.pops.cover.enters += 1;
             }
             self.pops.put(i, anchor);
+            if opening {
+                self.pops.open_focus(i);
+            }
         }
     }
 
@@ -1823,9 +2061,16 @@ impl Reference {
                 e.motion = Move::REST;
             }
         }
+        // The re-test after the present: the fades retire and those done
+        // unmount, the ask waiting lands, then the full path's focus
+        // checks, and the ask again.
         pops.after_present = true;
+        pops.retire_fading();
         pops.settle_done();
         pops.after_present = false;
+        pops.take_asked();
+        pops.check_live();
+        pops.take_asked();
         // A body unmounted after the present is gone before its runs are
         // looked at.
         let nodes = &pops.nodes;
@@ -1876,7 +2121,7 @@ impl Reference {
     /// Build marked.
     pub(super) fn edit_portal(&mut self, owner: Key, edit: Edit) {
         let reserved = match edit {
-            Edit::Open(decl) => [Some(decl.pop), decl.inner, decl.sub]
+            Edit::Open(decl) | Edit::Swap(_, decl) => [Some(decl.pop), decl.inner, decl.sub]
                 .into_iter()
                 .flatten()
                 .flat_map(|pop| pop.keys)
@@ -1895,6 +2140,10 @@ impl Reference {
         match edit {
             Edit::Open(decl) => decls.push(decl),
             Edit::Close(pkey) => decls.retain(|decl| decl.pkey != pkey),
+            Edit::Swap(pkey, new) => {
+                decls.retain(|decl| decl.pkey != pkey);
+                decls.push(new);
+            }
             Edit::Respec(pkey, pop) => {
                 for decl in decls.iter_mut().filter(|decl| decl.pkey == pkey) {
                     decl.pop = pop;
@@ -1969,6 +2218,11 @@ impl Reference {
             }
             if e.pop.modal {
                 flags.insert(NodeFlags::MODAL | NodeFlags::KEYS);
+            }
+            if e.pop.arm.takes_focus() {
+                // It takes the focus when its content cannot, and is no
+                // Tab stop.
+                flags.insert(NodeFlags::FOCUSABLE | NodeFlags::IN_SCOPE);
             }
             if e.life != Life::Open {
                 flags.insert(NodeFlags::INERT);
@@ -2073,6 +2327,24 @@ impl Reference {
     /// before its host (a host mounted again keeps a pop-up of a higher
     /// tier) waits for it, so no host opens earlier than it did.
     pub(super) fn replay_pops(&self) -> (Vec<Op>, bool) {
+        let replay = self.replay();
+        (replay.ops, replay.faithful)
+    }
+
+    /// Whether a fresh window's replay ([`Self::replay_pops`]) would move
+    /// the focus out of a popover the live window keeps open, which would
+    /// close it there ([`Pops::replay_refocuses`]): the fresh comparison is
+    /// not made, and counted ([`Cover::fresh_skipped`]).
+    pub(super) fn fresh_refocuses(&self) -> bool {
+        self.pops.replay_refocuses(&self.replay().played)
+    }
+
+    /// A fresh check not made ([`Self::fresh_refocuses`]).
+    pub(super) const fn skip_fresh(&mut self) {
+        self.pops.cover.fresh_skipped += 1;
+    }
+
+    fn replay(&self) -> Replay<'_> {
         let pops = &self.pops;
         let mut open: Vec<&Entry> = pops
             .list
@@ -2087,7 +2359,7 @@ impl Reference {
         for e in &open {
             pops.replay_one(e, &open, &mut replay);
         }
-        (replay.ops, replay.faithful)
+        replay
     }
 }
 
@@ -2144,8 +2416,16 @@ pub(super) fn draw(rng: &mut Rng, reference: &Reference, run: &Run) -> Option<Op
     }
     match rng.below(10) {
         0 | 1 => draw_owner(rng, reference, run, owners.len()),
+        2..=4 if rng.chance(3) => draw_sheet(rng, reference, &owners),
         2..=4 => draw_open(rng, reference, &owners),
-        5 => draw_close(rng, reference, &owners),
+        5 => {
+            let swap = if rng.chance(50) {
+                draw_swap(rng, reference)
+            } else {
+                None
+            };
+            swap.or_else(|| draw_close(rng, reference, &owners))
+        }
         6..=8 => draw_change(rng, reference, &owners),
         _ => draw_owned(rng, reference),
     }
@@ -2236,7 +2516,9 @@ fn fading_out(pops: &Pops) -> usize {
 /// table, its content's and pane's pop-ups with it).
 fn mounts(edit: &Edit) -> usize {
     match *edit {
-        Edit::Open(decl) => 1 + usize::from(decl.inner.is_some()) + usize::from(decl.sub.is_some()),
+        Edit::Open(decl) | Edit::Swap(_, decl) => {
+            1 + usize::from(decl.inner.is_some()) + usize::from(decl.sub.is_some())
+        }
         Edit::Close(_) => 0,
         Edit::Respec(..) => 3,
         Edit::Inner(_, pop) | Edit::Sub(_, pop) => usize::from(pop.is_some()),
@@ -2250,7 +2532,7 @@ fn levels(pops: &Pops, owner: Key, edit: &Edit) -> ([bool; 2], [bool; 2]) {
     let decls = &pops.decls[&owner];
     let find = |pkey: u8| decls.iter().find(|decl| decl.pkey == pkey).copied();
     let decl = match *edit {
-        Edit::Open(decl) => Some(decl),
+        Edit::Open(decl) | Edit::Swap(_, decl) => Some(decl),
         Edit::Close(_) => None,
         Edit::Respec(pkey, pop) => find(pkey).map(|decl| Decl { pop, ..decl }),
         Edit::Inner(pkey, inner) => find(pkey).map(|decl| Decl { inner, ..decl }),
@@ -2261,7 +2543,7 @@ fn levels(pops: &Pops, owner: Key, edit: &Edit) -> ([bool; 2], [bool; 2]) {
     };
     let modal = |pop: Option<Pop>| pop.is_some_and(|pop| pop.modal);
     let mounting = match *edit {
-        Edit::Open(_) | Edit::Respec(..) => [true, decl.sub.is_some()],
+        Edit::Open(_) | Edit::Swap(..) | Edit::Respec(..) => [true, decl.sub.is_some()],
         Edit::Inner(_, pop) => [pop.is_some(), false],
         Edit::Sub(_, pop) => [false, pop.is_some()],
         Edit::Close(_) => [false; 2],
@@ -2270,8 +2552,59 @@ fn levels(pops: &Pops, owner: Key, edit: &Edit) -> ([bool; 2], [bool; 2]) {
     (mounting, modal)
 }
 
-/// A new pop-up keyed from `key`.
-fn draw_pop(rng: &mut Rng, reference: &Reference, key: Key) -> Pop {
+/// A new pop-up keyed from `key`, declared by a model node (`host` none)
+/// or in a pop-up of arm `host`: from a model node a popover three in
+/// twenty and a sheet two; in an arm's pop-up its own kind one in two (a
+/// popover's menu, a sheet's alert), so that a focus handed from one to
+/// the other comes back, and in a sheet's a popover one in five (a menu
+/// button on a sheet: a later sheet's opening chases its focus back to
+/// the first sheet, below the second); else a generic one (see [`Arm`]).
+fn draw_pop(rng: &mut Rng, reference: &Reference, key: Key, host: Option<Arm>) -> Pop {
+    // Drawn from a copy of the stream at another state, which leaves the
+    // stream where it was: an arm's rules put over the generic draws.
+    let mut side = Rng(rng.0 ^ 0x4152_4d53_0000_0000);
+    let arm = match (host, side.below(20)) {
+        (None, 0..=2) => Arm::Popover,
+        (None, 3..=4) => Arm::Sheet,
+        (Some(arm @ (Arm::Popover | Arm::Sheet)), 0..10) => arm,
+        (Some(Arm::Sheet), 10..14) => Arm::Popover,
+        _ => Arm::Generic,
+    };
+    dress(draw_generic(rng, reference, key), arm, &mut side)
+}
+
+/// `pop` drawn as `arm`: its preset's rules over the generic draws. Half
+/// an arm's exits are none, so that one closed by a sheet's opening can
+/// go at once and hand its return target on.
+fn dress(pop: Pop, arm: Arm, side: &mut Rng) -> Pop {
+    let exit = if side.chance(50) { 0 } else { pop.exit };
+    match arm {
+        Arm::Generic => pop,
+        Arm::Popover => Pop {
+            tier: Tier::Float,
+            block: false,
+            modal: false,
+            resize: false,
+            aim: Aim::Window(EDGES[side.below(EDGES.len())]),
+            exit,
+            arm,
+            ..pop
+        },
+        Arm::Sheet => Pop {
+            tier: Tier::Modal,
+            block: true,
+            modal: true,
+            resize: false,
+            aim: Aim::Window(Edge::Center),
+            exit,
+            arm,
+            ..pop
+        },
+    }
+}
+
+/// A new generic pop-up keyed from `key`.
+fn draw_generic(rng: &mut Rng, reference: &Reference, key: Key) -> Pop {
     let tier = match rng.below(10) {
         0..=5 => Tier::Float,
         6 | 7 => Tier::Notice,
@@ -2301,6 +2634,7 @@ fn draw_pop(rng: &mut Rng, reference: &Reference, key: Key) -> Pop {
         aim,
         size: rng.below(SIZES.len()) as u8,
         seed: rng.chance(40).then(|| rng.below(4) as u8),
+        arm: Arm::Generic,
     }
 }
 
@@ -2315,9 +2649,14 @@ fn draw_open_for(rng: &mut Rng, reference: &Reference, owner: Key) -> Option<Op>
     let decls = &reference.pops.decls[&owner];
     let pkey = (0..PKEYS).find(|&pkey| decls.iter().all(|decl| decl.pkey != pkey))?;
     let key = reference.next_key();
-    let pop = draw_pop(rng, reference, key);
-    let inner = rng.chance(30).then(|| draw_pop(rng, reference, key + 2));
-    let sub = rng.chance(30).then(|| draw_pop(rng, reference, key + 4));
+    let pop = draw_pop(rng, reference, key, None);
+    let arms = Some(pop.arm);
+    let inner = rng
+        .chance(30)
+        .then(|| draw_pop(rng, reference, key + 2, arms));
+    let sub = rng
+        .chance(30)
+        .then(|| draw_pop(rng, reference, key + 4, arms));
     let edit = Edit::Open(Decl {
         pkey,
         pop,
@@ -2325,6 +2664,28 @@ fn draw_open_for(rng: &mut Rng, reference: &Reference, owner: Key) -> Option<Op>
         sub,
     });
     may_edit(reference, owner, &edit).then_some(Op::Portal { owner, edit })
+}
+
+/// A sheet opened by an owner, tried from a random one: the modal rule
+/// refuses most drawn sheets (one at a depth another owner or a pane
+/// shares, see [`may_edit`]), so they are aimed at the owners it allows.
+fn draw_sheet(rng: &mut Rng, reference: &Reference, owners: &[Key]) -> Option<Op> {
+    let start = rng.below(owners.len().max(1));
+    (0..owners.len()).find_map(|i| {
+        let owner = owners[(start + i) % owners.len()];
+        let decls = &reference.pops.decls[&owner];
+        let pkey = (0..PKEYS).find(|&pkey| decls.iter().all(|decl| decl.pkey != pkey))?;
+        let key = reference.next_key();
+        let mut side = Rng(rng.0 ^ 0x5348_4545_0000_0000);
+        let pop = dress(draw_generic(rng, reference, key), Arm::Sheet, &mut side);
+        let edit = Edit::Open(Decl {
+            pkey,
+            pop,
+            inner: None,
+            sub: None,
+        });
+        may_edit(reference, owner, &edit).then_some(Op::Portal { owner, edit })
+    })
 }
 
 /// A random entry of a random owner's list.
@@ -2335,6 +2696,46 @@ fn any_decl(rng: &mut Rng, reference: &Reference, owners: &[Key]) -> Option<(Key
     Some((owner, decl))
 }
 
+/// The entry that declares the pop-up holding the focus, and its owner.
+/// Keys are never reused, so one entry at most names it. A kept entry's
+/// declaration carries newer keys than its nodes: the keys compared are
+/// those of the pop-up it last named.
+fn focused_decl(reference: &Reference) -> Option<(Key, Decl)> {
+    let pops = &reference.pops;
+    let top = pops.top_of(pops.focus?)?;
+    let keys = pops.list[pops.by_root(top)?].pop.keys;
+    pops.decls.iter().find_map(|(&owner, decls)| {
+        let names = |decl: &&Decl| {
+            [Some(decl.pop), decl.inner, decl.sub]
+                .into_iter()
+                .flatten()
+                .any(|pop| pop.keys == keys)
+        };
+        decls.iter().find(names).map(|decl| (owner, *decl))
+    })
+}
+
+/// The entry that declares the pop-up holding the focus swapped for a
+/// sheet in one Build (a popover's item that opens a sheet): the sheet's
+/// opening closes it, and one with no exit goes at once and hands its
+/// return target on (`Phases::hand_on`).
+fn draw_swap(rng: &mut Rng, reference: &Reference) -> Option<Op> {
+    let (owner, gone) = focused_decl(reference)?;
+    let decls = &reference.pops.decls[&owner];
+    let pkey = (0..PKEYS).find(|&pkey| decls.iter().all(|decl| decl.pkey != pkey))?;
+    let key = reference.next_key();
+    let mut side = Rng(rng.0 ^ 0x5357_4150_0000_0000);
+    let pop = dress(draw_generic(rng, reference, key), Arm::Sheet, &mut side);
+    let decl = Decl {
+        pkey,
+        pop,
+        inner: None,
+        sub: None,
+    };
+    let edit = Edit::Swap(gone.pkey, decl);
+    may_edit(reference, owner, &edit).then_some(Op::Portal { owner, edit })
+}
+
 fn draw_close(rng: &mut Rng, reference: &Reference, owners: &[Key]) -> Option<Op> {
     let (owner, decl) = any_decl(rng, reference, owners)?;
     let edit = Edit::Close(decl.pkey);
@@ -2343,38 +2744,68 @@ fn draw_close(rng: &mut Rng, reference: &Reference, owners: &[Key]) -> Option<Op
 
 /// An entry declared anew: one or two of its pop-up's fields changed, or
 /// its content's or pane's pop-up added, dropped or replaced. A seed stays
-/// a seed (a kept pane's state was made once).
+/// a seed (a kept pane's state was made once). An arm keeps its preset's
+/// rules: its exit, size, seed and window edge change (a sheet's stays the
+/// centre).
 fn draw_change(rng: &mut Rng, reference: &Reference, owners: &[Key]) -> Option<Op> {
-    let (owner, decl) = any_decl(rng, reference, owners)?;
+    // Half the time, while an arm holds the focus, its content's or its
+    // pane's pop-up in the entry that declares it: one opened there takes
+    // the focus from it, and one closed there gives it back.
+    let aimed = focused_decl(reference).filter(|_| rng.chance(50));
+    let kind = if aimed.is_some() {
+        2 + rng.below(2)
+    } else {
+        rng.below(4)
+    };
+    let (owner, decl) = match aimed {
+        Some(focused) => focused,
+        None => any_decl(rng, reference, owners)?,
+    };
     let key = reference.next_key();
-    let edit = match rng.below(4) {
+    let edit = match kind {
         // A modal in its content would be kept when its host mounts again,
         // older than the host: a fresh window could not open the two in
         // that order.
         0 | 1 if decl.inner.is_some_and(|pop| pop.modal) => return None,
         0 | 1 => {
-            let drawn = draw_pop(rng, reference, key);
+            let drawn = draw_generic(rng, reference, key);
             let mut next = Pop {
                 keys: drawn.keys,
                 ..decl.pop
             };
+            let free = next.arm == Arm::Generic;
             // A new hit rule alone mounts a host again at its tier, over
-            // the pop-up in its content.
+            // the pop-up in its content; a new tier alone mounts it again
+            // and raises that pop-up with it (not modal: a modal's mount
+            // would owe it).
             let changes = if decl.inner.is_some() && rng.chance(25) {
-                next.block = !next.block;
+                next.block ^= free;
+                0
+            } else if free && decl.inner.is_some() && rng.chance(33) {
+                next.tier = if next.tier == Tier::Float {
+                    Tier::Notice
+                } else {
+                    Tier::Float
+                };
+                next.modal = false;
                 0
             } else {
                 1 + rng.below(2)
             };
             for _ in 0..changes {
                 match rng.below(7) {
-                    0 => (next.tier, next.modal) = (drawn.tier, drawn.modal),
-                    1 => next.block = !next.block,
+                    0 if free => (next.tier, next.modal) = (drawn.tier, drawn.modal),
+                    1 => next.block ^= free,
                     2 => next.exit = drawn.exit,
-                    3 => next.aim = drawn.aim,
+                    3 if free
+                        || (next.arm == Arm::Popover && matches!(drawn.aim, Aim::Window(_))) =>
+                    {
+                        next.aim = drawn.aim;
+                    }
                     4 => next.size = drawn.size,
-                    5 => next.resize = !next.resize,
-                    _ => next.seed = next.seed.map(|_| rng.below(4) as u8),
+                    5 => next.resize ^= free,
+                    6 => next.seed = next.seed.map(|_| rng.below(4) as u8),
+                    _ => {}
                 }
             }
             // An anchor unmounted since has no id to name it by.
@@ -2387,11 +2818,13 @@ fn draw_change(rng: &mut Rng, reference: &Reference, owners: &[Key]) -> Option<O
         }
         2 => Edit::Inner(
             decl.pkey,
-            (decl.inner.is_none() || rng.chance(50)).then(|| draw_pop(rng, reference, key)),
+            (decl.inner.is_none() || rng.chance(50))
+                .then(|| draw_pop(rng, reference, key, Some(decl.pop.arm))),
         ),
         _ => Edit::Sub(
             decl.pkey,
-            (decl.sub.is_none() || rng.chance(50)).then(|| draw_pop(rng, reference, key)),
+            (decl.sub.is_none() || rng.chance(50))
+                .then(|| draw_pop(rng, reference, key, Some(decl.pop.arm))),
         ),
     };
     may_edit(reference, owner, &edit).then_some(Op::Portal { owner, edit })

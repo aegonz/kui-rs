@@ -12,13 +12,17 @@
 //! missing shift also breaks the next extension, which panics): kui-core's
 //! own tests catch them.
 
+use kui_app::testing::incremental::portals::{Arm, arm_spec};
 use kui_app::testing::incremental::{self, Check, Failure, Run};
-use kui_core::cells::StoreMutant;
+use kui_core::cells::{Local, StoreMutant};
 use kui_core::node::Mutant;
+use kui_core::overlay::{Anchor, Dismiss, Edge, Focus, Motion};
 use kui_core::phase::{
-    EdgeMutant, HitMutant, LayoutMutant, MemoMutant, PAINT, PaintMutant, Phases, PopupMutant,
-    ReconcileMutant,
+    Action, Config, EdgeMutant, HitMutant, LayoutMutant, Marks, MemoMutant, PAINT, PaintMutant,
+    Phases, PopupMutant, ReconcileMutant,
 };
+use kui_widgets::feel::PopupMetrics;
+use kui_widgets::{Dismissed, Popup};
 
 #[test]
 fn incremental_equals_fresh_over_the_suite() {
@@ -61,6 +65,93 @@ fn incremental_equals_fresh_with_pop_ups_without_the_recheck() {
         phases.set_recheck_memos(false);
     });
 }
+
+/// The pop-ups' runs from five seeds of their own: each passes, and the
+/// fresh comparisons a replay's focus put off ([`Run::PORTALS`]'s skip)
+/// leave at least 80 % of those due made at once over the five, a floor
+/// set before any run was read; some are put off, so the skip is run.
+/// Each seed's share is printed. The fifth, 10, is the one run here that
+/// gives the focus back to a return target an opening followed back past
+/// a pop-up on its way out: no other run of the oracle checks that chase.
+#[test]
+fn the_fresh_check_runs_four_in_five_times_with_pop_ups_taking_the_focus() {
+    let seeds = [
+        0x4b55_495f_4643_5331,
+        0x4b55_495f_4643_5332,
+        0x4b55_495f_4643_5333,
+        0x4b55_495f_4643_5334,
+        10,
+    ];
+    let (mut made, mut skipped, mut arms) = (0, 0, [0; 2]);
+    for seed in seeds {
+        let run = Run {
+            seed,
+            ops: 5_000,
+            ..Run::PORTALS
+        };
+        let summary = incremental::check(&run).unwrap_or_else(|failure| panic!("{failure}"));
+        let cover = summary.portals;
+        println!(
+            "seed {seed:#x}: {} fresh checks made, {} put off; {} popovers, {} sheets opened",
+            summary.fresh, cover.fresh_skipped, cover.arms[0], cover.arms[1]
+        );
+        made += summary.fresh;
+        skipped += cover.fresh_skipped;
+        arms[0] += cover.arms[0];
+        arms[1] += cover.arms[1];
+    }
+    println!("in all: {made} made, {skipped} put off; arms {arms:?}");
+    assert!(arms[0] > 0 && arms[1] > 0, "no arm opened: {arms:?}");
+    assert!(skipped > 0, "no fresh check put off: the skip never ran");
+    assert_fresh_floor(made, skipped);
+}
+
+/// At least 80 % of the fresh checks due were made at once, and some were.
+fn assert_fresh_floor(made: u64, skipped: u64) {
+    assert!(
+        made > 0 && made * 5 >= (made + skipped) * 4,
+        "{made} fresh checks made of {} due: under 80 %",
+        made + skipped
+    );
+}
+
+/// The oracle's arms are the widgets' presets: a change to a preset's
+/// rules fails here until the arm follows it (and its model with it).
+#[test]
+fn the_pop_up_arms_are_the_widgets_presets() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let st = phases.lease().insert_state(|cx| Shut { at: cx.local(0) });
+    let on = Action::<Shut, (), Dismissed>::on(st, shut);
+    let none = PopupMetrics::NONE;
+    let still = [Motion::NONE; 2];
+    for edge in [Edge::Top, Edge::BottomRight, Edge::Center] {
+        let anchor = Anchor::Window(edge);
+        assert_eq!(
+            arm_spec(Arm::Popover, anchor, still),
+            Popup::popover(anchor, on).spec_under(&none),
+            "the popover at {edge:?}"
+        );
+    }
+    assert_eq!(
+        arm_spec(Arm::Sheet, Anchor::Window(Edge::Center), still),
+        Popup::sheet(on).spec_under(&none),
+        "the sheet"
+    );
+    // The model reads an arm's focus rules from the arm, not its spec.
+    for arm in [Arm::Generic, Arm::Popover, Arm::Sheet] {
+        let spec = arm_spec(arm, Anchor::Window(Edge::Center), still);
+        assert_eq!(arm.focus(), spec.focus, "{arm:?}'s focus");
+        assert_eq!(arm.takes_focus(), spec.focus == Focus::Into, "{arm:?}");
+        let out = spec.dismiss.contains(Dismiss::FOCUS_OUT);
+        assert_eq!(arm.focus_out(), out, "{arm:?}'s close on the focus out");
+    }
+}
+
+kui_core::state! {
+    struct Shut { at: Local<u8> }
+}
+
+fn shut(_: &mut Shut, _: &mut Marks) {}
 
 #[test]
 #[ignore = "10^5 ops; run: cargo test -p kui-app --release --test incremental -- --ignored"]
@@ -118,6 +209,24 @@ fn pop_ups_pass_and_cover(run: Run, plant: impl FnOnce(&mut Phases)) {
         ("a frame mid-enter", cover.enter_frames),
         ("an exit cut into an enter", cover.cut_enters),
         ("a motion ended where it showed its end", cover.early_ends),
+        ("a popover", cover.arms[0]),
+        ("a sheet", cover.arms[1]),
+        ("an owe for the focus gone out", cover.owed[3]),
+        ("a focus into a pop-up", cover.focus_moves[0]),
+        ("a focus from one pop-up to another", cover.focus_moves[1]),
+        ("a focus to none", cover.focus_moves[2]),
+        ("a restore asked", cover.restores[0]),
+        ("a restore landed", cover.restores[1]),
+        (
+            "a restore past the modal closing",
+            cover.restores_past_modal,
+        ),
+        ("a return target chased past a closing pop-up", cover.chased),
+        ("a return target handed on", cover.hand_ons),
+        ("an ask the modal trap refused", cover.trapped),
+        ("a focus a modal's mount cleared", cover.modal_clears),
+        ("a fade's focus retired", cover.retires),
+        ("a focus gone with its pop-up", cover.dropped),
     ];
     for (case, count) in counts {
         assert!(count > 0, "no {case}: {cover:?}");
@@ -126,6 +235,11 @@ fn pop_ups_pass_and_cover(run: Run, plant: impl FnOnce(&mut Phases)) {
         cover.sets_compared < cover.fresh_open,
         "the pop-up roots compared as sets in every fresh check: {cover:?}"
     );
+    println!(
+        "{} fresh checks made, {} put off for the focus",
+        summary.fresh, cover.fresh_skipped
+    );
+    assert_fresh_floor(summary.fresh, cover.fresh_skipped);
 }
 
 /// `run` passes with `plant` applied to the live window's phases, every
