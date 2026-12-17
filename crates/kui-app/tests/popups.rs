@@ -4,7 +4,7 @@
 //! mode, each through the harness's input.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use kui_app::testing::{BlurCause, Env, Harness, KeyCode, KeyEdge, Modifiers};
@@ -186,6 +186,16 @@ struct Window {
     rows: Arc<Mutex<HashMap<PropId, RowLocal>>>,
 }
 
+/// The windows' fonts, built once: Plex Sans with Soft Rubber's glyph sets.
+fn fonts() -> Arc<kui_text::FontLibrary> {
+    static LIB: OnceLock<Arc<kui_text::FontLibrary>> = OnceLock::new();
+    Arc::clone(LIB.get_or_init(|| {
+        Arc::new(kui_text::testing::plex_sans_with(
+            kui_theme_rubber::RUBBER_GLYPHS.sets(),
+        ))
+    }))
+}
+
 impl Window {
     fn new(kind: Kind) -> Self {
         let mut declared = kui_text::DeclaredStyles::new();
@@ -195,8 +205,7 @@ impl Window {
                 .max_lines(1)
                 .overflow(kui_text::TextOverflow::Visible),
         );
-        let fonts = kui_app::testing::shared_font_library();
-        let cfg = Config::default().with_text(kui_core::phase::TextConfig::new(fonts, declared));
+        let cfg = Config::default().with_text(kui_core::phase::TextConfig::new(fonts(), declared));
         let mut made = None;
         let rows = Arc::new(Mutex::new(HashMap::new()));
         let written = Arc::clone(&rows);

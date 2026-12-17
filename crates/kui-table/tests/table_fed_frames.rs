@@ -16,7 +16,11 @@ const SCENE_ROWS: u64 = 30;
 #[test]
 fn fed_frames_hold_their_gates() {
     let theme = &kui_theme_rubber::THEME;
-    let fonts = || Arc::new(kui_text::testing::plex_sans());
+    let fonts = || {
+        Arc::new(kui_text::testing::plex_sans_with(
+            kui_theme_rubber::RUBBER_GLYPHS.sets(),
+        ))
+    };
     for drag in [Drag::Random, Drag::Cold, Drag::Text] {
         let mut load = DragLoad::new(theme, fonts(), 100_000, drag);
         let paints: Vec<u64> = (0..12)

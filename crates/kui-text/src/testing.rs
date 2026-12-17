@@ -2,7 +2,8 @@
 //! Plex Sans face (SIL Open Font License, `fonts/IBMPlexSans-LICENSE.txt`)
 //! and a library of it alone.
 //!
-//! [`TEST_ICONS`] is a small icon set of KUI's own.
+//! [`TEST_ICONS`] is a small icon set of KUI's own; [`plex_sans_with`]
+//! adds icon sets to the library.
 //!
 //! A library from [`plex_sans`] loads no host font
 //! ([`SystemFonts::None`]), so text shapes the same on every machine. The
@@ -49,10 +50,20 @@ pub static TEST_ICONS: IconSet = IconSet {
 /// shares it.
 #[must_use]
 pub fn plex_sans() -> FontLibrary {
+    plex_sans_with(&[])
+}
+
+/// [`plex_sans`] with icon sets `sets`.
+///
+/// A test window whose feel draws glyph roles passes the sets they draw
+/// from (`GlyphRoles::sets` in kui-widgets), as an app's fonts hold them.
+#[must_use]
+pub fn plex_sans_with(sets: &[&'static IconSet]) -> FontLibrary {
     FontLibrary::builder()
         .system_fonts(SystemFonts::None)
         .font_data(PLEX_SANS)
         .default_family(PLEX_SANS_FAMILY)
+        .icon_sets(sets)
         .build()
 }
 

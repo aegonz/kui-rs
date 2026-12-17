@@ -135,7 +135,9 @@ struct Styles {
 }
 
 fn make_styles() -> Styles {
-    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let fonts = Arc::new(kui_text::testing::plex_sans_with(
+        kui_theme_rubber::RUBBER_GLYPHS.sets(),
+    ));
     let base = TextStyle::default().font_size(12.0).line_height(1.25);
     let mut declared = DeclaredStyles::new();
     let figures = declared.declare(&base.numeric().single_line());
@@ -3083,7 +3085,9 @@ fn scroll_port_sync_at_start_after_noop_pre_mount_reveal() {
 fn the_timing_checks_arrow_holds_its_asserts() {
     let mut load = kui_table::ab::ArrowLoad::new(
         &kui_theme_rubber::THEME,
-        Arc::new(kui_text::testing::plex_sans()),
+        Arc::new(kui_text::testing::plex_sans_with(
+            kui_theme_rubber::RUBBER_GLYPHS.sets(),
+        )),
     );
     for _ in 0..60 {
         assert_eq!(load.step(), 1);
@@ -3098,7 +3102,11 @@ fn the_timing_checks_arrow_holds_its_asserts() {
 #[test]
 fn the_timing_checks_shifts_and_step_hold_their_asserts() {
     let theme = &kui_theme_rubber::THEME;
-    let fonts = || Arc::new(kui_text::testing::plex_sans());
+    let fonts = || {
+        Arc::new(kui_text::testing::plex_sans_with(
+            kui_theme_rubber::RUBBER_GLYPHS.sets(),
+        ))
+    };
     let mut shift = kui_table::ab::ShiftLoad::new(theme, fonts());
     let mut anchored = kui_table::ab::ShiftLoad::anchored(theme, fonts());
     let mut step = kui_table::ab::StepLoad::new(theme, fonts());

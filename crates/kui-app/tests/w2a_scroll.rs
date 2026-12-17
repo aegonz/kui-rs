@@ -83,7 +83,11 @@ const DELTA_CAP: DeltaCapacity = DeltaCapacity {
 
 fn fonts() -> Arc<FontLibrary> {
     static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
-    Arc::clone(LIB.get_or_init(|| Arc::new(kui_text::testing::plex_sans())))
+    Arc::clone(LIB.get_or_init(|| {
+        Arc::new(kui_text::testing::plex_sans_with(
+            kui_theme_rubber::RUBBER_GLYPHS.sets(),
+        ))
+    }))
 }
 
 kui_core::state! {
