@@ -259,7 +259,11 @@ fn a_retired_store_leaves_the_count_at_zero() {
 /// after, with no read of the mark between: what kui-app's capture does
 /// (`touch`, then `save_all_soon`, which reads only the count). Only the
 /// Acquire half of the change's exchange orders that read after the other
-/// change's increment; the models above all read the mark first.
+/// change's increment; the models above all read the mark first. Loom
+/// (0.7) never yields the stale read an exchange without it would allow:
+/// with the exchange made Release or Relaxed this model still passes, in
+/// all 112 of its runs. It keeps the property; the comment in
+/// `Mark::change` keeps the reason.
 #[test]
 fn a_change_on_an_unsaved_store_reads_the_count() {
     loom::model(|| {
