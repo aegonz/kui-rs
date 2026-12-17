@@ -386,13 +386,26 @@ fn a_weight_the_set_lacks_is_drawn_in_the_nearest_it_has() {
 /// once-only list is the process's, so this is the one test here that
 /// draws a fallback with debug logging on; the others log nothing and
 /// leave the list as it was.
+///
+/// The other tests draw fallbacks on their own threads meanwhile, with no
+/// subscriber, and tracing keeps one interest for each callsite in the
+/// process. With one dispatcher alive, tracing-core 0.1 (its
+/// `has_just_one`) takes a callsite's interest from the default of the
+/// first thread that reaches it: another test's thread would set the
+/// fallback's level check to never for this test's thread too. So a quiet
+/// dispatcher, which raises no level, is alive before the counter is, and
+/// each callsite then asks every live dispatcher. The counter's
+/// `register_callsite` must say `sometimes`, so that another thread asks
+/// its own default, which has no subscriber, and stays out of the
+/// once-only list.
 #[cfg(debug_assertions)]
 #[test]
 fn a_fallback_is_logged_once_for_each_icon_and_weight() {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing::level_filters::LevelFilter;
     use tracing::span::{Attributes, Id, Record};
     use tracing::subscriber::Interest;
-    use tracing::{Event, Level, Metadata, Subscriber};
+    use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 
     static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
     /// Counts the icon module's debug lines, on this thread alone: every
@@ -419,6 +432,28 @@ fn a_fallback_is_logged_once_for_each_icon_and_weight() {
         fn enter(&self, _: &Id) {}
         fn exit(&self, _: &Id) {}
     }
+    /// Enables nothing and raises no level: the second live dispatcher.
+    struct Quiet;
+    impl Subscriber for Quiet {
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+            Interest::never()
+        }
+        fn max_level_hint(&self) -> Option<LevelFilter> {
+            Some(LevelFilter::OFF)
+        }
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+    let _quiet = Dispatch::new(Quiet);
     tracing::subscriber::with_default(Count, || {
         let draw = |weight| {
             let _ = Window::with_fonts(&WITH_ONE, Show::Weight(weight), 2.0, bold_only());
