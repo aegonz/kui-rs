@@ -11,9 +11,12 @@
 //! none.
 //!
 //! **What a change costs.** [`Phases::set_facts`] sets each fact that
-//! differs and propagates at once, as a covered window's ingest does, so a
-//! change that no node reads marks nothing: no frame, no build, no
-//! present. A node that reads one re-runs in the lane that read it, and a
+//! differs and, when no other mark waits, propagates at once, as a covered
+//! window's ingest does, so a change that no node reads marks nothing: no
+//! frame, no build, no present. When marks wait, a frame is asked for
+//! anyway and its propagation takes the facts' with them, so a write made
+//! for that frame still reads as marked ([`Local::marked`]). A node that
+//! reads one re-runs in the lane that read it, and a
 //! zone change also re-paints the wall-clock readers
 //! ([`Phases::zone_changed`]). A node that shows a stored instant in local
 //! time reads [`Rd::zone`], so it follows a zone change in Measure too.
@@ -28,7 +31,10 @@
 //! **A pin.** [`Lease::pin_locale`] shows an app-chosen locale (a "format
 //! as" setting, a test) in place of the OS's. While it holds, the host's
 //! newest locale is kept aside, and today and the zone still follow the
-//! OS. Unpinned, the newest OS locale shows.
+//! OS. Unpinned, the newest OS locale shows. A pin that moved the locale
+//! is owed to the app's handlers ([`Phases::locale_owed`]): the window runs
+//! them before the frame that shows it, wherever the pin was made (an
+//! input handler, an undo command, an app event's handler).
 //!
 //! **Order.** Each value from the host is numbered
 //! ([`LocaleFacts::seq`]): a window applies one only when it is newer than
@@ -42,8 +48,8 @@ use super::lane::Lane;
 use super::{Lease, Marks, Phases, Rd};
 use crate::cells::Local;
 
-/// Today until the host first reads it: 1970-01-01, a placeholder no read
-/// gives. The host's first read replaces it.
+/// Today until the host first reads it: 1970-01-01 ([`CivilDate::EPOCH`]),
+/// a placeholder no read gives. The host's first read replaces it.
 pub(crate) const TODAY_UNREAD: CivilDate = CivilDate::EPOCH;
 
 /// A window's facts (its states' box).
@@ -55,9 +61,6 @@ pub(crate) struct Facts {
     os: Option<Arc<Locale>>,
     /// The newest host value applied: 0 before the first.
     seq: u64,
-    /// What a pin moved since the app's handlers last heard of a change
-    /// ([`Phases::take_locale_change`]).
-    owed: LocaleChange,
 }
 
 impl Facts {
@@ -72,7 +75,6 @@ impl Facts {
             zone: Local::tracked(0, zone),
             os: None,
             seq: 0,
-            owed: LocaleChange::NONE,
         }
     }
 
@@ -102,7 +104,8 @@ impl Facts {
     }
 
     /// Show `pinned`, or with `None` the newest OS locale; whether the
-    /// locale shown changed.
+    /// locale shown changed. A change is owed to the app's handlers
+    /// ([`Marks::locale_owed`]).
     fn pin(&mut self, marks: &mut Marks, pinned: Option<Arc<Locale>>) -> bool {
         let shown = match pinned {
             Some(pinned) => {
@@ -118,7 +121,7 @@ impl Facts {
         };
         let changed = self.locale.set(marks, shown);
         if changed {
-            self.owed = self.owed.union(LocaleChange::LOCALE);
+            marks.owe_locale();
         }
         changed
     }
@@ -133,7 +136,8 @@ impl<'f, L: Lane> Rd<'f, L> {
     }
 
     /// Today in the system time zone. It changes at midnight, and when the
-    /// zone or the clock moves; a change re-runs this reader in `L`.
+    /// zone or the clock moves; a change re-runs this reader in `L`. Until
+    /// the host's first facts it is 1970-01-01 ([`CivilDate::EPOCH`]).
     #[must_use]
     pub fn today(&self) -> CivilDate {
         *self.local(&self.states().facts().today)
@@ -152,14 +156,20 @@ impl Phases {
     /// Apply the host's `facts`: set each that differs from the window's,
     /// unless they are not newer than the newest applied
     /// ([`LocaleFacts::seq`]); a zone change also re-paints the wall-clock
-    /// readers ([`Self::zone_changed`]). Then propagate at once, as
-    /// [`Self::ingest`] does, so [`Self::wants_frame`] answers for the
-    /// readers reached: a change no node reads asks for no frame. While a
-    /// pin holds ([`Lease::pin_locale`]) the locale is kept aside, and the
-    /// change does not name it. Returns what moved.
+    /// readers ([`Self::zone_changed`]). Then, when no other mark waits,
+    /// propagate at once, as [`Self::ingest`] does, so
+    /// [`Self::wants_frame`] answers for the readers reached: a change no
+    /// node reads asks for no frame. When marks wait, a frame is asked for
+    /// anyway, and its propagation takes the facts' with them: a write made
+    /// for it still reads as marked ([`Local::marked`]). While a pin holds
+    /// ([`Lease::pin_locale`]) the locale is kept aside, and the change
+    /// does not name it. Returns what moved.
     pub fn set_facts(&mut self, facts: &LocaleFacts) -> LocaleChange {
+        let waited = self.marks.wait();
         let change = self.apply_facts(facts);
-        self.propagate(None);
+        if !waited {
+            self.propagate(None);
+        }
         change
     }
 
@@ -174,11 +184,14 @@ impl Phases {
         facts: &LocaleFacts,
         then: impl FnOnce(Lease<'_>, LocaleChange),
     ) -> LocaleChange {
+        let waited = self.marks.wait();
         let change = self.apply_facts(facts).union(self.take_locale_change());
         if !change.is_empty() {
             then(self.lease(), change);
         }
-        self.propagate(None);
+        if !waited {
+            self.propagate(None);
+        }
         change
     }
 
@@ -192,11 +205,25 @@ impl Phases {
         change
     }
 
+    /// Whether a pin moved the locale since the last
+    /// [`Self::take_locale_change`]: one load from the marks, which the
+    /// window checks after each dispatch.
+    #[inline]
+    #[must_use]
+    pub const fn locale_owed(&self) -> bool {
+        self.marks.locale_owed()
+    }
+
     /// What a pin moved since the last take ([`Lease::pin_locale`]): the
-    /// window runs the app's locale handlers for it after the app code
-    /// that pinned.
-    pub fn take_locale_change(&mut self) -> LocaleChange {
-        std::mem::take(&mut self.states.facts_mut().owed)
+    /// window runs the app's locale handlers for it before the frame that
+    /// shows the pin.
+    #[inline]
+    pub const fn take_locale_change(&mut self) -> LocaleChange {
+        if self.marks.take_locale_owed() {
+            LocaleChange::LOCALE
+        } else {
+            LocaleChange::NONE
+        }
     }
 
     /// The window's locale, read untracked outside the phases.
@@ -214,7 +241,8 @@ impl Lease<'_> {
         self.phases.locale()
     }
 
-    /// Today in the system time zone, as the window's nodes read it.
+    /// Today in the system time zone, as the window's nodes read it:
+    /// 1970-01-01 ([`CivilDate::EPOCH`]) until the host's first facts.
     #[must_use]
     pub fn today(&self) -> CivilDate {
         *self.phases.states.facts().today.value()
@@ -226,7 +254,11 @@ impl Lease<'_> {
     /// kept aside, and today and the time zone still follow the OS.
     /// Returns whether the locale shown changed: when it did, its readers
     /// re-run at the next frame, and the window runs the app's locale
-    /// handlers after the code that pinned (a pin in setup runs none).
+    /// handlers before that frame, after the code that pinned, wherever it
+    /// ran (an input handler, an undo command, an app event's handler). A
+    /// pin in setup runs none. A pin that moved the locale asks for a
+    /// frame even when no node reads it: the frame whose dispatch runs the
+    /// handlers, for a pin made outside one.
     pub fn pin_locale(&mut self, pinned: Option<Arc<Locale>>) -> bool {
         let phases = &mut *self.phases;
         phases.states.facts_mut().pin(&mut phases.marks, pinned)

@@ -1010,7 +1010,8 @@ impl Beside for Lists {
 /// no atomic.
 #[derive(Debug)]
 struct Sources {
-    /// The first id there is.
+    /// The first id a state can take: the window's locale facts take the
+    /// three before it and never free them.
     first: u32,
     next: u32,
     free: Vec<u32>,
@@ -1107,6 +1108,8 @@ impl States {
             free: Vec::new(),
         };
         let facts = Box::new(Facts::new([sources.take(), sources.take(), sources.take()]));
+        // Never freed: no removal needs room for them.
+        sources.first = sources.next;
         Self {
             slab: Slab::new(),
             sources,

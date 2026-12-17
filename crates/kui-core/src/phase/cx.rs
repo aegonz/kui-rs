@@ -57,6 +57,11 @@ pub struct Marks {
     props_pass: bool,
     /// The frame running now runs the asked pass ([`PropsCx::whole_pass`]).
     passing: bool,
+    /// A pin moved the window's locale since the app's locale handlers
+    /// last heard ([`super::Lease::pin_locale`]). Kept here, in the word
+    /// the frame reads anyway, so the window's check after each dispatch
+    /// loads nothing more.
+    locale_owed: bool,
     /// The window's menu words ([`super::Lease::set_command_enabled`]).
     pub(super) commands: CommandBits,
 }
@@ -81,6 +86,7 @@ impl Marks {
             run: 0,
             props_pass: false,
             passing: false,
+            locale_owed: false,
             commands: CommandBits::new(bar),
         }
     }
@@ -110,6 +116,23 @@ impl Marks {
         self.props_pass = false;
         self.passing = asked;
         asked
+    }
+
+    /// Note that a pin moved the window's locale ([`Self::locale_owed`]).
+    pub(crate) const fn owe_locale(&mut self) {
+        self.locale_owed = true;
+    }
+
+    /// Whether a pin moved the window's locale since the last take.
+    pub(crate) const fn locale_owed(&self) -> bool {
+        self.locale_owed
+    }
+
+    /// The owed pin, taken.
+    pub(crate) const fn take_locale_owed(&mut self) -> bool {
+        let owed = self.locale_owed;
+        self.locale_owed = false;
+        owed
     }
 
     /// Whether the frame running now runs an asked pass.

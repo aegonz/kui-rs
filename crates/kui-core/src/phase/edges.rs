@@ -668,6 +668,13 @@ impl Edges {
         super::reserve_to(&mut self.head_of, slots);
     }
 
+    /// How many sources the per-source columns hold (the locale facts'
+    /// birth test: their ids are in them from the start).
+    #[cfg(test)]
+    pub(crate) fn source_room(&self) -> usize {
+        self.revs.len()
+    }
+
     /// Each arena's length and capacity, forward then reverse (F-746's
     /// growth test).
     #[cfg(test)]

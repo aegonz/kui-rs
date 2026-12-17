@@ -17,7 +17,10 @@ use crate::{CivilDate, Locale};
 /// host's event carries it, and the core's window applies it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocaleFacts {
-    /// The OS's locale, derived and checked.
+    /// The OS's locale, derived and checked. A window compares locales by
+    /// identity (their epoch), so a read whose locale did not change must
+    /// carry the same `Arc` as the one before it, or every reader of the
+    /// locale re-runs.
     pub locale: Arc<Locale>,
     /// Today in the system time zone.
     pub today: CivilDate,
@@ -93,8 +96,8 @@ impl LocaleChange {
 mod tests {
     use super::*;
 
-    /// The host's event carries it: it stays small (two words, the date
-    /// and the count).
+    /// The host's event carries it: it stays small (four words: the
+    /// locale, the date with the zone's count, and the read's number).
     #[test]
     fn it_is_four_words() {
         assert_eq!(size_of::<LocaleFacts>(), 32);

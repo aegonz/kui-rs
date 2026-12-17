@@ -786,6 +786,10 @@ type AppearanceHandler = Box<dyn FnMut(&mut AppearanceCx<'_>) + Send>;
 /// ([`SetupCx::on_locale`]).
 type LocaleHandler = Box<dyn FnMut(&mut LocaleCx<'_>) + Send>;
 
+/// How many times a settle runs the app's locale handlers for pins they
+/// make themselves ([`CoreWindow::settle_locale`]).
+const LOCALE_ROUNDS: u32 = 4;
+
 /// An app's handler for the window's close ([`SetupCx::on_close`]).
 type CloseHandler = Box<dyn FnOnce(&mut Lease<'_>) + Send>;
 
@@ -913,7 +917,9 @@ impl<'w> AppearanceCx<'w> {
 ///
 /// It runs on the UI thread when the window's facts changed: the OS's
 /// (`WindowEvent::LocaleChanged`), after the input that came before it, or
-/// a pin's ([`Lease::pin_locale`]), after the app code that pinned. It
+/// a pin's ([`Lease::pin_locale`]), after the app code that pinned and
+/// before the frame that shows the pin, wherever it ran (an input or click
+/// handler, an undo command, an app event's or a locale handler). It
 /// redoes what the facts fed outside a phase: text formatted in setup, in a
 /// handler, in a state or on another thread, a size kept for a row that is
 /// not mounted, a column fitted to its text. A node that formats in a
@@ -1085,7 +1091,8 @@ impl<'w> SetupCx<'w> {
     /// Run `handler` on the UI thread each time the window's locale facts
     /// change: the OS's locale, today, or the time zone
     /// ([`LocaleCx::change`] says which), or the locale a pin shows
-    /// ([`Lease::pin_locale`]; a pin in setup runs none). Handlers compose:
+    /// ([`Lease::pin_locale`], before the frame that shows it; a pin in
+    /// setup runs none). Handlers compose:
     /// each one registered runs, in registration order. None runs on a
     /// steady frame, and none for facts that moved nothing.
     ///
@@ -1633,14 +1640,18 @@ impl CoreWindow {
         self.on_app_event = Some(handler);
     }
 
-    /// Run the app's locale handlers once for `change` and what a pin
-    /// moved since they last ran ([`Phases::take_locale_change`]), if
-    /// anything did. A pin one of them makes waits for the next app code
-    /// the window runs: it does not run them again here.
-    fn settle_locale(&mut self, change: LocaleChange) {
-        let change = change.union(self.phases.take_locale_change());
-        if !change.is_empty() {
+    /// Run the app's locale handlers for `change` and what a pin moved
+    /// since they last ran ([`Phases::take_locale_change`]), if anything
+    /// did; again for a pin one of them makes, [`LOCALE_ROUNDS`] runs at
+    /// most (past those, the pin stays owed to the next settle).
+    fn settle_locale(&mut self, mut change: LocaleChange) {
+        for _ in 0..LOCALE_ROUNDS {
+            change = change.union(self.phases.take_locale_change());
+            if change.is_empty() {
+                return;
+            }
             self.notify_locale(change);
+            change = LocaleChange::NONE;
         }
     }
 
@@ -1913,6 +1924,12 @@ impl CoreWindow {
     fn dispatch(&mut self, now: Instant) {
         self.phases.rehover(now);
         self.phases.dispatch(&mut self.pending, now);
+        // A pin an input handler or an undo command made: the app's locale
+        // handlers run before the frame that shows it, and their writes
+        // join its marks. One load from the marks when none was made.
+        if self.phases.locale_owed() {
+            self.settle_locale(LocaleChange::NONE);
+        }
         let dropped = self.phases.text_dropped();
         if dropped != self.text_dropped {
             // A composition, a command or a typed insert of more than one
