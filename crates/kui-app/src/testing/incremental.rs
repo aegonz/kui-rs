@@ -6108,6 +6108,23 @@ impl Failure {
     pub fn failed(&self, check: Check) -> bool {
         self.checks.contains(&check)
     }
+
+    /// `run`'s failure at `summary`'s step: each check in `failures` once,
+    /// what each saw, and the batch that made it.
+    fn new(run: &Run, summary: &Summary, failures: Vec<(Check, String)>, batch: Vec<Op>) -> Self {
+        let checks: BTreeSet<Check> = failures.iter().map(|(check, _)| *check).collect();
+        Self {
+            seed: run.seed,
+            step: summary.steps,
+            ops: summary.ops,
+            checks: checks.into_iter().collect(),
+            details: failures
+                .into_iter()
+                .map(|(check, detail)| format!("{check:?}: {detail}"))
+                .collect(),
+            batch,
+        }
+    }
 }
 
 impl fmt::Display for Failure {
@@ -6398,18 +6415,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
         }
         failures.retain(|(check, _)| !run.ignore.contains(check));
         if !failures.is_empty() {
-            let checks: BTreeSet<Check> = failures.iter().map(|(check, _)| *check).collect();
-            return Err(Failure {
-                seed: run.seed,
-                step: summary.steps,
-                ops: summary.ops,
-                checks: checks.into_iter().collect(),
-                details: failures
-                    .into_iter()
-                    .map(|(check, detail)| format!("{check:?}: {detail}"))
-                    .collect(),
-                batch,
-            });
+            return Err(Failure::new(run, &summary, failures, batch));
         }
         summary.ops += batch.len();
     }
