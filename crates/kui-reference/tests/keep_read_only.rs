@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use kui::app::LastLaunch;
 use kui::persist::{Flushed, flush_all};
-use kui::prelude::*;
 use kui::testing::{Env, Harness, fonts_for};
 use kui_reference::{Keep, Kept, Reference, app, format_count};
 
@@ -55,7 +54,8 @@ fn a_read_only_store_keeps_nothing_and_its_flush_refuses_nothing() {
     let keep = Arc::new(Keep::open_in(LastLaunch::Restored, Some(&folder.0)));
     assert!(keep.is_open(), "a newer build's file opens, read-only");
     let app = app();
-    let app = app.fonts(fonts_for(&app));
+    let fonts = fonts_for(&app);
+    let app = app.fonts(fonts);
     let mut harness = Harness::with_options(Env::PANEL, app.options(), |cx| {
         app.setup(cx, |setup| Reference::keeping(setup, &keep))
     });
