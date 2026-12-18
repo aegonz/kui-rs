@@ -1096,7 +1096,7 @@ pub struct MeasureCx<'a> {
     shaped: bool,
     /// Per-node text-call ordinal within this Measure run (indexes inline
     /// retained [`ShapeHandle`](kui_text::ShapeHandle) slots).
-    text_call: u8,
+    pub(super) text_call: u8,
 }
 
 /// A node's set of pinned texts in its Measure, from
@@ -1559,6 +1559,16 @@ impl<'a> MeasureCx<'a> {
             held: true,
             closed: false,
         })
+    }
+
+    /// How this run keeps the text it shapes: a commit run commits it, a
+    /// dry run seeds it.
+    pub(super) const fn handle_policy(&self) -> text::HandlePolicy {
+        if self.charge.is_none() {
+            text::HandlePolicy::Commit
+        } else {
+            text::HandlePolicy::DrySeed
+        }
     }
 
     /// Compute pixel width, scale, and handle policy shared by
@@ -2969,7 +2979,10 @@ impl PaintCx<'_> {
                 }
             }
         }
-        if bytes.iter().all(|&b| b == b' ') {
+        // Blanks draw nothing: spaces and the no-break spaces' codes.
+        if (bytes.iter())
+            .all(|&b| matches!(b, b' ' | kui_locale::codes::NBSP | kui_locale::codes::NNBSP))
+        {
             return text::NumericOutcome::Handled(true);
         }
         let Some(envelope) = WindowText::numeric_ink_envelope_in(
@@ -3403,7 +3416,7 @@ impl PaintCx<'_> {
     }
 
     #[cold]
-    fn note_textless(&mut self) {
+    pub(super) fn note_textless(&mut self) {
         debug_assert!(
             false,
             "{:?} drew text in a window with no text engine (Config::text)",
@@ -3954,7 +3967,7 @@ impl GlyphPush {
 /// baseline (`LINE_BASELINE`): `a` on the baseline, `b` at its centre, so
 /// the renderer snaps the baseline as a glyph origin and keeps the
 /// hairline's exact distance and width.
-fn decoration_record(
+pub(super) fn decoration_record(
     stroke: kui_text::Stroke,
     x: [f32; 2],
     baseline: f32,
@@ -3982,7 +3995,7 @@ fn decoration_record(
 /// Whole-device-pixel run origin for `at` (local points) anchored by `align`
 /// against `extent_px` (device pixels), offset by `base` (segment-root points).
 #[inline]
-fn anchor_origin_px(
+pub(super) fn anchor_origin_px(
     base: [f32; 2],
     at: [f32; 2],
     extent_px: [f32; 2],

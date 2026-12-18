@@ -116,6 +116,7 @@ mod controls;
 mod cx;
 mod dispatch;
 mod edges;
+mod figure;
 mod focus_read;
 mod hit;
 mod host;
@@ -170,6 +171,7 @@ pub use state::__state;
 pub use state::{
     ErasedStateId, Lens, LensAt, LensAtMut, MAX_OWNED, State, StateCx, StateId, Tracked, Untracked,
 };
+pub use figure::FigureSize;
 pub use text::{TextConfig, TextSize};
 pub use wake::WakeStats;
 
@@ -2838,6 +2840,7 @@ impl Phases {
         self.layout.rescale = true;
         if let Some(text) = self.text.as_deref_mut() {
             text.slots.mark_reset();
+            text.affixes.clear();
         }
         self.mark_roots();
     }

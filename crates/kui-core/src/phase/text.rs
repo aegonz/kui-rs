@@ -186,6 +186,9 @@ pub(crate) struct WindowText {
     mask_styles: usize,
     pub(super) fonts: Arc<FontLibrary>,
     pub(super) numeric_ink: Vec<NumericInkEntry>,
+    /// The affixes the figure verbs draw apart from a body
+    /// ([`super::figure`]): empty until the first.
+    pub(super) affixes: super::figure::Affixes,
     prewarm: PrewarmReport,
     /// The nodes that pinned shapes in their Measure
     /// ([`MeasureCx::pin_set`]), one entry each. Empty until the first pin
@@ -236,6 +239,7 @@ impl WindowText {
             mask_styles: 0,
             fonts: Arc::clone(&config.fonts),
             numeric_ink: Vec::new(),
+            affixes: super::figure::Affixes::default(),
             prewarm,
             pin_sets: Vec::new(),
             pin_open: Vec::new(),

@@ -54,6 +54,9 @@ bytemuck.workspace = true
 serde_json.workspace = true
 # The bundled face, for the text engine's tests (`tests/text.rs`).
 kui-text = { workspace = true, features = ["testing", "counters"] }
+# The locales' captured fixtures, for the figure verbs' tests
+# (`tests/figure.rs`, `phase/figure.rs`).
+kui-locale = { workspace = true, features = ["testing"] }
 # The allocation tests (`tests/allocations.rs`, and the node table's
 # steady-size test `tests/node_table_alloc.rs`) count with KUI's counting
 # allocator, and so do the undo hub's test (`tests/undo_hub.rs`) and bench

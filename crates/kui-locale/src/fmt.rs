@@ -321,6 +321,7 @@ impl Fmt {
             self.display,
             letter,
         );
+        figure.seal();
         figure
     }
 }

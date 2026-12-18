@@ -160,7 +160,7 @@ impl DigitSystem {
 
 /// A formatted number: a body of codes, a prefix and a suffix.
 ///
-/// `Copy`, `Eq` and `Hash`, 101 bytes, made with no allocation
+/// `Copy`, `Eq` and `Hash`, 102 bytes, made with no allocation
 /// ([`Fmt::figure`](crate::Fmt::figure)). [`Display`](fmt::Display) and
 /// [`Self::write_utf8`] write it as the locale writes it. Two figures are
 /// equal when their body, prefix, suffix, digit system and decimal mark's
@@ -178,6 +178,15 @@ pub struct Figure {
     suffix_len: u8,
     digits: DigitSystem,
     decimal: u8,
+    /// Whether the prefix (bit 0) and the suffix (bit 1) are written in
+    /// marks alone ([`Self::joins`]); set when the formatter has filled
+    /// them ([`Self::seal`]).
+    joins: u8,
+}
+
+/// Whether `text` is written in marks alone ([`codes::of`]).
+fn in_marks(text: &[u8]) -> bool {
+    std::str::from_utf8(text).is_ok_and(|text| text.chars().all(|c| codes::of(c).is_some()))
 }
 
 impl Figure {
@@ -197,6 +206,7 @@ impl Figure {
             suffix_len: 0,
             digits: DigitSystem::LATIN,
             decimal: 2,
+            joins: 0b11,
         }
     };
 
@@ -211,6 +221,7 @@ impl Figure {
             suffix_len: 0,
             digits,
             decimal: 0,
+            joins: 0b11,
         }
     }
 
@@ -232,14 +243,34 @@ impl Figure {
         std::str::from_utf8(self.suffix_bytes()).unwrap_or_default()
     }
 
-    /// The prefix's UTF-8, unchecked: the formatter writes only text.
-    fn prefix_bytes(&self) -> &[u8] {
+    /// The prefix's UTF-8 as bytes, with no check: the formatter writes
+    /// only text. A key for what draws it.
+    #[must_use]
+    pub fn prefix_bytes(&self) -> &[u8] {
         &self.prefix[..usize::from(self.prefix_len)]
     }
 
-    /// The suffix's UTF-8, as [`Self::prefix_bytes`].
-    fn suffix_bytes(&self) -> &[u8] {
+    /// The suffix's UTF-8 as bytes, as [`Self::prefix_bytes`].
+    #[must_use]
+    pub fn suffix_bytes(&self) -> &[u8] {
         &self.suffix[..usize::from(self.suffix_len)]
+    }
+
+    /// Whether the prefix and the suffix are each written in marks alone
+    /// ([`codes::of`]: a sign, a percent sign and the space before it,
+    /// parentheses; an empty affix too), so a numeric table that draws the
+    /// body can draw them with it, as codes. A currency symbol or a letter
+    /// is not a mark. Worked out once, when the figure is made.
+    #[must_use]
+    pub const fn joins(&self) -> [bool; 2] {
+        [self.joins & 1 != 0, self.joins & 2 != 0]
+    }
+
+    /// Notes which affixes [`Self::joins`]: the formatter calls it once it
+    /// has written them.
+    pub(crate) fn seal(&mut self) {
+        self.joins =
+            u8::from(in_marks(self.prefix_bytes())) | u8::from(in_marks(self.suffix_bytes())) << 1;
     }
 
     /// The digit system the body's codes are written in.
@@ -330,8 +361,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_figure_is_101_bytes() {
-        assert_eq!(std::mem::size_of::<Figure>(), 101);
+    fn a_figure_is_102_bytes() {
+        assert_eq!(std::mem::size_of::<Figure>(), 102);
+    }
+
+    #[test]
+    fn an_affix_joins_when_it_is_written_in_marks() {
+        let mut figure = Figure::empty(DigitSystem::LATIN);
+        assert_eq!(figure.joins(), [true, true]);
+        for (prefix, suffix, joins) in [
+            ("-", "", [true, true]),
+            ("\u{2212}", "\u{a0}%", [true, true]),
+            ("(", ")", [true, true]),
+            ("$", "", [false, true]),
+            ("-$", " CHF", [false, false]),
+            ("", "\u{a0}\u{20ac}", [true, false]),
+        ] {
+            let (buf, len) = figure.prefix_mut();
+            buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            *len = prefix.len() as u8;
+            let (buf, len) = figure.suffix_mut();
+            buf[..suffix.len()].copy_from_slice(suffix.as_bytes());
+            *len = suffix.len() as u8;
+            figure.seal();
+            assert_eq!(figure.joins(), joins, "{prefix:?} {suffix:?}");
+            assert_eq!(figure.prefix_bytes(), prefix.as_bytes());
+        }
     }
 
     #[test]
