@@ -67,6 +67,9 @@ kui-theme-rubber.workspace = true
 kui-widgets = { workspace = true, features = ["testing"] }
 # The timing check's `table/` workload: the table's tick, stepped headless.
 kui-table = { workspace = true, features = ["testing"] }
+# The timing check's `chart/` workloads: the charts' frames, stepped
+# headless.
+kui-chart = { workspace = true, features = ["testing"] }
 # The timing check's `data/` workloads: the data worker's steps, driven on
 # the measuring thread.
 kui-data = { workspace = true, features = ["testing"] }

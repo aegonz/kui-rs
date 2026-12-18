@@ -55,7 +55,7 @@ use kui_render::{DeviceOptions, DeviceShared};
 
 use super::compare::{Ceiling, WorkloadRun};
 use super::measure::{Mark, Tally};
-use super::{Tool, cells, data, host, plant, table, widgets};
+use super::{Tool, cells, chart, data, host, plant, table, widgets};
 use crate::acceptance::{Drawn, SceneRun};
 use crate::scenes::MakeGrid;
 use crate::scenes::composite::{BandFigure, BandTick, BurstTick, CompositeOnly};
@@ -397,6 +397,7 @@ fn names() -> Vec<String> {
         .chain(widgets::NAMES)
         .chain(table::NAMES)
         .chain(data::NAMES)
+        .chain(chart::NAMES)
         .copied()
         .chain(RUNS.iter().map(|(name, _, _, _)| *name))
         .chain([
@@ -471,6 +472,11 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
         .chain(widgets)
         .chain(table)
         .chain(data)
+        .chain(
+            (chart::NAMES.iter().copied())
+                .filter(|name| selects(selectors, name))
+                .map(|name| chart::run_one(name, TOOL.is_advisory(name))),
+        )
         .chain(render)
         .chain(composite)
         .chain(band_tick)

@@ -5,10 +5,26 @@
 //! [`NiceTicks`], so the labels line up and none rounds: money at the
 //! currency's minor digits unless every tick is whole (`$0.50`, never
 //! `$0.5`), a percentage at the ticks' decimals less two.
+//!
+//! **Drawn with zero shaping.** A value is drawn as the pieces
+//! [`Split`] cuts it into: each run of the numeric alphabet (digits, `.`,
+//! `,`, `-`, `+`, `%`, `:`, `(`, `)`, the space) from the window's numeric
+//! table, which never shapes; each other piece (a currency sign, a
+//! no-break space that groups, a minus sign the table does not hold) as a
+//! short text from a small set, shaped once and a cache hit after. So an
+//! axis that changes its ticks during a live resize shapes nothing, in
+//! every locale whose digits are ASCII. Names (a category's, a stack's)
+//! are the only chart text that shapes, once each.
 
+use kui_core::layout::{Align, Align2};
+use kui_core::numeric::{MAX_NUM_BYTES, Num, NumBuf};
+use kui_core::phase::{MeasureCx, PaintCx};
 use kui_locale::{
-    CivilDate, CivilDateTime, Currency, DateForm, DateText, Figure, Fixed, Fmt, Locale,
+    CivilDate, CivilDateTime, Currency, DateForm, DateText, Figure, Fixed, Fmt, Locale, UTF8_MAX,
+    codes,
 };
+use kui_records::Paint;
+use kui_text::StyleId;
 
 use crate::data::CatLabel;
 use crate::ticks::{DateTicks, NiceTicks};
@@ -112,5 +128,373 @@ pub fn cat(label: &CatLabel, loc: &Locale) -> DateText {
         CatLabel::Text(name) => DateText::new(name.as_str()).unwrap_or(DateText::EMPTY),
         CatLabel::Month(month) => date(month.first_day(), DateForm::YearMonth, loc),
         CatLabel::Day(day) => date(*day, DateForm::MonthDay, loc),
+    }
+}
+
+/// The most pieces [`Split`] cuts a figure into; a figure that would need
+/// more is drawn as one text.
+pub const MAX_PIECES: usize = 16;
+
+/// One piece of a figure as drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Piece<'a> {
+    /// A run of the numeric alphabet, drawn from the numeric table: no
+    /// shaping.
+    Num(&'a [u8]),
+    /// A short text from a small set (a currency sign, a grouping mark the
+    /// table does not hold), shaped once.
+    Text(&'a str),
+}
+
+/// A piece's place in [`Split`]'s bytes.
+#[derive(Clone, Copy, Default)]
+struct Span {
+    start: u8,
+    len: u8,
+    num: bool,
+}
+
+/// A figure cut into the pieces it is drawn in, on the stack: runs of the
+/// numeric alphabet and the texts between them, in drawing order.
+///
+/// An affix's characters in the alphabet (a `-` sign, a `%`, a space)
+/// join the run beside them; the rest (a currency sign) are texts. A
+/// figure in digits that are not ASCII, or one that would need more than
+/// [`MAX_PIECES`] pieces, is one text, shaped once per value: no locale
+/// KUI captures does the latter.
+#[derive(Clone, Copy)]
+pub struct Split {
+    bytes: [u8; UTF8_MAX],
+    spans: [Span; MAX_PIECES],
+    len: u8,
+    used: u8,
+}
+
+impl Split {
+    /// No piece.
+    pub const EMPTY: Self = Self {
+        bytes: [0; UTF8_MAX],
+        spans: [Span {
+            start: 0,
+            len: 0,
+            num: false,
+        }; MAX_PIECES],
+        len: 0,
+        used: 0,
+    };
+
+    /// `fig`'s pieces.
+    #[must_use]
+    pub fn of(fig: &Figure) -> Self {
+        let mut split = Self::EMPTY;
+        if fig.digits().is_latin() && split.cut(fig).is_some() {
+            return split;
+        }
+        let mut out = [0; UTF8_MAX];
+        let text = fig.write_utf8(&mut out);
+        split.len = 0;
+        split.used = 0;
+        let _ = split.push(text.as_bytes(), false);
+        split
+    }
+
+    /// Cuts `fig`; `None` past [`MAX_PIECES`] pieces.
+    fn cut(&mut self, fig: &Figure) -> Option<()> {
+        let mut run = Run::default();
+        self.affix(fig.prefix(), &mut run)?;
+        for &code in fig.body() {
+            if in_alphabet(code) {
+                self.extend(&mut run, code)?;
+            } else {
+                self.flush(&mut run)?;
+                if code.is_ascii() {
+                    self.push(&[code], false)?;
+                } else {
+                    self.push(mark(code)?.as_bytes(), false)?;
+                }
+            }
+        }
+        self.affix(fig.suffix(), &mut run)?;
+        self.flush(&mut run)
+    }
+
+    /// An affix: its characters in the alphabet onto the run, each stretch
+    /// of others (a currency sign) a text of its own.
+    fn affix(&mut self, affix: &str, run: &mut Run) -> Option<()> {
+        let mut text: Option<usize> = None;
+        for (i, ch) in affix.char_indices() {
+            match u8::try_from(ch).ok().filter(|&b| in_alphabet(b)) {
+                Some(b) => {
+                    if let Some(start) = text.take() {
+                        self.flush(run)?;
+                        self.push(&affix.as_bytes()[start..i], false)?;
+                    }
+                    self.extend(run, b)?;
+                }
+                None if text.is_none() => text = Some(i),
+                None => {}
+            }
+        }
+        if let Some(start) = text {
+            self.flush(run)?;
+            self.push(&affix.as_bytes()[start..], false)?;
+        }
+        Some(())
+    }
+
+    /// `b` onto the run, flushing it first when it is full.
+    fn extend(&mut self, run: &mut Run, b: u8) -> Option<()> {
+        if usize::from(run.len) == MAX_NUM_BYTES {
+            self.flush(run)?;
+        }
+        run.bytes[usize::from(run.len)] = b;
+        run.len += 1;
+        Some(())
+    }
+
+    /// The run as a piece, if it holds anything.
+    fn flush(&mut self, run: &mut Run) -> Option<()> {
+        if run.len == 0 {
+            return Some(());
+        }
+        let len = usize::from(run.len);
+        run.len = 0;
+        let bytes = run.bytes;
+        self.push(&bytes[..len], true)
+    }
+
+    /// `bytes` as a piece.
+    fn push(&mut self, bytes: &[u8], num: bool) -> Option<()> {
+        let at = usize::from(self.used);
+        let n = usize::from(self.len);
+        if n == MAX_PIECES || at + bytes.len() > UTF8_MAX {
+            return None;
+        }
+        self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+        self.spans[n] = Span {
+            start: u8::try_from(at).ok()?,
+            len: u8::try_from(bytes.len()).ok()?,
+            num,
+        };
+        self.len += 1;
+        self.used = u8::try_from(at + bytes.len()).ok()?;
+        Some(())
+    }
+
+    /// How many pieces.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Whether there is no piece (an empty figure).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Piece `i`.
+    #[must_use]
+    pub fn get(&self, i: usize) -> Option<Piece<'_>> {
+        let span = *self.spans[..self.len()].get(i)?;
+        let bytes = &self.bytes[usize::from(span.start)..][..usize::from(span.len)];
+        Some(if span.num {
+            Piece::Num(bytes)
+        } else {
+            Piece::Text(std::str::from_utf8(bytes).unwrap_or_default())
+        })
+    }
+
+    /// Every piece, in drawing order.
+    #[must_use = "an iterator does nothing unless walked"]
+    pub fn iter(&self) -> impl Iterator<Item = Piece<'_>> {
+        (0..self.len()).filter_map(|i| self.get(i))
+    }
+}
+
+/// A numeric run being gathered.
+struct Run {
+    bytes: [u8; MAX_NUM_BYTES],
+    len: u8,
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Self {
+            bytes: [0; MAX_NUM_BYTES],
+            len: 0,
+        }
+    }
+}
+
+/// Whether the numeric table draws `b`.
+fn in_alphabet(b: u8) -> bool {
+    kui_text::ALPHABET.contains(&b)
+}
+
+/// The text of a body's mark code past ASCII; `None` for a code that is
+/// no mark.
+const fn mark(code: u8) -> Option<&'static str> {
+    match code {
+        codes::NBSP => Some("\u{a0}"),
+        codes::NNBSP => Some("\u{202f}"),
+        codes::RSQUO => Some("\u{2019}"),
+        codes::MINUS => Some("\u{2212}"),
+        _ => None,
+    }
+}
+
+/// A figure laid out: each piece's width and the whole width, in points,
+/// as [`measure`] measured them, for [`draw`] to place the pieces with.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Laid {
+    widths: [f32; MAX_PIECES],
+    /// The whole figure's width.
+    pub width: f32,
+    /// The tallest piece's height.
+    pub height: f32,
+}
+
+impl Laid {
+    /// Nothing laid out.
+    pub const ZERO: Self = Self {
+        widths: [0.0; MAX_PIECES],
+        width: 0.0,
+        height: 0.0,
+    };
+}
+
+/// Measures `split`'s pieces in `style`: the numeric runs from the numeric
+/// table (no shaping once it has landed), the texts from the shape cache.
+pub fn measure(cx: &mut MeasureCx<'_>, split: &Split, style: StyleId) -> Laid {
+    let mut laid = Laid::default();
+    for (i, piece) in split.iter().enumerate() {
+        let size = match piece {
+            Piece::Num(bytes) => match NumBuf::from_ascii(bytes) {
+                Some(buf) => cx.numeric(Num::from_buf(buf), style).size,
+                None => {
+                    cx.text(std::str::from_utf8(bytes).unwrap_or_default(), style)
+                        .size
+                }
+            },
+            Piece::Text(text) => cx.text(text, style).size,
+        };
+        laid.widths[i] = size.width;
+        laid.width += size.width;
+        laid.height = laid.height.max(size.height);
+    }
+    laid
+}
+
+/// Draws `split`, laid out as `laid`, with its right edge at `right` and
+/// centred on `y`, in `style` and `paint`.
+pub fn draw(
+    cx: &mut PaintCx<'_>,
+    split: &Split,
+    laid: &Laid,
+    [right, y]: [f32; 2],
+    style: StyleId,
+    paint: Paint,
+) {
+    let align = Align2::new(Align::Min, Align::Center);
+    let mut x = right - laid.width;
+    for (i, piece) in split.iter().enumerate() {
+        match piece {
+            Piece::Num(bytes) => match NumBuf::from_ascii(bytes) {
+                Some(buf) => cx.numeric([x, y], Num::from_buf(buf), style, align, paint),
+                None => cx.text_str_unbounded(
+                    [x, y],
+                    std::str::from_utf8(bytes).unwrap_or_default(),
+                    style,
+                    align,
+                    paint,
+                ),
+            },
+            Piece::Text(text) => cx.text_str_unbounded([x, y], text, style, align, paint),
+        }
+        x += laid.widths[i];
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+    use kui_locale::testing::fixture;
+
+    fn locale(id: &str) -> Locale {
+        Locale::from_raw(&fixture(id).raw).0
+    }
+
+    fn pieces(fig: &Figure) -> Vec<String> {
+        Split::of(fig)
+            .iter()
+            .map(|p| match p {
+                Piece::Num(b) => format!("#{}", std::str::from_utf8(b).unwrap()),
+                Piece::Text(t) => format!("t{t}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn values_split_into_numeric_runs_and_short_texts() {
+        let usd = Currency::code(*b"USD");
+        let eur = Currency::code(*b"EUR");
+        let us = locale("en_US");
+        // The sign joins the run; the currency sign is a text.
+        let fig = Fmt::money(Fixed::new(-125_050, 2), usd).figure(&us);
+        assert_eq!(fig.to_string(), "-$1,250.50");
+        assert_eq!(pieces(&fig), ["#-", "t$", "#1,250.50"]);
+        let fig = Fmt::number(Fixed::new(125_000, 2))
+            .decimals(2, 2)
+            .figure(&us);
+        assert_eq!(pieces(&fig), ["#1,250.00"]);
+        let fig = Fmt::percent(Fixed::new(25, 2)).figure(&us);
+        assert_eq!(pieces(&fig), ["#25%"]);
+        // fr_FR groups with a narrow no-break space and puts the euro after.
+        let fr = locale("fr_FR");
+        let fig = Fmt::money(Fixed::new(125_050, 2), eur).figure(&fr);
+        let all: String = pieces(&fig).iter().map(|p| &p[1..]).collect();
+        assert_eq!(all, fig.to_string(), "the pieces write the figure");
+        assert!(
+            pieces(&fig).iter().any(|p| p == "t\u{202f}"),
+            "{:?}",
+            pieces(&fig)
+        );
+        assert!(pieces(&fig).iter().filter(|p| p.starts_with('#')).count() >= 2);
+    }
+
+    #[test]
+    fn every_locale_s_pieces_write_its_figure() {
+        let usd = Currency::code(*b"USD");
+        for id in [
+            "en_US", "de_DE", "fr_FR", "de_CH", "sv_SE", "fi_FI", "ar_EG", "en_IN",
+        ] {
+            let loc = locale(id);
+            for raw in [0_i64, 5, -5, 125_050, -98_765_432_100] {
+                for fig in [
+                    Fmt::money(Fixed::new(raw, 2), usd).figure(&loc),
+                    Fmt::number(Fixed::new(raw, 2)).decimals(2, 2).figure(&loc),
+                ] {
+                    let split = Split::of(&fig);
+                    let all: String = split
+                        .iter()
+                        .map(|p| match p {
+                            Piece::Num(b) => std::str::from_utf8(b).unwrap().to_owned(),
+                            Piece::Text(t) => t.to_owned(),
+                        })
+                        .collect();
+                    assert_eq!(all, fig.to_string(), "{id} {raw}");
+                    assert!(!split.is_empty());
+                    if fig.digits().is_latin() {
+                        // Every digit is drawn by the table.
+                        for p in split.iter() {
+                            if let Piece::Text(t) = p {
+                                assert!(!t.bytes().any(|b| b.is_ascii_digit()), "{id}: {t}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

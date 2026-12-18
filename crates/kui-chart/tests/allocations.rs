@@ -1,7 +1,14 @@
 //! The chart's per-frame and per-update work allocates nothing: value and
 //! date ticks, their labels, and `Cats` and `Slices` writes within the
 //! capacity reserved for them. The control grows past it and allocates.
+//!
+//! In a window: a value change inside the ticks, a live resize drag, and a
+//! scheme switch allocate nothing once warm (charts design 1.14 §5.2), and
+//! cutting money labels into parts in three locales allocates nothing.
 
+use std::sync::Arc;
+
+use kui_chart::ab::{ChartLoad, DRAG, Shape, TicksMoney};
 use kui_chart::labels::{self, Unit};
 use kui_chart::locale::{CivilDate, Currency, Fixed, Locale, Weekday};
 use kui_chart::ticks::{LevelWidths, dates, nice, target_for};
@@ -85,5 +92,89 @@ fn ticks_labels_and_writes_allocate_nothing() {
     assert!(
         grown > 1,
         "control: past capacity, the data grows ({grown})"
+    );
+}
+
+fn fonts() -> Arc<kui_text::FontLibrary> {
+    Arc::new(kui_text::testing::plex_sans())
+}
+
+#[test]
+fn money_labels_cut_into_parts_allocate_nothing() {
+    let mut load = TicksMoney::new();
+    load.step();
+    let n = allocs(|| {
+        for _ in 0..200 {
+            std::hint::black_box(load.step());
+        }
+    });
+    assert_eq!(n, 0, "ticks, labels and parts in three locales");
+}
+
+#[test]
+fn a_value_change_and_a_resize_drag_allocate_nothing_once_warm() {
+    let theme = &kui_theme_rubber::THEME;
+    let mut load = ChartLoad::new(theme, fonts(), Shape::bars(12, 8), None);
+    for _ in 0..4 {
+        load.data_step();
+    }
+    let n = allocs(|| {
+        for _ in 0..50 {
+            load.data_step();
+        }
+    });
+    assert_eq!(n, 0, "a value change inside the ticks");
+
+    // One whole drag out and back warms every width's labels; the next
+    // allocates nothing.
+    let frames = 2 * DRAG.0 / DRAG.1;
+    for _ in 0..frames {
+        load.resize_step();
+    }
+    let n = allocs(|| {
+        for _ in 0..frames {
+            load.resize_step();
+        }
+    });
+    assert_eq!(n, 0, "a live resize drag, once warm");
+
+    let mut big = ChartLoad::new(theme, fonts(), Shape::bars(125, 8), None);
+    big.data_step();
+    big.data_step();
+    let n = allocs(|| {
+        for _ in 0..20 {
+            big.data_step();
+        }
+    });
+    assert_eq!(n, 0, "a value change on 1,000 bars");
+}
+
+/// A chart named over another cell remounts its frame: one mount's
+/// allocations, a bounded few, the same every time (no growth with the
+/// number of rebinds).
+#[test]
+fn a_rebind_costs_one_mount() {
+    let theme = &kui_theme_rubber::THEME;
+    let mut load = ChartLoad::new(theme, fonts(), Shape::board(2), None);
+    // Warm both ways once: the node table's and the shape cache's first use.
+    for cell in [1, 0, 1, 0] {
+        load.pick(cell);
+        load.frame();
+    }
+    let mut counts = Vec::new();
+    for cell in [1, 0, 1, 0, 1, 0] {
+        let n = allocs(|| {
+            load.pick(cell);
+            load.frame();
+        });
+        counts.push(n);
+    }
+    eprintln!("a_rebind_costs_one_mount: allocations a rebind {counts:?}");
+    assert!(counts.iter().all(|&n| n == counts[0]), "{counts:?}");
+    // One today: the state's boxed lens. The node table and the memo
+    // slots reuse what the warm-up freed.
+    assert!(
+        counts[0] <= 4,
+        "a rebind allocates a mount's few: {counts:?}"
     );
 }

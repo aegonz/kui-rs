@@ -1456,9 +1456,13 @@ dependencies = [
 name = "kui-chart"
 version = "1.0.0-alpha.2"
 dependencies = [
+ "kui-chart",
  "kui-core",
  "kui-counters",
  "kui-locale",
+ "kui-records",
+ "kui-text",
+ "kui-theme-rubber",
  "kui-types",
  "kui-widgets",
  "tracing",
@@ -1682,6 +1686,7 @@ dependencies = [
  "clap",
  "criterion",
  "kui-app",
+ "kui-chart",
  "kui-core",
  "kui-counters",
  "kui-data",

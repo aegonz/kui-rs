@@ -21,7 +21,8 @@
 //! host's window loop on the stub core ([`host`]), the state model's cells
 //! and inbox ([`cells`]), the theme's switches and the builder
 //! ([`widgets`]), the table's tick ([`table`]), the data worker's steps
-//! ([`data`]) and the renderer's ([`render`]), and kui-ab
+//! ([`data`]), the charts' frames ([`chart`]) and the renderer's
+//! ([`render`]), and kui-ab
 //! (kui-canary), whose are the old core's and are deleted with it. Both
 //! read `kui-counters`
 //! ([`measure`]); the limits are fixed here, and the gate script builds
@@ -40,6 +41,7 @@
 //! decides.
 
 pub mod cells;
+pub mod chart;
 pub mod compare;
 pub mod data;
 pub mod host;

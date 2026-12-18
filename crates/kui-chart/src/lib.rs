@@ -18,6 +18,11 @@
 //!   at the same decimals, and money at the currency's minor digits unless
 //!   every tick is whole.
 //!
+//! - **Charts** draw them: [`BarChart`] (categories × stacks as bars over a
+//!   value axis and a category axis), in palette colours by meaning
+//!   ([`roles`]), with every value label drawn from the numeric table
+//!   ([`labels::Split`]), so a chart shapes no value text.
+//!
 //! Nothing here allocates once a container's capacity is reserved and a
 //! locale is made. The crate sits above the widgets on their public API
 //! alone, and re-exports the locale types its API names ([`locale`]), so an
@@ -26,12 +31,22 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::must_use_candidate)]
 
+#[cfg(any(test, feature = "testing"))]
+pub mod ab;
+mod axis;
+pub mod bars;
+mod chart;
 mod data;
 mod kinds;
 pub mod labels;
+mod plot;
+pub mod roles;
 pub mod ticks;
 
+pub use axis::{MAX_X_LABELS, X_LABEL_GAP};
+pub use chart::{BarChart, DEFAULT_SIZE, Stack, ValueAxis};
 pub use data::{CatLabel, Cats, LABEL_MAX, Month, Slices};
+pub use roles::{Role, paint};
 
 /// The locale types kui-chart's API names, for an app that names only the
 /// `kui` facade.

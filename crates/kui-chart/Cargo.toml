@@ -13,6 +13,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The chart's frames (the `ab` module): the timing check's `chart/` rows and
+# the tests' mounts, whose locales are kui-locale's captured fixtures. Off
+# by default; kui-chart's own tests and kui-render-bench turn it on.
+testing = ["kui-locale/testing"]
+
 # Above the widgets, on public API only (kui-core's `tests/dependency_gate.rs`
 # holds the line: `CHART_ALLOWED`).
 [dependencies]
@@ -22,9 +28,15 @@ kui-core.workspace = true
 # dates and their forms: named directly, so its types reach an app through
 # `kui_chart::locale`.
 kui-locale.workspace = true
+# A chart's colours: palette slots, never literals.
+kui-records.workspace = true
+# The text styles its labels are drawn in, and the numeric table's alphabet
+# its value labels are cut by.
+kui-text.workspace = true
 # The const checks on its node kinds (`kinds!`).
 kui-types.workspace = true
-# A category's name, held inline (`InlineText`).
+# A category's name, held inline (`InlineText`); the widget and component
+# traits, the look and its tokens.
 kui-widgets.workspace = true
 # The debug-build warning when data grows past the capacity reserved for it.
 tracing.workspace = true
@@ -35,3 +47,8 @@ tracing.workspace = true
 kui-locale = { workspace = true, features = ["testing"] }
 # The allocation test's counting allocator.
 kui-counters.workspace = true
+# The `testing` feature for this crate's own tests.
+kui-chart = { path = ".", features = ["testing"] }
+# The tests' font and theme.
+kui-text = { workspace = true, features = ["testing"] }
+kui-theme-rubber.workspace = true

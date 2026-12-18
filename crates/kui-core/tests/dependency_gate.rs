@@ -584,6 +584,9 @@ const RENDERERS: &[(&str, &[&str])] = &[
             // measures the data worker's steps, which kui-render does not
             // reach.
             "kui-data",
+            // The `chart/` workloads' frames (`kui_chart::ab`): the bench
+            // measures the charts' steps, which kui-render does not reach.
+            "kui-chart",
         ],
     ),
 ];
