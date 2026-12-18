@@ -444,6 +444,19 @@ impl ChartLoad {
         )
     }
 
+    /// How many times chart `chart`'s category axis widened its centred
+    /// stride, in its last Measure, for its labels to clear.
+    ///
+    /// # Panics
+    ///
+    /// If there is no chart `chart`.
+    #[must_use]
+    pub fn x_widened(&self, chart: usize) -> u8 {
+        let id = self.nodes_of(kinds::AXIS_X)[chart];
+        let body = self.phases.body::<AxisXBody>(id).expect("a category axis");
+        body.placed().widened
+    }
+
     /// The window.
     #[must_use]
     pub const fn phases(&self) -> &Phases {

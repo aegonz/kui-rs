@@ -186,6 +186,10 @@ pub(crate) struct XLabel {
 pub(crate) struct XLabels {
     labels: [XLabel; MAX_X_LABELS],
     count: u8,
+    /// How many times Measure widened the centred stride for its labels to
+    /// clear (for the tests only).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) widened: u8,
 }
 
 impl XLabels {
@@ -196,6 +200,8 @@ impl XLabels {
             width: 0.0,
         }; MAX_X_LABELS],
         count: 0,
+        #[cfg(any(test, feature = "testing"))]
+        widened: 0,
     };
 
     /// The labels shown, left to right.
@@ -289,6 +295,10 @@ impl Body for AxisXBody {
         let loc = rd.locale();
         let mut shown = self.shown.borrow_mut();
         shown.count = 0;
+        #[cfg(any(test, feature = "testing"))]
+        {
+            shown.widened = 0;
+        }
         let (n, held) = (cats.count(), cats.held());
         let width = c.max.width;
         if held.is_empty() || width.is_nan() || width <= 0.0 {
@@ -319,6 +329,10 @@ impl Body for AxisXBody {
         ) && k < n
         {
             k = k.saturating_add(least);
+            #[cfg(any(test, feature = "testing"))]
+            {
+                shown.widened = shown.widened.saturating_add(1);
+            }
         }
         c.constrain(c.max)
     }

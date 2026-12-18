@@ -183,15 +183,7 @@ fn a_rebind_costs_one_mount() {
 /// category axis does not run; its memo compares the labels it can show).
 #[test]
 fn a_year_of_days_value_change_allocates_nothing() {
-    let from = CivilDate::new(2025, 7, 1).unwrap().days();
-    let days: Vec<CatLabel> = (0..365)
-        .map(|i| CatLabel::Day(CivilDate::from_days(from + i).unwrap()))
-        .collect();
-    let minor: Vec<i64> = (0..365).map(|i| 70_000 + 3_000 * (i % 11)).collect();
-    let mut data = Cats::with_capacity(365, 1);
-    data.set_from(&days, &[CatLabel::text("Spent")], &minor, 2);
-    let theme = &kui_theme_rubber::THEME;
-    let mut load = ChartLoad::with_data(theme, fonts(), Shape::bars(365, 1), None, &data);
+    let mut load = year_of_days();
     load.data_step();
     load.data_step();
     let n = allocs(|| {
@@ -200,4 +192,41 @@ fn a_year_of_days_value_change_allocates_nothing() {
         }
     });
     assert_eq!(n, 0, "a value change on a year of days");
+}
+
+/// A chart of a year of days, one bar a day.
+fn year_of_days() -> ChartLoad {
+    let from = CivilDate::new(2025, 7, 1).unwrap().days();
+    let days: Vec<CatLabel> = (0..365)
+        .map(|i| CatLabel::Day(CivilDate::from_days(from + i).unwrap()))
+        .collect();
+    let minor: Vec<i64> = (0..365).map(|i| 70_000 + 3_000 * (i % 11)).collect();
+    let mut data = Cats::with_capacity(365, 1);
+    data.set_from(&days, &[CatLabel::text("Spent")], &minor, 2);
+    let theme = &kui_theme_rubber::THEME;
+    ChartLoad::with_data(theme, fonts(), Shape::bars(365, 1), None, &data)
+}
+
+/// A live resize drag over a year of days, where the category axis widens
+/// its stride until its end labels clear (the drag passes widths that need
+/// it), allocates nothing once warm.
+#[test]
+fn a_year_of_days_resize_drag_allocates_nothing_once_warm() {
+    let mut load = year_of_days();
+    let frames = 2 * DRAG.0 / DRAG.1;
+    let mut widened = 0_u32;
+    for _ in 0..frames {
+        load.resize_step();
+        widened += u32::from(load.x_widened(0));
+    }
+    assert!(
+        widened > 0,
+        "the drag passes widths whose stride is widened"
+    );
+    let n = allocs(|| {
+        for _ in 0..frames {
+            load.resize_step();
+        }
+    });
+    assert_eq!(n, 0, "a live resize drag over a year of days, once warm");
 }

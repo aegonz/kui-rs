@@ -16,6 +16,8 @@
 //! least one device pixel wide, however dense the categories: where a
 //! category is under about a pixel and a half, neighbours then touch or
 //! overlap (grouped bars of one category first), but no amount vanishes.
+//! A bar held to its pixel grows right, but at the plot's right edge it
+//! grows left, so no bar draws past the plot.
 
 use kui_locale::{Fixed, MAX_SCALE};
 
@@ -101,11 +103,24 @@ fn snap(x: f32, px: f32) -> f32 {
 }
 
 /// The left and right edges of a bar from `x0` to `x1`, snapped to the
-/// device grid of `px` pixels a point, and at least one pixel apart.
-fn edges(x0: f32, x1: f32, px: f32) -> (f32, f32) {
-    let (a, b) = (snap(x0, px), snap(x1, px));
-    let pixel = if px > 0.0 { 1.0 / px } else { 0.0 };
-    (a, b.max(a + pixel))
+/// device grid of `px` pixels a point, at least one pixel apart, and never
+/// past the plot's last whole pixel before `end`: a bar held to its pixel
+/// grows right from `x0`, or left from that last pixel where growing right
+/// would pass it.
+fn edges(x0: f32, x1: f32, end: f32, px: f32) -> (f32, f32) {
+    if px <= 0.0 {
+        return (x0, x1);
+    }
+    let pixel = 1.0 / px;
+    let last = (end * px).floor() / px;
+    let (a, b) = (snap(x0, px), snap(x1, px).min(last));
+    if b - a >= pixel {
+        (a, b)
+    } else if a + pixel <= last {
+        (a, a + pixel)
+    } else {
+        ((last - pixel).max(0.0), last)
+    }
 }
 
 /// Gives `bar(rect, stack)` for each bar of `data` in a plot `width`
@@ -114,7 +129,7 @@ fn edges(x0: f32, x1: f32, px: f32) -> (f32, f32) {
 /// A rect is `[x0, y0, x1, y1]`, top above bottom, on whole device pixels
 /// at `px` pixels a point. Categories are `width / categories` apart, their
 /// bars [`BAR_SHARE`] of that, centred, and each bar at least a pixel
-/// wide.
+/// wide and inside the plot.
 pub fn each_bar(
     data: &Cats,
     stacked: bool,
@@ -135,7 +150,7 @@ pub fn each_bar(
         let left = cat as f32 * pitch + (pitch - group) / 2.0;
         let row = data.row(cat);
         if stacked {
-            let (x0, x1) = edges(left, left + group, px);
+            let (x0, x1) = edges(left, left + group, width, px);
             let (mut up, mut down) = (0_i128, 0_i128);
             let (mut top, mut bottom) = (zero, zero);
             for (stack, &v) in row.iter().enumerate() {
@@ -161,6 +176,7 @@ pub fn each_bar(
                 let (x0, x1) = edges(
                     left + stack as f32 * each,
                     left + (stack + 1) as f32 * each,
+                    width,
                     px,
                 );
                 let y = map.y(i128::from(v));
@@ -307,6 +323,37 @@ mod tests {
                     assert!(
                         narrowest * px >= 1.0 - 1e-4,
                         "a pixel at least: {narrowest}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// No bar draws past the plot's right edge, however dense: 365 days of
+    /// 8 stacks in 500 points (grouped, each bar under a pixel) and 1,000
+    /// categories in 500 (stacked, half a pixel a category), at 1x and 2x,
+    /// and in a plot whose width is off the pixel grid.
+    #[test]
+    fn dense_bars_stay_inside_the_plot() {
+        for (n, width, stacked) in [
+            (365_usize, 500.0_f32, false),
+            (365, 500.0, true),
+            (1_000, 500.0, true),
+            (1_000, 499.7, true),
+            (365, 499.7, false),
+        ] {
+            let rows: Vec<[i64; 8]> = (0..n)
+                .map(|c| std::array::from_fn(|s| 40 + ((c + s) % 5) as i64))
+                .collect();
+            let rows: Vec<&[i64]> = rows.iter().map(|r| &r[..]).collect();
+            let data = cats(&rows, 0);
+            for px in [1.0, 2.0] {
+                let out = bars(&data, stacked, width, 200.0, px);
+                assert_eq!(out.len(), 8 * n, "{n} in {width} at {px}x: every bar");
+                for (r, _) in &out {
+                    assert!(
+                        r[0] >= 0.0 && r[2] <= width && r[2] - r[0] >= 1.0 / px - 1e-4,
+                        "{n} in {width} at {px}x, stacked {stacked}: {r:?}"
                     );
                 }
             }
