@@ -1384,10 +1384,10 @@ fn primary_marked(phases: &mut Phases, st: StateId<FormState>) -> bool {
     value.buffer().marked().is_some()
 }
 
-/// An Undo and a Redo stop at a field the user typed in, with a beep for
-/// each press, so an ancestor that undoes something of its own (a
-/// dashboard's layout) does not while the user types; they go on to it
-/// from a field nothing was typed in.
+/// An Undo and a Redo stop at a field the user typed in, which undoes and
+/// redoes its own typing (design 2.1 §3.3), so an ancestor that undoes
+/// something of its own (a dashboard's layout) does not while the user
+/// types; they go on to it from a field nothing was typed in.
 #[test]
 fn a_typed_in_field_keeps_undo_and_redo_from_its_ancestors() {
     let (mut phases, st, mut pending, mut delta) = bounded_form(DEFAULT_FIELD_MAX_BYTES);
@@ -1397,13 +1397,14 @@ fn a_typed_in_field_keeps_undo_and_redo_from_its_ancestors() {
     assert_eq!(bubbled(&mut phases, st), 2, "nothing typed");
     assert!(!phases.take_beep(), "the root answered");
     type_str(&mut phases, p, d, "a");
-    for command in both {
-        send_inputs(&mut phases, p, d, &[command]);
-        assert!(phases.take_beep(), "{command:?}");
-    }
+    send_inputs(&mut phases, p, d, &[command(Command::Undo)]);
+    assert_eq!(primary_text(&mut phases, st), "", "the field's undo");
+    send_inputs(&mut phases, p, d, &[command(Command::Redo)]);
+    assert_eq!(primary_text(&mut phases, st), "a", "and its redo");
+    assert!(!phases.take_beep(), "the field answered");
     let held = [repeated(Command::Undo), repeated(Command::Redo)];
     send_inputs(&mut phases, p, d, &held);
-    assert!(!phases.take_beep(), "a held chord's repeats are silent");
+    assert!(!phases.take_beep(), "a held chord's repeats answer too");
     assert_eq!(bubbled(&mut phases, st), 2, "kept");
     assert_eq!(primary_text(&mut phases, st), "a");
 }

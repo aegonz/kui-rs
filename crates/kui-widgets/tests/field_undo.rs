@@ -1,7 +1,10 @@
-//! Undo and Redo at the text fields, which keep no edit history yet: the
-//! key does what the Edit menu names. A field keeps Undo, and beeps, while
-//! what the user typed in it is the window's newest change ("Undo Typing"),
-//! and during a composition; otherwise the app's edits answer through it.
+//! Undo and Redo at the text fields: the key does what the Edit menu
+//! names. A plain field undoes and redoes what the user typed in it, in the
+//! window's one order with the app's edits ("Undo Typing", design 2.1
+//! §3.3); a password field and a number field keep no history, and keep
+//! Undo, and beep, while what the user typed in them is the window's newest
+//! change. During a composition a field keeps both and changes nothing, and
+//! the menu greys them. Otherwise the app's edits answer through it.
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -16,6 +19,7 @@ use kui_core::numeric::Fixed;
 use kui_core::phase::{Action, ActionCx, Config, Lease, Marks, Phases, StateId, TextConfig};
 use kui_core::undo::{Outcome, UndoEdit};
 use kui_records::{DeltaCapacity, FrameDelta};
+use kui_text::edit::Edit;
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_types::{CommandIndex, MenuText};
 use kui_widgets::{Component, FieldState, NumField, NumFieldState, TextField, Theme, Ui};
@@ -44,6 +48,9 @@ kui_core::state! {
         amount: NumFieldState,
         entry: NumFieldState,
         title: FieldState,
+        /// Another state the search field is bound to while `rebound`.
+        alias: FieldState,
+        rebound: Local<bool>,
         enabled: Local<bool>,
         /// The app pushes no undo edit for what a field tells it.
         forgets: Local<bool>,
@@ -164,9 +171,12 @@ impl Component for FormScreen {
                     .enabled(enabled)
                     .on_submit(Action::new(form, (), add_note)),
             );
-            ui.add(
-                TextField::of(Form::search(form), style).on_submit(Action::new(form, (), search)),
-            );
+            let search_state = if *ui.read(&ui.state(form).rebound) {
+                Form::alias(form)
+            } else {
+                Form::search(form)
+            };
+            ui.add(TextField::of(search_state, style).on_submit(Action::new(form, (), search)));
             ui.add(
                 TextField::of(Form::name(form), style)
                     .entry(true)
@@ -210,6 +220,12 @@ const LIMIT: i64 = 1_000_000;
 /// The last field, whose typing the app records itself.
 const TITLE: usize = FIELDS;
 
+/// The search field's other state ([`Form::alias`]), in [`Rig::texts`].
+const ALIAS: usize = FIELDS + 1;
+
+/// The fields that keep an edit history: the plain text fields.
+const PLAIN: [usize; 4] = [NOTE, SEARCH, NAME, TITLE];
+
 /// What one press of Undo or Redo did.
 #[derive(Debug, PartialEq, Eq)]
 enum Did {
@@ -217,6 +233,9 @@ enum Did {
     Ran(Vec<String>),
     /// Nothing but a beep.
     Beeped,
+    /// The focused field undid or redid its own typing: every field's text
+    /// after it.
+    Edited(Vec<String>),
     /// Nothing at all.
     Nothing,
 }
@@ -264,6 +283,8 @@ impl Rig {
                 amount: NumFieldState::new(cx, Fixed::new(100, 0)),
                 entry: NumFieldState::new(cx, Fixed::new(100, 0)),
                 title: FieldState::new(cx),
+                alias: FieldState::with_text(cx, "other"),
+                rebound: cx.local(false),
                 enabled: cx.local(true),
                 forgets: cx.local(false),
                 heard: cx.local(false),
@@ -456,18 +477,21 @@ impl Rig {
                 number(&form.amount),
                 number(&form.entry),
                 text(&form.title),
+                text(&form.alias),
             ],
             form.password.get(&lease).buffer().marked(),
         )
     }
 
-    /// One press (or a held chord's repeat) of Undo or Redo. No field's text
-    /// changes by it.
+    /// One press (or a held chord's repeat) of Undo or Redo: an app's edit
+    /// ran, it beeped, nothing happened (none of these changes a field's
+    /// text), or the focused field undid or redid its own typing (only its
+    /// text changed).
     fn press(&mut self, command: Command, repeat: bool) -> Did {
         let texts = self.texts();
         self.phases.take_beep();
         self.command(command, "", repeat);
-        assert_eq!(self.texts(), texts, "{command:?}");
+        let after = self.texts();
         let log = self
             .phases
             .lease()
@@ -475,12 +499,45 @@ impl Rig {
                 form.log.edit(marks, std::mem::take)
             })
             .expect("the form");
-        match (log.is_empty(), self.phases.take_beep()) {
-            (false, false) => Did::Ran(log),
-            (true, true) => Did::Beeped,
-            (true, false) => Did::Nothing,
-            (false, true) => panic!("ran {log:?} and beeped"),
+        match (log.is_empty(), self.phases.take_beep(), after != texts) {
+            // An app's edit may write a field's text (`Retext`).
+            (false, false, _) => Did::Ran(log),
+            (true, true, false) => Did::Beeped,
+            (true, false, false) => Did::Nothing,
+            (true, false, true) => Did::Edited(after.0),
+            did => panic!("{command:?}: ran {log:?}, beeped and edited: {did:?}"),
         }
+    }
+
+    /// Undo or Redo (`command`) at the focused plain field `field`: it
+    /// answers itself, and its text becomes `to`.
+    #[track_caller]
+    fn field_does(&mut self, command: Command, field: usize, to: &str, why: &str) {
+        match self.press(command, false) {
+            Did::Edited(texts) => assert_eq!(texts[field], to, "{why}"),
+            did => panic!("{why}: {command:?} did {did:?}, not the field's"),
+        }
+    }
+
+    /// What the user did in the focused field `field` is its to answer
+    /// for: a plain field undoes it (its text changes) and redoes it (back
+    /// to the text as it is now); a password or number field keeps Undo and
+    /// beeps ([`Self::keeps`]).
+    #[track_caller]
+    fn answers(&mut self, field: usize, why: &str) {
+        if !PLAIN.contains(&field) {
+            self.keeps(why);
+            return;
+        }
+        let now = self.texts().0[field].clone();
+        assert_eq!(self.names()[0], Some("Typing"), "{why}");
+        let Did::Edited(undone) = self.undo() else {
+            panic!("{why}: Undo was not the field's");
+        };
+        assert_ne!(undone[field], now, "{why}: undone");
+        assert_eq!(self.names()[1], Some("Typing"), "{why}");
+        self.field_does(Command::Redo, field, &now, why);
+        assert_eq!(self.names()[0], Some("Typing"), "{why}");
     }
 
     fn undo(&mut self) -> Did {
@@ -521,9 +578,10 @@ impl Rig {
 
 /// A field whose text is as it was when it took the focus passes Undo and
 /// Redo on to the app's edits, after a caret move, a selection and a copy
-/// too. Once the user types, it keeps them and beeps, so an Undo meant for
-/// the typing never reverses the app's last edit behind it, until the field
-/// loses the focus.
+/// too. Once the user types, the typing answers them: a plain field undoes
+/// and redoes it, and a password or number field keeps them and beeps, so
+/// an Undo meant for the typing never reverses the app's last edit behind
+/// it, until the field loses the focus.
 #[test]
 fn a_field_keeps_undo_only_for_what_was_typed() {
     for field in 0..FIELDS {
@@ -534,9 +592,9 @@ fn a_field_keeps_undo_only_for_what_was_typed() {
         rig.command(Command::Copy, "", false);
         rig.passes("Old", "a selection and a copy");
         rig.type_char('7');
-        rig.keeps("a typed digit");
+        rig.answers(field, "a typed digit");
         rig.type_char('8');
-        rig.keeps("another");
+        rig.answers(field, "another");
         rig.focus(None);
         rig.passes("Old", "blurred");
         rig.focus(Some(field));
@@ -557,28 +615,29 @@ fn deletes_cuts_and_pastes_are_typing() {
         if field == NOTE {
             rig.passes("Old", "nothing to delete");
         } else {
-            rig.keeps("a delete");
+            rig.answers(field, "a delete");
         }
         let mut rig = Rig::at(field);
         rig.command(Command::Paste, "", false);
         rig.passes("Old", "nothing to paste");
         rig.command(Command::Paste, "42", false);
-        rig.keeps("a paste");
+        rig.answers(field, "a paste");
     }
     for field in [NAME, AMOUNT] {
         let mut rig = Rig::at(field);
         rig.command(Command::SelectAll, "", false);
         rig.command(Command::Cut, "", false);
-        rig.keeps("a cut");
+        rig.answers(field, "a cut");
     }
 }
 
-/// The newest change answers first. An app's edit made after the typing is
-/// undone through the field, then the typing is the newer one again; and
-/// typing after it is newer, and voids what it could redo.
+/// The newest change answers first, at a field that keeps no history. An
+/// app's edit made after the typing is undone through the field, then the
+/// typing is the newer one again; and typing after it is newer, and voids
+/// what it could redo.
 #[test]
 fn typing_and_the_apps_edits_answer_newest_first() {
-    for field in 0..FIELDS {
+    for field in [PASSWORD, AMOUNT, ENTRY] {
         let mut rig = Rig::at(field);
         rig.type_char('1');
         rig.push("New");
@@ -610,6 +669,7 @@ fn a_composition_keeps_undo() {
     let composing = |rig: &mut Rig, why: &str| {
         let marked = rig.texts().1;
         assert!(marked.is_some(), "{why}: composing");
+        assert_eq!(rig.names(), [None, None], "{why}: both greyed");
         for command in [Command::Undo, Command::Redo] {
             assert_eq!(rig.press(command, false), Did::Nothing, "{why}");
             assert_eq!(rig.press(command, true), Did::Nothing, "{why}");
@@ -788,7 +848,13 @@ fn what_the_app_does_not_record_stays_the_fields() {
         rig.type_char('7');
         rig.tap(NamedKey::Enter);
         assert_eq!(rig.phases.focused(), Some(rig.fields[field]));
-        rig.keeps("submitted or committed");
+        if field == NOTE {
+            // The app emptied the note: the program's write ends the
+            // field's history (design 2.1 D19).
+            rig.passes("Old", "emptied by the app");
+        } else {
+            rig.answers(field, "submitted or committed");
+        }
         rig.focus(None);
         rig.passes("Old", "blurred");
     }
@@ -904,6 +970,236 @@ fn a_disabled_field_answers_as_the_menu_says() {
     }
 }
 
+/// An app's edit that writes the search field's text, as an app's undo of
+/// its own change to a field does.
+struct Retext {
+    form: StateId<Form>,
+    from: &'static str,
+    to: &'static str,
+}
+
+impl Retext {
+    fn write(&self, cx: &mut Lease<'_>, sign: char, text: &str) -> Outcome {
+        cx.update(self.form, |form, marks| {
+            let _ = form.search.set_text(marks, text);
+            form.log
+                .edit(marks, |log| log.push(format!("{sign}Retext")));
+        })
+        .map_or(Outcome::Gone, |()| Outcome::Done)
+    }
+}
+
+impl UndoEdit for Retext {
+    fn name(&self) -> MenuText {
+        MenuText::new("Retext")
+    }
+
+    fn undo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        self.write(cx, '-', self.from)
+    }
+
+    fn redo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        self.write(cx, '+', self.to)
+    }
+}
+
+/// Window check 8 (design 2.1 §8.3), headless: typing, an app's edit made
+/// while the field keeps the focus, then more typing. Three Undos take back
+/// the second typing, the app's edit and the first typing; three Redos
+/// bring them back; after each the Edit menu names the tier that answers
+/// next. Typing never voids its own report.
+#[test]
+fn typing_an_apps_edit_and_more_typing_undo_in_turn() {
+    let mut rig = Rig::at(SEARCH);
+    rig.type_char('a');
+    rig.type_char('b');
+    assert_eq!(rig.names(), [Some("Typing"), None], "the typing's own");
+    rig.push("New");
+    assert_eq!(rig.phases.focused(), Some(rig.fields[SEARCH]));
+    assert_eq!(rig.names(), [Some("New"), None]);
+    rig.type_char('c');
+    rig.type_char('d');
+    assert_eq!(rig.names(), [Some("Typing"), None]);
+
+    rig.field_does(Command::Undo, SEARCH, "ab", "the second typing");
+    assert_eq!(rig.names(), [Some("New"), Some("Typing")]);
+    assert_eq!(rig.undo(), ran(&["-New"]));
+    assert_eq!(rig.names(), [Some("Typing"), Some("New")]);
+    rig.field_does(Command::Undo, SEARCH, "", "the first typing");
+    assert_eq!(rig.names(), [Some("Old"), Some("Typing")]);
+
+    rig.field_does(Command::Redo, SEARCH, "ab", "the first typing again");
+    assert_eq!(rig.names(), [Some("Typing"), Some("New")]);
+    assert_eq!(rig.redo(), ran(&["+New"]));
+    assert_eq!(rig.names(), [Some("New"), Some("Typing")]);
+    rig.field_does(Command::Redo, SEARCH, "abcd", "the second typing again");
+    assert_eq!(rig.names(), [Some("Typing"), None]);
+}
+
+/// The program's writes end a plain field's history (design 2.1 D19):
+/// `set_text`, `clear` and an `edit` that changes the text, on the focused
+/// field. After each the Edit menu stops naming the typing with no key, and
+/// Undo reaches the app's edit behind it: the field never splices into the
+/// text the program wrote. An `edit` that changes no text ends nothing.
+#[test]
+fn a_program_write_ends_the_fields_history() {
+    type Write = fn(&mut Form, &mut Marks);
+    let writes: [(&str, Write, &str); 3] = [
+        (
+            "set_text",
+            |form, marks| {
+                let _ = form.search.set_text(marks, "zz");
+            },
+            "zz",
+        ),
+        (
+            "clear",
+            |form, marks| {
+                let _ = form.search.clear(marks);
+            },
+            "",
+        ),
+        (
+            "edit",
+            |form, marks| {
+                form.search.edit(marks, |value| {
+                    let _ = value.set_text("edited");
+                });
+            },
+            "edited",
+        ),
+    ];
+    for (name, write, text) in writes {
+        let mut rig = Rig::at(SEARCH);
+        rig.type_char('a');
+        rig.type_char('b');
+        assert_eq!(rig.names(), [Some("Typing"), None], "{name}");
+        rig.app(write);
+        assert_eq!(rig.texts().0[SEARCH], text, "{name}");
+        assert_eq!(rig.names(), [Some("Old"), None], "{name}: with no key");
+        rig.passes("Old", name);
+        assert_eq!(rig.texts().0[SEARCH], text, "{name}: never spliced");
+        rig.type_char('c');
+        rig.answers(SEARCH, name);
+    }
+    let mut rig = Rig::at(SEARCH);
+    rig.type_char('a');
+    rig.app(|form, marks| {
+        form.search.edit(marks, |value| {
+            let _ = value.apply(Edit::SelectAll);
+        });
+    });
+    rig.answers(SEARCH, "a selection is no write");
+}
+
+/// An app's undo that writes the field's text back is the program's write:
+/// the field's history ends, and the next Undo is the app's edit before it.
+#[test]
+fn an_apps_undo_that_writes_the_text_back_ends_the_history() {
+    let mut rig = Rig::at(SEARCH);
+    rig.type_char('a');
+    rig.type_char('b');
+    let form = rig.form;
+    rig.app(|state, marks| {
+        let _ = state.search.set_text(marks, "xyz");
+        marks.undo_push(Retext {
+            form,
+            from: "ab",
+            to: "xyz",
+        });
+    });
+    assert_eq!(rig.names(), [Some("Retext"), None]);
+    assert_eq!(rig.undo(), ran(&["-Retext"]));
+    assert_eq!(rig.texts().0[SEARCH], "ab");
+    assert_eq!(rig.names(), [Some("Old"), Some("Retext")], "no typing left");
+    assert_eq!(rig.undo(), ran(&["-Old"]));
+    assert_eq!(rig.texts().0[SEARCH], "ab", "never spliced");
+}
+
+/// Bound to another state, the field drops its history, and the Edit menu
+/// stops naming the old state's typing with no key; typing into the new
+/// state is the field's again.
+#[test]
+fn a_rebind_ends_the_fields_history() {
+    let mut rig = Rig::at(SEARCH);
+    rig.type_char('a');
+    rig.answers(SEARCH, "typed");
+    rig.app(|form, marks| {
+        form.rebound.set(marks, true);
+    });
+    assert_eq!(
+        rig.phases.focused(),
+        Some(rig.fields[SEARCH]),
+        "the same field"
+    );
+    assert_eq!(rig.names(), [Some("Old"), None], "with no key");
+    rig.passes("Old", "rebound");
+    assert_eq!(rig.texts().0[ALIAS], "other");
+    rig.type_char('z');
+    assert_eq!(rig.texts().0[ALIAS], "otherz");
+    assert_eq!(rig.texts().0[SEARCH], "a", "the old state keeps its text");
+    rig.field_does(Command::Undo, ALIAS, "other", "the new state's typing");
+    rig.field_does(Command::Redo, ALIAS, "otherz", "and back");
+}
+
+/// A program's write to a field without the focus takes no stamp: the
+/// hub's redo list stays.
+#[test]
+fn a_write_to_a_field_without_the_focus_voids_no_redo() {
+    let mut rig = Rig::at(NOTE);
+    assert_eq!(rig.undo(), ran(&["-Old"]));
+    assert_eq!(rig.names(), [None, Some("Old")]);
+    rig.app(|form, marks| {
+        let _ = form.search.set_text(marks, "zz");
+    });
+    assert_eq!(rig.names(), [None, Some("Old")], "nothing new");
+    assert_eq!(rig.redo(), ran(&["+Old"]));
+}
+
+/// A key that changes no text (a Backspace in an empty field) takes no
+/// stamp: the app's redo list stays.
+#[test]
+fn a_no_op_backspace_voids_no_redo() {
+    let mut rig = Rig::new();
+    rig.push("Categorize");
+    rig.focus(Some(NOTE));
+    assert_eq!(rig.undo(), ran(&["-Categorize"]));
+    rig.tap(NamedKey::Backspace);
+    assert_eq!(rig.names(), [None, Some("Categorize")]);
+    assert_eq!(rig.redo(), ran(&["+Categorize"]));
+}
+
+/// The field's redo list holds only while the window's epoch does: an
+/// app's new change after the field's undo voids it, and Redo then has
+/// nothing to do.
+#[test]
+fn a_new_change_voids_the_fields_redo() {
+    let mut rig = Rig::at(SEARCH);
+    rig.type_char('a');
+    rig.field_does(Command::Undo, SEARCH, "", "undone");
+    assert_eq!(rig.names(), [Some("Old"), Some("Typing")]);
+    rig.push("New");
+    assert_eq!(rig.names(), [Some("New"), None], "the field's redo is void");
+    assert_eq!(rig.redo(), Did::Beeped);
+    rig.passes("New", "the app's change");
+    assert_eq!(rig.texts().0[SEARCH], "");
+}
+
+/// A single-line field's history ends with its editing: a blur drops it,
+/// and the field passes Undo on when it takes the focus again.
+#[test]
+fn a_blur_ends_the_fields_history() {
+    for field in [NOTE, SEARCH] {
+        let mut rig = Rig::at(field);
+        rig.type_char('a');
+        rig.focus(None);
+        assert_eq!(rig.names(), [Some("Old"), None]);
+        rig.focus(Some(field));
+        rig.passes("Old", "focused again");
+        assert_eq!(rig.texts().0[field], "a");
+    }
+}
+
 /// A small pseudo-random sequence (xorshift), the same on every run.
 struct Dice(u64);
 
@@ -918,8 +1214,9 @@ impl Dice {
 
 /// After any sequence of keys in a field, focus moves, submits the app
 /// records or forgets, and edits of the app's own, Undo and Redo do what
-/// the menu's titles name: the app's edit of that name, nothing but a beep
-/// for "Typing" or a greyed item.
+/// the menu's titles name: the app's edit of that name; for "Typing", the
+/// plain field's own undo or redo, or nothing but a beep at a field that
+/// keeps no history; and a beep for a greyed item.
 #[test]
 fn the_key_does_what_the_menu_names() {
     let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
@@ -954,13 +1251,21 @@ fn the_key_does_what_the_menu_names() {
                         (Command::Undo, '-')
                     };
                     let name = rig.menu[usize::from(redo)].clone();
+                    let plain = rig
+                        .phases
+                        .focused()
+                        .is_some_and(|focus| PLAIN.iter().any(|&field| rig.fields[field] == focus));
                     let did = rig.press(command, false);
-                    let (kind, expected) = match name.as_deref() {
-                        Some("Typing") => (0, Did::Beeped),
-                        Some(name) => (1, Did::Ran(vec![format!("{sign}{name}")])),
-                        None => (2, Did::Beeped),
+                    let (kind, did_it) = match name.as_deref() {
+                        Some("Typing") if plain => (0, matches!(did, Did::Edited(_))),
+                        Some("Typing") => (0, did == Did::Beeped),
+                        Some(name) => (1, did == Did::Ran(vec![format!("{sign}{name}")])),
+                        None => (2, did == Did::Beeped),
                     };
-                    assert_eq!(did, expected, "step {step}: {command:?} named {name:?}");
+                    assert!(
+                        did_it,
+                        "step {step}: {command:?} named {name:?} did {did:?}"
+                    );
                     named[kind] += 1;
                 }
             }

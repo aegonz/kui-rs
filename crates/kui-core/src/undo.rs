@@ -184,6 +184,9 @@ pub struct TextUndo {
     /// The window's epoch ([`UndoState::epoch`]) when the field last undid:
     /// its redo list holds only while the epoch does.
     pub redo_epoch: u32,
+    /// A composition is open in the field: Undo and Redo change nothing
+    /// there, so the Edit menu greys both titles.
+    pub composing: bool,
 }
 
 /// Which tier answers an Undo or a Redo ([`EventCx::undo_tier`](crate::phase::EventCx::undo_tier)).

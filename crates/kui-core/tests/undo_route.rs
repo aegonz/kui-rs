@@ -132,6 +132,7 @@ impl Notes {
             undo_top: self.undo.last().map(|group| group.0),
             redo_top: self.redo.last().map(|group| group.0),
             redo_epoch: self.epoch,
+            composing: false,
         }
     }
 

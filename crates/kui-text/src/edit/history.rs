@@ -338,6 +338,20 @@ impl TextHistory {
         }
     }
 
+    /// Drop the undone groups, as a new change does: for a widget whose
+    /// redo no longer holds (the window took a newer change since the
+    /// undo). Nothing during a composition, whose bytes follow theirs.
+    pub fn forget_redo(&mut self) {
+        if self.redo == 0 || self.composing.is_some() {
+            return;
+        }
+        let first = self.entries.len() - self.redo;
+        let keep = self.entries[first].bytes as usize;
+        self.entries.truncate(first);
+        self.redo = 0;
+        self.arena.truncate(keep);
+    }
+
     /// Whether it holds no group and no open composition.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.composing.is_none()

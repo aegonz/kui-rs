@@ -71,7 +71,7 @@ use kui_core::input::{
     text_command,
 };
 use kui_core::layout::{Align, Align2, EdgeInsets, Size, snap};
-use kui_core::node::{LaneBits, MountSpec, NodeFlags, RecordReserve, SegmentSpec};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, RecordReserve, SegmentSpec};
 #[cfg(debug_assertions)]
 use kui_core::phase::Untracked;
 use kui_core::phase::{
@@ -80,7 +80,8 @@ use kui_core::phase::{
 };
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 use kui_text::edit::{
-    Applied, Composition, Edit, EditBuffer, PlainLine, Selection, grapheme_starts,
+    Applied, Composition, Edit, EditBuffer, PlainLine, Recording, Selection, TextHistory, UndoKind,
+    grapheme_starts,
 };
 use kui_text::{ShapedText, StyleId, TextEngine};
 use kui_types::Rect;
@@ -93,6 +94,7 @@ use crate::theme::Token;
 use crate::widget::Widget;
 
 pub(crate) use undo::Typing;
+use undo::{Answer, History, Now};
 
 /// Paint's lane bit, to mark on transient hover/focus changes.
 const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
@@ -362,6 +364,32 @@ impl FieldValue {
     /// Apply an [`Edit`] against [`PlainLine`].
     pub fn apply(&mut self, edit: Edit<'_>) -> Applied {
         let applied = self.buffer.apply(edit, &PlainLine);
+        self.applied(applied)
+    }
+
+    /// [`Self::apply`] for the user's edit, kept in `into`'s history for
+    /// its undo (the field's body, design 2.1 §3.3).
+    pub(crate) fn apply_recorded(&mut self, edit: Edit<'_>, into: Recording<'_>) -> Applied {
+        let applied = self.buffer.apply_recorded(edit, &PlainLine, into);
+        self.applied(applied)
+    }
+
+    /// Undo `history`'s newest group into the text: `None` with nothing to
+    /// undo, during a composition, or when the text no longer holds what
+    /// the group did (the history is then cleared).
+    pub(crate) fn undo(&mut self, history: &mut TextHistory) -> Option<Applied> {
+        let applied = history.undo(&mut self.buffer, &PlainLine)?;
+        Some(self.applied(applied))
+    }
+
+    /// Redo `history`'s group undone last, as [`Self::undo`].
+    pub(crate) fn redo(&mut self, history: &mut TextHistory) -> Option<Applied> {
+        let applied = history.redo(&mut self.buffer, &PlainLine)?;
+        Some(self.applied(applied))
+    }
+
+    /// Count an edit that changed the text, and scroll an empty text home.
+    fn applied(&mut self, applied: Applied) -> Applied {
         if applied.text {
             self.edits = self.edits.wrapping_add(1);
         }
@@ -386,13 +414,15 @@ impl FieldValue {
     }
 }
 
-/// What `Place` last laid out for one [`TextField`]: committed box size and
-/// device scale. Carried in a private tracked cell on [`FieldState`] and read
-/// solely by `Props`.
+/// What `Place` last laid out for one [`TextField`]: committed box size,
+/// device scale, and the field's node. Carried in a private tracked cell on
+/// [`FieldState`]: `Props` reads the box and the scale, and a program's
+/// write reads the node, untracked, to void the field's undo report.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct FieldPlacement {
     size: Size,
     scale: f32,
+    node: Option<NodeId>,
 }
 
 impl Default for FieldPlacement {
@@ -400,6 +430,7 @@ impl Default for FieldPlacement {
         Self {
             size: Size::ZERO,
             scale: 1.0,
+            node: None,
         }
     }
 }
@@ -530,20 +561,44 @@ impl FieldState {
 
     /// Programmatically replace the field's text via [`Edit::SetText`], marking
     /// readers only if text, selection, marked composition, or scroll changed.
+    ///
+    /// The program's change ends the field's undo history (design 2.1
+    /// D19): the Edit menu stops naming its typing at once, and Undo in
+    /// the field never reaches a group typed before it. So do
+    /// [`Self::clear`] and an [`Self::edit`] that changes the text.
     pub fn set_text(&mut self, marks: &mut Marks, text: &str) -> Applied {
-        self.value
-            .edit_if(marks, |v| tracked(v, |v| v.set_text(text)))
+        let applied = self
+            .value
+            .edit_if(marks, |v| tracked(v, |v| v.set_text(text)));
+        self.wrote(marks, applied.text);
+        applied
     }
 
     /// Programmatically clear the field's text, selection, and scroll offset,
     /// marking readers only if anything changed.
     pub fn clear(&mut self, marks: &mut Marks) -> Applied {
-        self.value.edit_if(marks, |v| tracked(v, FieldValue::clear))
+        let applied = self.value.edit_if(marks, |v| tracked(v, FieldValue::clear));
+        self.wrote(marks, applied.text);
+        applied
     }
 
     /// Mutate the underlying [`FieldValue`] in place and mark readers.
     pub fn edit<R>(&mut self, marks: &mut Marks, f: impl FnOnce(&mut FieldValue) -> R) -> R {
-        self.value.edit(marks, f)
+        let before = self.value.current().edits;
+        let out = self.value.edit(marks, f);
+        let changed = self.value.current().edits != before;
+        self.wrote(marks, changed);
+        out
+    }
+
+    /// The program changed the text (`changed`): the window's undo report
+    /// from the field it was last placed in is voided
+    /// (`Marks::text_undo_void`), and the field drops its history at its
+    /// next edit, Undo or Redo, as its count of edits moved.
+    fn wrote(&mut self, marks: &mut Marks, changed: bool) {
+        if changed && let Some(node) = self.placement.current().node {
+            marks.text_undo_void(node);
+        }
     }
 }
 
@@ -567,6 +622,8 @@ struct Edited {
     text: bool,
     /// It is typing, which an Undo would reverse ([`typed`]).
     typed: bool,
+    /// A composition opened, changed or closed.
+    marked: bool,
 }
 
 impl Edited {
@@ -575,6 +632,7 @@ impl Edited {
         Self {
             text: self.text || next.text,
             typed: self.typed || next.typed,
+            marked: self.marked || next.marked,
         }
     }
 }
@@ -590,6 +648,21 @@ const fn typed(applied: &Applied, lost: bool, composing: bool) -> bool {
         Composition::Started | Composition::Cancelled => false,
         // Committed or restarted elsewhere: some of it stays as typed.
         _ => true,
+    }
+}
+
+/// The field's value as its history reads it ([`Now`]), from `source`.
+fn now<Src: FieldSource>(lease: &Lease<'_>, source: Src) -> Option<Now> {
+    source.get(lease).map(|state| Now::of(state.get(lease)))
+}
+
+/// The edit `edit` is in a field's history: a delete, or typing (an edit
+/// that changes no text records nothing, whatever its kind).
+const fn undo_kind(edit: &Edit<'_>) -> UndoKind {
+    if matches!(edit, Edit::Delete { .. }) {
+        UndoKind::Delete
+    } else {
+        UndoKind::Typing
     }
 }
 
@@ -609,8 +682,16 @@ mod sealed {
     pub trait FieldSourceSealed {
         /// Write what Place laid out, and whether the field is a password
         /// field into its value ([`super::FieldValue::is_secure`]), in one
-        /// queued write.
-        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32, secure: bool);
+        /// queued write. `rebound`: the field was bound to this state from
+        /// another, so the window's undo report from its node is voided.
+        fn set_placement(
+            &self,
+            cx: &mut PlaceCx<'_>,
+            size: Size,
+            scale: f32,
+            secure: bool,
+            rebound: bool,
+        );
         fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32);
         #[cfg(debug_assertions)]
         fn claim_mount(&self, cx: &mut PlaceCx<'_>, live: Arc<AtomicBool>);
@@ -627,12 +708,39 @@ mod sealed {
         });
     }
 
+    /// [`FieldSourceSealed::set_placement`]'s write: the placement (an
+    /// equal one marks nothing), the secure flag, and a rebind's void.
+    fn placed(
+        field: &mut FieldState,
+        marks: &mut Marks,
+        next: FieldPlacement,
+        secure: bool,
+        rebound: bool,
+    ) {
+        field.placement.set(marks, next);
+        set_secure(field, marks, secure);
+        if rebound && let Some(node) = next.node {
+            marks.text_undo_void(node);
+        }
+    }
+
     impl FieldSourceSealed for StateId<FieldState> {
-        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32, secure: bool) {
-            let next = FieldPlacement { size, scale };
+        fn set_placement(
+            &self,
+            cx: &mut PlaceCx<'_>,
+            size: Size,
+            scale: f32,
+            secure: bool,
+            rebound: bool,
+        ) {
+            let node = cx.node();
+            let next = FieldPlacement {
+                size,
+                scale,
+                node: Some(node),
+            };
             cx.update(*self, move |field, marks| {
-                field.placement.set(marks, next);
-                set_secure(field, marks, secure);
+                placed(field, marks, next, secure, rebound);
             });
         }
 
@@ -651,13 +759,23 @@ mod sealed {
     }
 
     impl<S: CoreState> FieldSourceSealed for Lens<S, FieldState> {
-        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32, secure: bool) {
-            let next = FieldPlacement { size, scale };
+        fn set_placement(
+            &self,
+            cx: &mut PlaceCx<'_>,
+            size: Size,
+            scale: f32,
+            secure: bool,
+            rebound: bool,
+        ) {
+            let node = cx.node();
+            let next = FieldPlacement {
+                size,
+                scale,
+                node: Some(node),
+            };
             let lens = *self;
             cx.update(lens.state(), move |state, marks| {
-                let field = lens.get_mut(state);
-                field.placement.set(marks, next);
-                set_secure(field, marks, secure);
+                placed(lens.get_mut(state), marks, next, secure, rebound);
             });
         }
 
@@ -704,13 +822,23 @@ mod sealed {
     }
 
     impl<S: CoreState> FieldSourceSealed for LensAtMut<S, FieldState> {
-        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32, secure: bool) {
-            let next = FieldPlacement { size, scale };
+        fn set_placement(
+            &self,
+            cx: &mut PlaceCx<'_>,
+            size: Size,
+            scale: f32,
+            secure: bool,
+            rebound: bool,
+        ) {
+            let node = cx.node();
+            let next = FieldPlacement {
+                size,
+                scale,
+                node: Some(node),
+            };
             let lens = *self;
             cx.update(lens.state(), move |state, marks| {
-                let field = lens.get_mut(state);
-                field.placement.set(marks, next);
-                set_secure(field, marks, secure);
+                placed(lens.get_mut(state), marks, next, secure, rebound);
             });
         }
 
@@ -1299,6 +1427,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
             has_entry_snapshot: false,
             entry_committed: false,
             typing: Typing::default(),
+            history: History::default(),
+            bound: None,
             entry_snapshot: String::new(),
             stops_cache: CaretStopCache::new(),
             scratch_text: String::new(),
@@ -1730,8 +1860,14 @@ pub struct TextFieldBody<Src, OnChg = (), OnSub = (), OnBlur = ()> {
     /// Set on bare Enter commit in entry mode so the subsequent `FocusLost`
     /// does not revert the committed text.
     entry_committed: bool,
-    /// What the user typed since the field took the focus, for Undo.
+    /// A password field's typing since it took the focus, for Undo: it
+    /// keeps no history (design 2.1 D21).
     typing: Typing,
+    /// A plain field's edit history since it took the focus.
+    history: History,
+    /// The state the field was last placed with: another one is a rebind,
+    /// which drops the history.
+    bound: Option<Src>,
     /// Reusable buffer storing the field's text at focus gain in entry mode.
     entry_snapshot: String,
     stops_cache: CaretStopCache,
@@ -1801,6 +1937,12 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
     /// text engine. `host`: the edit is an insert or a mark the host's text
     /// system sent, which counts one in a password field's answer even when
     /// it changed nothing. A user's edit is told on with [`Self::tell`].
+    /// A plain field keeps it in its history as a `kind` edit; a password
+    /// field keeps none (design 2.1 D21).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the edit, its kind and the widget's own props, as the handlers pass them"
+    )]
     fn apply_edit_and_scroll(
         &mut self,
         cx: &mut EventCx<'_>,
@@ -1808,6 +1950,7 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         style: StyleId,
         insets: EdgeInsets,
         edit: Edit<'_>,
+        kind: UndoKind,
         host: bool,
     ) -> Edited
     where
@@ -1817,13 +1960,27 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         let scale = cx.lease().scale();
         let [clip_x0, _, clip_x1, _] = inner_clip_rect(size, insets, scale);
         let inner_w = (clip_x1 - clip_x0).max(0.0);
-        let edit = if self.secure { one_word(edit) } else { edit };
+        let secure = self.secure;
+        let edit = if secure { one_word(edit) } else { edit };
+        // The window's newest stamp before the edit: the history's open
+        // group takes it only while its own stamp is still this one.
+        let newest = if secure { 0 } else { cx.undo_mark().1 };
+        let history = &mut self.history;
 
         let (applied, typed) = source
             .update(cx.lease(), |field, marks| {
                 field.value.edit_if(marks, |v| {
                     let before = settled_len(v.buffer());
-                    let (applied, changed) = tracked(v, |v| v.apply(edit));
+                    let (applied, changed) = if secure {
+                        tracked(v, |v| v.apply(edit))
+                    } else {
+                        let edits = v.edits;
+                        let (applied, changed) = tracked(v, |v| {
+                            v.apply_recorded(edit, history.recording(edits, kind, newest))
+                        });
+                        history.saw(v.edits);
+                        (applied, changed)
+                    };
                     let lost = settled_len(v.buffer()) < before;
                     let composing = v.buffer().marked().is_some();
                     ((applied, typed(&applied, lost, composing)), changed)
@@ -1848,15 +2005,28 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         Edited {
             text: applied.text,
             typed,
+            marked: applied.marked,
         }
     }
 
     /// Tell the app of a user's edit (`on_change`, when the text changed),
-    /// and give the typing its place in the window's undo order.
-    fn tell(&mut self, cx: &mut EventCx<'_>, on_change: OnChg, edited: Edited)
+    /// and give the typing its place in the window's undo order: a plain
+    /// field's history group takes its stamp after the app was told, unless
+    /// the app recorded the change (design 2.1 §3.3).
+    fn tell(&mut self, cx: &mut EventCx<'_>, source: Src, on_change: OnChg, edited: Edited)
     where
+        Src: FieldSource,
         OnChg: FieldAction,
     {
+        if !self.secure {
+            if edited.text || edited.typed || edited.marked {
+                let fire = (edited.text && on_change.is_configured())
+                    .then_some(|lease: &mut Lease<'_>| on_change.fire(lease));
+                self.history
+                    .told(cx, true, fire, |lease| now(lease, source));
+            }
+            return;
+        }
         if edited.text && on_change.is_configured() {
             self.typing
                 .told(cx, edited.typed, |lease| on_change.fire(lease));
@@ -1864,6 +2034,79 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
             self.typing.untold(cx, edited.typed);
         } else if edited.typed {
             self.typing.kept(cx);
+        }
+        if edited.marked {
+            let composing = now(cx.lease(), source).is_some_and(|now| now.composing);
+            self.typing.compose(cx, composing);
+        }
+    }
+
+    /// Undo or Redo (`command`) at a plain field (design 2.1 §3.3): its
+    /// own group when its history answers, else the command passes on. A
+    /// field disabled while it has the focus keeps it, and its history: the
+    /// Edit menu still names the typing, and the key beeps and changes
+    /// nothing, as the menu's item does.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the command arm passes the widget's own fields, as the key-down arm does"
+    )]
+    fn undo_command(
+        &mut self,
+        cx: &mut EventCx<'_>,
+        source: Src,
+        style: StyleId,
+        insets: EdgeInsets,
+        on_change: OnChg,
+        command: Command,
+        repeat: bool,
+        enabled: bool,
+    ) -> Handled
+    where
+        Src: FieldSource,
+        OnChg: FieldAction,
+    {
+        let Some(value) = now(cx.lease(), source) else {
+            return Handled::No;
+        };
+        if !enabled {
+            if !value.composing && !self.history.answers(cx, command, value) {
+                return Handled::No;
+            }
+            if !repeat && !value.composing {
+                cx.lease().beep();
+            }
+            return Handled::Yes;
+        }
+        let undo = command == Command::Undo;
+        let answer = self.history.command(cx, command, value, |cx, history| {
+            source
+                .update(cx.lease(), |field, marks| {
+                    field.value.edit_if(marks, |v| {
+                        let applied = if undo {
+                            v.undo(history)
+                        } else {
+                            v.redo(history)
+                        };
+                        let edits = v.edits;
+                        (applied.map(|applied| (applied, edits)), applied.is_some())
+                    })
+                })
+                .flatten()
+        });
+        match answer {
+            Answer::Kept => Handled::Yes,
+            Answer::Passed => Handled::No,
+            Answer::Applied(applied) => {
+                let scale = cx.lease().scale();
+                let [clip_x0, _, clip_x1, _] = inner_clip_rect(cx.size(), insets, scale);
+                let inner_w = (clip_x1 - clip_x0).max(0.0);
+                self.sync_scroll_after_event(cx.lease(), source, style, inner_w, scale);
+                let fire = (applied.text && on_change.is_configured())
+                    .then_some(|lease: &mut Lease<'_>| on_change.fire(lease));
+                self.history
+                    .told(cx, false, fire, |lease| now(lease, source));
+                Handled::Yes
+            }
         }
     }
 
@@ -2069,8 +2312,10 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
             }
         }
         if marked {
-            // The composition the click ended stays in the text, as typed.
+            // The composition the click ended stays in the text, as typed,
+            // and the Edit menu's titles come back.
             self.typing.kept(cx);
+            self.typing.compose(cx, false);
         }
     }
 
@@ -2107,16 +2352,30 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         }
         self.has_entry_snapshot = false;
         let mut snap = std::mem::take(&mut self.entry_snapshot);
+        // The user's change, one of its own (design 2.1 §3.3's table). The
+        // blur that follows clears it (amended 2026-12-18 by manager ruling).
+        self.history.seal();
+        let restore = Edit::SetText(&snap);
         let applied =
-            self.apply_edit_and_scroll(cx, source, style, insets, Edit::SetText(&snap), false);
+            self.apply_edit_and_scroll(cx, source, style, insets, restore, UndoKind::Typing, false);
         if self.secure {
             let_go(&mut snap);
         } else {
             snap.clear();
             self.entry_snapshot = snap;
         }
-        if applied.text {
-            on_change.fire(cx.lease());
+        if self.secure {
+            if applied.text {
+                on_change.fire(cx.lease());
+            }
+        } else if applied.text {
+            let fire = on_change
+                .is_configured()
+                .then_some(|lease: &mut Lease<'_>| on_change.fire(lease));
+            // No stamp: the blur that follows every restore clears the
+            // group, so it must void no redo list of the app's.
+            self.history
+                .told(cx, false, fire, |lease| now(lease, source));
         }
     }
 
@@ -2160,8 +2419,9 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
             return Handled::Yes;
         }
         if let Some(edit) = resolve_command_edit(key, modifiers, command) {
-            let edited = self.apply_edit_and_scroll(cx, source, style, insets, edit, false);
-            self.tell(cx, on_change, edited);
+            let kind = undo_kind(&edit);
+            let edited = self.apply_edit_and_scroll(cx, source, style, insets, edit, kind, false);
+            self.tell(cx, source, on_change, edited);
             Handled::Yes
         } else if key == Key::Named(NamedKey::Enter) && modifiers.is_empty() {
             if entry {
@@ -2185,8 +2445,13 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
                 }
                 if passes { Handled::No } else { Handled::Yes }
             } else if on_submit.is_configured() {
-                if !repeat {
+                if !repeat && self.secure {
                     self.typing.told(cx, false, |lease| on_submit.fire(lease));
+                } else if !repeat {
+                    // A submit the app records owns the text's history.
+                    let fire = Some(|lease: &mut Lease<'_>| on_submit.fire(lease));
+                    self.history
+                        .told(cx, false, fire, |lease| now(lease, source));
                 }
                 Handled::Yes
             } else {
@@ -2206,9 +2471,10 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
                     text,
                     replace: None,
                 },
+                UndoKind::Typing,
                 false,
             );
-            self.tell(cx, on_change, edited);
+            self.tell(cx, source, on_change, edited);
             Handled::Yes
         } else {
             Handled::No
@@ -2247,7 +2513,15 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         match command {
             Command::SelectAll => {
                 if let Some(edit) = Edit::from_command(TextCommand::SelectAll) {
-                    let _ = self.apply_edit_and_scroll(cx, source, style, insets, edit, false);
+                    let _ = self.apply_edit_and_scroll(
+                        cx,
+                        source,
+                        style,
+                        insets,
+                        edit,
+                        UndoKind::Typing,
+                        false,
+                    );
                 }
                 Handled::Yes
             }
@@ -2300,8 +2574,9 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         let Some(edit) = edit else {
             return Handled::No;
         };
-        let edited = self.apply_edit_and_scroll(cx, source, style, insets, edit, host);
-        self.tell(cx, on_change, edited);
+        let kind = undo_kind(&edit);
+        let edited = self.apply_edit_and_scroll(cx, source, style, insets, edit, kind, host);
+        self.tell(cx, source, on_change, edited);
         Handled::Yes
     }
 
@@ -2396,14 +2671,30 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
                 anchor: end,
                 head: end,
             });
-            edited = self.apply_edit_and_scroll(cx, source, style, insets, commit, false);
+            edited = self.apply_edit_and_scroll(
+                cx,
+                source,
+                style,
+                insets,
+                commit,
+                UndoKind::Typing,
+                false,
+            );
         }
         if command == Command::Paste {
             let paste = Edit::Insert {
                 text,
                 replace: None,
             };
-            let pasted = self.apply_edit_and_scroll(cx, source, style, insets, paste, false);
+            let pasted = self.apply_edit_and_scroll(
+                cx,
+                source,
+                style,
+                insets,
+                paste,
+                UndoKind::Paste,
+                false,
+            );
             edited = edited.then(pasted);
         } else {
             self.scratch_text.clear();
@@ -2424,12 +2715,20 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
                         dir: EditDirection::Backward,
                         unit: EditUnit::Grapheme,
                     };
-                    let cut = self.apply_edit_and_scroll(cx, source, style, insets, delete, false);
+                    let cut = self.apply_edit_and_scroll(
+                        cx,
+                        source,
+                        style,
+                        insets,
+                        delete,
+                        UndoKind::Cut,
+                        false,
+                    );
                     edited = edited.then(cut);
                 }
             }
         }
-        self.tell(cx, on_change, edited);
+        self.tell(cx, source, on_change, edited);
     }
 }
 
@@ -2581,9 +2880,15 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
                 self.mount_guard = Some(MountGuard { key, live });
             }
         }
+        // Another state is a rebind: the history held the other text's.
+        let rebound = self.bound.is_some_and(|bound| bound != field.source);
+        if rebound {
+            self.history.rebound();
+        }
+        self.bound = Some(field.source);
         field
             .source
-            .set_placement(cx, cx.size(), cx.scale(), field.secure);
+            .set_placement(cx, cx.size(), cx.scale(), field.secure, rebound);
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
@@ -2760,9 +3065,18 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
             field.look,
             field.max_bytes,
         );
-        let (bare, on_blur) = (field.bare, field.on_blur);
-        self.secure = field.secure;
+        let (bare, on_blur, secure) = (field.bare, field.on_blur, field.secure);
         self.align = field.align;
+        if secure != self.secure {
+            // A field that turns into a password field keeps no history,
+            // and one that stops being one no typing stamp.
+            if secure {
+                self.history.blurred(cx);
+            } else {
+                self.typing.settled(cx);
+            }
+            self.secure = secure;
+        }
         let size = cx.size();
         let insets = bare.unwrap_or_else(|| bay_insets(cx.lease(), look));
 
@@ -2786,6 +3100,12 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
             }
             Event::FocusGained { by, .. } => {
                 debug_assert!(self.typing.is_empty(), "the blur settled it");
+                debug_assert!(self.history.is_empty(), "the blur cleared it");
+                if !self.secure
+                    && let Some(now) = now(cx.lease(), source)
+                {
+                    self.history.focused(now);
+                }
                 self.focused = true;
                 self.entry_committed = false;
                 if enabled && entry {
@@ -2803,6 +3123,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
                         style,
                         insets,
                         Edit::SelectAll,
+                        UndoKind::Typing,
                         false,
                     );
                     self.focus_press = (by == FocusCause::Pointer).then(|| cx.stamp().os);
@@ -2828,7 +3149,11 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
                     }
                 }
                 self.entry_committed = false;
+                // A composition the field leaves is no longer its to grey
+                // the menu for.
+                self.typing.compose(cx, false);
                 self.typing.settled(cx);
+                self.history.blurred(cx);
                 // Last, so the app reads the text the field keeps.
                 on_blur.fire(cx.lease());
                 Handled::No
@@ -2922,11 +3247,17 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
                 repeat,
                 ..
             } => {
-                let lease = cx.lease();
-                let composing = source
-                    .get(lease)
-                    .is_some_and(|state| state.get(lease).buffer().marked().is_some());
-                self.typing.command(cx, command, repeat, composing)
+                if self.secure {
+                    let lease = cx.lease();
+                    let composing = source
+                        .get(lease)
+                        .is_some_and(|state| state.get(lease).buffer().marked().is_some());
+                    self.typing.command(cx, command, repeat, composing)
+                } else {
+                    self.undo_command(
+                        cx, source, style, insets, on_change, command, repeat, enabled,
+                    )
+                }
             }
             Event::Command {
                 command,

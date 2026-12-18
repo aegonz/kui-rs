@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use kui_types::{Command, CommandIndex, MenuText};
 
 use super::super::{DROPS, RUNNING, UNDO, WindowApp};
-use super::{BOXED, DEFER_BYTES, MERGE_WINDOW, TYPED};
+use super::{BOXED, DEFER_BYTES, MERGE_WINDOW, TYPED, TYPING};
 use crate::inbox::{Inbox, Never};
 use crate::node::{MountSpec, NodeId, NodeKind};
 use crate::phase::{Config, Lease, Marks, Phases, StateId};
@@ -413,6 +413,7 @@ fn push_drops_redo() {
         undo_top: None,
         redo_top: Some(1),
         redo_epoch: epoch,
+        composing: false,
     };
     assert_eq!(phases.lease().undo_tier(&field, Command::Redo), Tier::Field);
     let second = nudge(&mut phases, doc, 8);
@@ -690,6 +691,7 @@ fn redo_order_across_tiers() {
         undo_top: Some(typed),
         redo_top: None,
         redo_epoch: 0,
+        composing: false,
     };
     let tier =
         |phases: &mut Phases, field: &TextUndo, command| phases.lease().undo_tier(field, command);
@@ -703,6 +705,7 @@ fn redo_order_across_tiers() {
         undo_top: None,
         redo_top: Some(typed),
         redo_epoch: phases.lease().undo_state().epoch,
+        composing: false,
     };
     assert_eq!(tier(&mut phases, &field, Command::Undo), Tier::App);
     assert!(undo(&mut phases));
@@ -1147,6 +1150,7 @@ fn field_report_marks_on_change() {
         undo_top: Some(1),
         redo_top: None,
         redo_epoch: 0,
+        composing: false,
     };
     let bits = &mut phases.marks.commands;
     bits.set_text_undo(node, report, None);
@@ -1167,6 +1171,65 @@ fn field_report_marks_on_change() {
     let edit = change(&mut phases, doc, "a", 0, 1);
     input(&mut phases, |phases| phases.lease().undo_push(edit));
     assert_ne!(phases.marks.commands.flags & UNDO, 0, "a push");
+}
+
+/// A program's write voids the window's report from the field it wrote
+/// (the Edit menu stops naming its typing), marking the menu once; a void
+/// of an empty report, or of another node's, marks nothing.
+#[test]
+fn a_program_write_voids_the_fields_report() {
+    let (mut phases, _doc) = window();
+    let node = NodeId::for_test(1);
+    let report = TextUndo {
+        undo_top: Some(1),
+        ..TextUndo::default()
+    };
+    let bits = &mut phases.marks.commands;
+    assert!(bits.app.is_none(), "the no-box arm");
+    bits.text_undo_void(node);
+    assert_eq!(bits.flags & UNDO, 0, "no window box: nothing to void");
+    assert!(bits.app.is_none(), "and none made");
+    bits.set_text_undo(node, report, None);
+    bits.flags &= !UNDO;
+    bits.text_undo_void(NodeId::for_test(2));
+    assert_eq!(bits.flags & UNDO, 0, "another node's write");
+    assert_eq!(app(&phases).undo.text, Some((node, report)), "kept");
+    let bits = &mut phases.marks.commands;
+    bits.text_undo_void(node);
+    assert_ne!(bits.flags & UNDO, 0, "the field's write");
+    assert_eq!(
+        app(&phases).undo.text,
+        Some((node, TextUndo::default())),
+        "emptied, still the field's"
+    );
+    let bits = &mut phases.marks.commands;
+    bits.flags &= !UNDO;
+    bits.text_undo_void(node);
+    assert_eq!(bits.flags & UNDO, 0, "an empty report marks nothing");
+    assert_eq!(app(&phases).undo.text, Some((node, TextUndo::default())));
+}
+
+/// The two words a field reads around an edit are the state's epoch and
+/// newest stamp, through pushes, undos, redos and a clear.
+#[test]
+fn undo_mark_is_the_states_epoch_and_newest() {
+    let (mut phases, doc) = window();
+    let mark = |phases: &mut Phases| {
+        let state = phases.lease().undo_state();
+        assert_eq!(phases.lease().undo_mark(), (state.epoch, state.newest));
+    };
+    assert_eq!(phases.lease().undo_mark(), (0, 0), "no window box yet");
+    mark(&mut phases);
+    let edit = change(&mut phases, doc, "a", 0, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(edit));
+    mark(&mut phases);
+    assert!(undo(&mut phases));
+    mark(&mut phases);
+    assert!(redo(&mut phases));
+    mark(&mut phases);
+    phases.lease().undo_clear();
+    mark(&mut phases);
+    assert_ne!(phases.lease().undo_mark(), (0, 0));
 }
 
 /// A hub run takes a stamp no group holds: a field's group is not the
@@ -1272,6 +1335,53 @@ fn named(undo: Option<&str>, redo: Option<&str>) -> (Option<String>, Option<Stri
     (undo.map(str::to_owned), redo.map(str::to_owned))
 }
 
+/// While the focused field composes, Cmd-Z changes nothing there, so the
+/// Edit menu greys both titles, whichever tier would answer otherwise; the
+/// key route's tier is neither, so the menu and the key agree by
+/// construction.
+#[test]
+fn a_composition_greys_both_titles() {
+    let (mut phases, doc) = window();
+    let edit = change(&mut phases, doc, "cat", 0, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(edit));
+    assert!(undo(&mut phases));
+    let edit = change(&mut phases, doc, "dog", 0, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(edit));
+    let titles = |phases: &Phases, text: &TextUndo| app(phases).undo.edit_titles(text, true);
+    let typed = TextUndo {
+        undo_top: Some(app(&phases).undo.stamp + 1),
+        ..TextUndo::default()
+    };
+    assert_eq!(
+        titles(&phases, &typed).0,
+        Some(TYPING),
+        "the field's typing"
+    );
+    let composing = TextUndo {
+        composing: true,
+        ..typed
+    };
+    assert_eq!(
+        titles(&phases, &composing),
+        (None, None),
+        "over the field's"
+    );
+    let composing = TextUndo {
+        composing: true,
+        ..TextUndo::default()
+    };
+    assert_ne!(titles(&phases, &TextUndo::default()), (None, None));
+    assert_eq!(titles(&phases, &composing), (None, None), "over the hub's");
+    // The key route asks the same tier: neither answers.
+    for command in [Command::Undo, Command::Redo] {
+        assert_eq!(
+            app(&phases).undo.tier(&composing, command, true),
+            Tier::Neither,
+            "{command:?}"
+        );
+    }
+}
+
 /// The Edit menu names the tier that answers: "Typing" where the field's
 /// report is newer, the hub's group's name where the hub's is, and greys
 /// what neither can do. A plain push's group shows its edit's name.
@@ -1330,6 +1440,7 @@ fn edit_titles_name_redo_and_named_groups() {
         undo_top: None,
         redo_top: Some(typed),
         redo_epoch: app(&phases).undo.epoch,
+        composing: false,
     };
     let cat = Some(MenuText::new("cat"));
     assert_eq!(
@@ -1438,6 +1549,7 @@ fn unfocused_report_keeps_the_focused() {
         undo_top: Some(top),
         redo_top: None,
         redo_epoch: 0,
+        composing: false,
     };
     let bits = &mut phases.marks.commands;
     bits.set_text_undo(a, report(1), Some(a));

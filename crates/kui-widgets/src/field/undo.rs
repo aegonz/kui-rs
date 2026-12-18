@@ -1,9 +1,28 @@
-//! How a focused field answers Undo and Redo while it keeps no edit
-//! history: shared by [`super::TextField`] and [`crate::NumField`].
+//! How a focused field answers Undo and Redo.
+//!
+//! - A plain [`super::TextField`] keeps its own edit history ([`History`],
+//!   design 2.1 §3.3): what the user did to the text, grouped as a Mac text
+//!   field groups it, undone and redone in the window's one order with the
+//!   app's edits.
+//! - A password field ([`super::TextField::secure`], design 2.1 D21) and
+//!   [`crate::NumField`] keep none ([`Typing`]): they keep Undo while what
+//!   was typed is the window's newest change, and beep.
+//!
+//! Who changed the text decides what a history does (design 2.1 D19): the
+//! user's changes are recorded, the program's clear it. The field sees the
+//! program's through [`FieldValue`]'s count of edits, which every write
+//! moves: a count other than the one the history last saw means the text
+//! changed behind it, and it is dropped before it records, undoes or
+//! redoes, so it never splices at stale offsets. A program's write also
+//! empties the field's report at once (`Marks::text_undo_void`), so the
+//! Edit menu stops naming its typing with no key.
 
 use kui_core::input::{Command, Handled};
 use kui_core::phase::{EventCx, Lease};
 use kui_core::undo::{TextUndo, Tier};
+use kui_text::edit::{Applied, Recording, TextHistory, UndoKind};
+
+use super::FieldValue;
 
 /// What the user typed into a focused field, as one change in the window's
 /// undo order. The field cannot reverse it yet, but it keeps Undo while
@@ -23,6 +42,8 @@ pub(crate) struct Typing {
     stamp: Option<u64>,
     /// The app recorded the last change it was told of.
     recorded: bool,
+    /// A composition is open, as last reported.
+    composing: bool,
 }
 
 impl Typing {
@@ -31,7 +52,7 @@ impl Typing {
     /// (and, as any new change, voids what the hub could redo, unless the
     /// field is in a modal pop-up open over the app).
     pub(crate) fn edited(&mut self, cx: &mut EventCx<'_>) {
-        if self.stamp != Some(cx.undo_state().newest) {
+        if self.stamp != Some(cx.undo_mark().1) {
             self.stamp = Some(cx.undo_stamp());
             cx.set_text_undo(self.report());
         }
@@ -48,9 +69,9 @@ impl Typing {
         typed: bool,
         fire: impl FnOnce(&mut Lease<'_>),
     ) {
-        let epoch = cx.undo_state().epoch;
+        let (epoch, _) = cx.undo_mark();
         fire(cx.lease());
-        self.recorded = cx.undo_state().epoch != epoch;
+        self.recorded = cx.undo_mark().0 != epoch;
         if self.recorded {
             self.settled(cx);
         } else if typed {
@@ -89,6 +110,15 @@ impl Typing {
         }
     }
 
+    /// A composition opened or closed (`composing`): the Edit menu greys
+    /// both titles while one is open, as the key then changes nothing.
+    pub(crate) fn compose(&mut self, cx: &mut EventCx<'_>, composing: bool) {
+        if self.composing != composing {
+            self.composing = composing;
+            cx.set_text_undo(self.report());
+        }
+    }
+
     /// Undo or Redo (`command`) at the focused field. An open composition
     /// (`composing`) keeps both and changes nothing, so neither reverses an
     /// app's edit behind it. Otherwise the field passes them on unless it
@@ -117,6 +147,216 @@ impl Typing {
             undo_top: self.stamp,
             redo_top: None,
             redo_epoch: 0,
+            composing: self.composing,
         }
     }
+}
+
+/// A plain text field's edit history (design 2.1 §3.3), in the field's
+/// body: the [`TextHistory`] of its value's buffer, and what ties it to the
+/// window's undo order. A field reserves it as it first takes the focus,
+/// and a single-line field drops it on blur, as a Mac text field's undo
+/// ends when its editing does.
+#[derive(Debug)]
+pub(crate) struct History {
+    history: TextHistory,
+    /// [`FieldValue`]'s count of edits after the last change the history
+    /// saw: another count means the program changed the text behind it.
+    expects: u32,
+    /// The window's epoch at the field's last undo: its redo list holds
+    /// only while the epoch does.
+    redo_epoch: u32,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            history: TextHistory::new(kui_text::edit::HistoryLimits::DEFAULT),
+            expects: 0,
+            redo_epoch: 0,
+        }
+    }
+}
+
+impl History {
+    /// The field took the focus with its value at `now`: the history
+    /// (empty, as a blur left it) has room for a first run of typing and
+    /// sees the value's count.
+    pub(crate) fn focused(&mut self, now: Now) {
+        self.history.reserve_first();
+        self.expects = now.edits;
+    }
+
+    /// Drop the history if the program changed the value's text behind it:
+    /// `edits`, its count now, is not the one the history saw.
+    fn check(&mut self, edits: u32) {
+        if edits != self.expects {
+            self.expects = edits;
+            self.history.clear();
+        }
+    }
+
+    /// Where the value, its count `edits` now, records the user's edit of
+    /// `kind`, with the window's `newest` stamp read before it: checked
+    /// against the count first.
+    pub(crate) fn recording(&mut self, edits: u32, kind: UndoKind, newest: u64) -> Recording<'_> {
+        self.check(edits);
+        Recording {
+            history: &mut self.history,
+            kind,
+            newest,
+        }
+    }
+
+    /// The value's count `edits` after a change the history saw.
+    pub(crate) const fn saw(&mut self, edits: u32) {
+        self.expects = edits;
+    }
+
+    /// The next edit opens a group of its own: for a restore, which is one
+    /// change whatever came before it.
+    pub(crate) const fn seal(&mut self) {
+        self.history.seal();
+    }
+
+    /// After a user's edit, or the field's own undo or redo, and after the
+    /// app was told of it (`fire`, run here, when the text changed and the
+    /// field has `on_change`): an app that recorded it (the window's epoch
+    /// moved while it ran) owns the text's history now, so the field's is
+    /// dropped, and so does an app that wrote the text as it was told;
+    /// otherwise, with `stamp`, a group the edit opened takes the window's
+    /// next stamp (a new change, which voids the app's redo list). Then the
+    /// field reports, with the value as `now` reads it after the app ran.
+    pub(crate) fn told(
+        &mut self,
+        cx: &mut EventCx<'_>,
+        stamp: bool,
+        fire: Option<impl FnOnce(&mut Lease<'_>)>,
+        now: impl Fn(&Lease<'_>) -> Option<Now>,
+    ) {
+        let (epoch, _) = cx.undo_mark();
+        if let Some(fire) = fire {
+            fire(cx.lease());
+        }
+        let now = now(cx.lease());
+        let wrote = now.is_some_and(|now| now.edits != self.expects);
+        if cx.undo_mark().0 != epoch || wrote {
+            self.history.clear();
+        } else if stamp && self.history.wants_stamp() {
+            self.history.set_stamp(cx.undo_stamp());
+        }
+        if let Some(now) = now {
+            self.expects = now.edits;
+            cx.set_text_undo(self.text_undo(now.composing));
+        }
+    }
+
+    /// Whether the field answers Undo or Redo (`command`) itself, its value
+    /// at `now`: what the program changed behind the history is dropped
+    /// first, and so is a redo list the window moved past (a newer change
+    /// since the field's undo), then the window says which tier answers
+    /// (`EventCx::undo_tier`), with the report it holds now.
+    pub(crate) fn answers(&mut self, cx: &mut EventCx<'_>, command: Command, now: Now) -> bool {
+        self.check(now.edits);
+        if self.redo_epoch != cx.undo_mark().0 {
+            self.history.forget_redo();
+        }
+        let report = self.text_undo(now.composing);
+        cx.set_text_undo(report);
+        cx.undo_tier(&report, command) == Tier::Field
+    }
+
+    /// Undo or Redo (`command`) at the focused field, its value at `now`.
+    /// During a composition it keeps both and changes nothing. Otherwise,
+    /// where the field answers ([`Self::answers`]), `apply` runs the
+    /// history on the value and returns what it did and the value's count
+    /// after; elsewhere the command passes on.
+    pub(crate) fn command(
+        &mut self,
+        cx: &mut EventCx<'_>,
+        command: Command,
+        now: Now,
+        apply: impl FnOnce(&mut EventCx<'_>, &mut TextHistory) -> Option<(Applied, u32)>,
+    ) -> Answer {
+        if now.composing {
+            return Answer::Kept;
+        }
+        if !self.answers(cx, command, now) {
+            return Answer::Passed;
+        }
+        let (epoch, _) = cx.undo_mark();
+        let Some((applied, edits)) = apply(cx, &mut self.history) else {
+            // The text no longer held what the group did: the history
+            // cleared itself.
+            cx.set_text_undo(self.text_undo(false));
+            return Answer::Passed;
+        };
+        self.expects = edits;
+        if command == Command::Undo {
+            self.redo_epoch = epoch;
+        }
+        cx.set_text_undo(self.text_undo(false));
+        Answer::Applied(applied)
+    }
+
+    /// The field lost the focus: a single-line field's history ends with
+    /// its editing, and it reports the empty history in its `FocusLost`, so
+    /// the window holds no stale report for it when it takes the focus
+    /// again.
+    pub(crate) fn blurred(&mut self, cx: &mut EventCx<'_>) {
+        if !self.history.is_empty() {
+            self.history.clear();
+            cx.set_text_undo(self.text_undo(false));
+        }
+    }
+
+    /// The field was bound to another state (a rebind): what it held is
+    /// another text's.
+    pub(crate) fn rebound(&mut self) {
+        self.history.clear();
+    }
+
+    /// Whether the history holds nothing: a field that takes the focus
+    /// always holds nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.history.is_empty()
+    }
+
+    fn text_undo(&self, composing: bool) -> TextUndo {
+        let tops = self.history.tops();
+        TextUndo {
+            undo_top: tops.undo.and_then(|top| top.stamp),
+            redo_top: tops.redo.and_then(|top| top.stamp),
+            redo_epoch: self.redo_epoch,
+            composing,
+        }
+    }
+}
+
+/// A field's value as [`History`] reads it: its count of edits, and
+/// whether a composition is open.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Now {
+    pub(crate) edits: u32,
+    pub(crate) composing: bool,
+}
+
+impl Now {
+    pub(crate) fn of(value: &FieldValue) -> Self {
+        Self {
+            edits: value.edits,
+            composing: value.buffer().marked().is_some(),
+        }
+    }
+}
+
+/// How the field answered Undo or Redo ([`History::command`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Answer {
+    /// A composition is open: the command changed nothing, and is taken.
+    Kept,
+    /// Another tier answers (or none does): the command passes on.
+    Passed,
+    /// The field undid or redid one of its groups.
+    Applied(Applied),
 }

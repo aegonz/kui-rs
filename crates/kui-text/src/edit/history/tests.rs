@@ -645,6 +645,40 @@ fn a_new_change_drops_the_redo() {
     assert_eq!(rig.text(), "");
 }
 
+/// A widget whose redo no longer holds drops it: the undone groups and
+/// their bytes go, the rest stays, and the next edit opens a group as
+/// ever. Nothing during a composition.
+#[test]
+fn forget_redo_drops_the_undone_groups_only() {
+    let mut rig = Rig::new("");
+    rig.typed("ab");
+    rig.history.seal();
+    let _ = rig.edit(insert(" pasted"), Paste);
+    rig.history.seal();
+    rig.typed("!");
+    let _ = rig.undo().expect("!");
+    let _ = rig.undo().expect("pasted");
+    assert_eq!(rig.text(), "ab");
+    rig.history.forget_redo();
+    rig.check();
+    assert!(rig.history.tops().redo.is_none());
+    assert!(rig.redo().is_none());
+    assert_eq!(&rig.history.arena[..], b"ab");
+    rig.history.forget_redo();
+    assert_eq!(&rig.history.arena[..], b"ab", "nothing to drop");
+    rig.typed("c");
+    let _ = rig.undo().expect("c");
+    let _ = rig.undo().expect("ab");
+    assert_eq!(rig.text(), "");
+    let _ = rig.redo().expect("ab");
+    let _ = rig.mark("k", None);
+    rig.history.forget_redo();
+    assert!(
+        rig.history.tops().redo.is_some(),
+        "kept during a composition"
+    );
+}
+
 /// The history records the text as spliced: a single line's breaks as
 /// the spaces they became, so a redo never puts a break back.
 #[test]

@@ -121,6 +121,31 @@ fn the_counter_counts_a_planted_allocation() {
     assert_eq!(planted, 1);
 }
 
+/// What a text field reads around each edit and Undo
+/// (`Lease::undo_mark`, design 2.1 §3.3): two words copied, with no
+/// allocation, between pushes, undos and redos of a warm hub.
+#[test]
+fn undo_mark_allocates_nothing() {
+    let (mut phases, doc) = warm();
+    let mut sum = 0_u64;
+    let allocs = allocations(|| {
+        for i in 0..SAMPLE {
+            let (epoch, newest) = phases.lease().undo_mark();
+            sum = sum.wrapping_add(u64::from(epoch) ^ newest);
+            if i % 10 == 0 {
+                change::<0>(&mut phases, doc, i32::try_from(i).unwrap_or(0));
+            }
+        }
+    });
+    std::hint::black_box(sum);
+    assert_eq!(allocs, 0, "a mark, and the pushes between them");
+    let planted = allocations(|| {
+        std::hint::black_box(phases.lease().undo_mark());
+        drop(std::hint::black_box(Box::new(7_u64)));
+    });
+    assert_eq!(planted, 1, "the count sees a planted allocation");
+}
+
 /// Test 15.
 #[test]
 fn push_allocates_nothing() {

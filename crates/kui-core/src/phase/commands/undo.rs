@@ -908,6 +908,12 @@ impl AppUndo {
         (self.stamp, self.renew())
     }
 
+    /// The epoch and the newest stamp, as [`Self::state`] gives them. A
+    /// `const fn`, so it can neither allocate nor read the clock.
+    const fn mark(&self) -> (u32, u64) {
+        (self.epoch, self.stamp)
+    }
+
     fn state(&self) -> UndoState {
         let undo = self.hub.undo.recs.back();
         let redo = self.hub.redo.recs.back();
@@ -937,7 +943,8 @@ impl AppUndo {
     /// name where the hub does (empty: a plain "Undo"), `None` (greyed)
     /// where neither does. The same [`tier`] the field and the key route
     /// ask, so the menu names what the key does. With `hub` false the hub
-    /// is out of reach and reads as empty.
+    /// is out of reach and reads as empty. While the field composes, both
+    /// are greyed: the key changes nothing then.
     fn edit_titles(&self, text: &TextUndo, hub: bool) -> (Option<MenuText>, Option<MenuText>) {
         let undo = self.hub.undo.recs.back().filter(|_| hub);
         let redo = self.hub.redo.recs.back().filter(|_| hub);
@@ -959,7 +966,9 @@ const TYPING: MenuText = MenuText::from_static("Typing");
 
 /// Which tier answers `command`: Undo the one whose newest group is newer,
 /// Redo the one whose next redo is older (it was undone last). A field's
-/// redo list counts only while the epoch it recorded holds.
+/// redo list counts only while the epoch it recorded holds. While the
+/// field composes neither does: the field keeps both keys and changes
+/// nothing, so the menu greys both.
 fn tier(
     text: &TextUndo,
     command: Command,
@@ -967,6 +976,9 @@ fn tier(
     redo: Option<u64>,
     epoch: u32,
 ) -> Tier {
+    if text.composing {
+        return Tier::Neither;
+    }
     match command {
         Command::Undo => match (text.undo_top, undo) {
             (Some(field), Some(app)) if field > app => Tier::Field,
@@ -1098,6 +1110,24 @@ impl CommandBits {
         self.app
             .as_deref()
             .map_or_else(UndoState::default, |app| app.undo.state())
+    }
+
+    fn undo_mark(&self) -> (u32, u64) {
+        self.app.as_deref().map_or((0, 0), |app| app.undo.mark())
+    }
+
+    /// [`Marks::text_undo_void`].
+    fn text_undo_void(&mut self, node: NodeId) {
+        let Some(app) = self.app.as_deref_mut() else {
+            return;
+        };
+        match &mut app.undo.text {
+            Some((held, text)) if *held == node && *text != TextUndo::default() => {
+                *text = TextUndo::default();
+            }
+            _ => return,
+        }
+        self.mark_undo(false);
     }
 
     fn undo_tier(&self, text: &TextUndo, command: Command, hub: bool) -> Tier {
@@ -1240,6 +1270,15 @@ impl Lease<'_> {
         self.phases.marks.commands.undo_state()
     }
 
+    /// The window's epoch and newest stamp ([`UndoState::epoch`],
+    /// [`UndoState::newest`]): the two words a text field reads around each
+    /// edit, without the rest of [`Self::undo_state`]. Two words copied: it
+    /// allocates nothing and reads no clock.
+    #[must_use]
+    pub fn undo_mark(&self) -> (u32, u64) {
+        self.phases.marks.commands.undo_mark()
+    }
+
     /// Which tier answers `command` (Undo or Redo; any other is
     /// [`Tier::Neither`]): a text field's history as `text` reports it, or
     /// the hub. The field asks as it takes Undo or Redo, and the window as
@@ -1287,6 +1326,12 @@ impl EventCx<'_> {
     #[must_use]
     pub fn undo_tier(&mut self, text: &TextUndo, command: Command) -> Tier {
         self.lease().undo_tier(text, command)
+    }
+
+    /// [`Lease::undo_mark`].
+    #[must_use]
+    pub fn undo_mark(&mut self) -> (u32, u64) {
+        self.lease().undo_mark()
     }
 
     /// The next stamp of the window's one sequence, for a text field's new
@@ -1340,6 +1385,16 @@ impl Marks {
     /// [`Lease::undo_clear`].
     pub fn undo_clear(&mut self) {
         self.commands.undo_clear();
+    }
+
+    /// The program changed `node`'s text behind its history (an app set a
+    /// text field's state, an app undo wrote it back, an ingest did): a
+    /// text report the window holds from `node` is emptied, so the Edit
+    /// menu stops naming the field's typing at once. The field drops its
+    /// history itself at its next edit, Undo or Redo. It takes no stamp, and
+    /// an empty report (or none from `node`) marks nothing.
+    pub fn text_undo_void(&mut self, node: NodeId) {
+        self.commands.text_undo_void(node);
     }
 
     /// [`Lease::undo_state`].
