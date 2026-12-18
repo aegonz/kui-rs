@@ -325,6 +325,38 @@ fn removing_the_state_closes_the_table() {
     assert_eq!(w.tx.upsert(0, (0, 2)), Err(RowError::Closed));
 }
 
+/// A checked write at the UI end, as an edit's commit makes it: its check
+/// sees the row the table holds, so a writer's change to the row's first
+/// half since the window last drew it is kept, and the next frame shows
+/// both. An undo made the same way, which checks its own half is still the
+/// edit's, puts back that half only. The writes and the frame allocate
+/// nothing once warm.
+#[test]
+fn a_writers_change_survives_the_commit() {
+    let mut w = Window::new(config(), 8, 2, 8);
+    w.show(&[(0, 5), (1, 0)]);
+    warm(&mut w);
+    assert_eq!(w.seen(), [(5, 0), (0, 1)]);
+    let tx = w.tx.clone();
+    let measured = allocations(|| {
+        tx.upsert(5, (50, 0)).unwrap();
+        let commit = tx.update_ui(5, |&(first, _)| Some((first, 7)));
+        assert_eq!(commit, Ok(((50, 0), (50, 7))));
+        w.frame();
+    });
+    assert_eq!(measured, 0);
+    assert_eq!(w.seen()[0], (50, 7), "both changes, in the commit's frame");
+    tx.upsert(5, (51, 7)).unwrap();
+    let undo = tx.update_ui(5, |&(first, second)| (second == 7).then_some((first, 0)));
+    assert_eq!(undo, Ok(((51, 7), (51, 0))));
+    w.frame();
+    assert_eq!(w.seen()[0], (51, 0), "the writer's half kept");
+    tx.upsert(5, (51, 9)).unwrap();
+    let late = tx.update_ui(5, |&(first, second)| (second == 7).then_some((first, 0)));
+    assert_eq!(late, Err(RowError::Refused), "its half changed elsewhere");
+    assert_eq!(tx.get(5), Some((51, 9)));
+}
+
 /// The UI thread's side allocates nothing once warm: every frame jumps
 /// all slots to rows never shown before (a thumb drag through 100,000
 /// rows) while shown rows tick, and the frame reads them all.
