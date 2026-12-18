@@ -1425,25 +1425,13 @@ mod appkit {
                 .is_some_and(|window| window.fullscreen().is_some())
         }
 
-        /// winit's calls: the content size, then the outer top-left (a
-        /// content size keeps AppKit's bottom-left, so the top-left goes
-        /// last). One `setFrame:display:` through kui-host is the
-        /// alternative.
+        /// One `-setFrame:display:NO` through kui-host, size and place at
+        /// once ([`placement::set_outer_frame`]). The caller reads the frame
+        /// AppKit kept from [`Self::window`].
         fn set_frame(&self, frame: Frame) {
-            let Some(window) = self.window else {
-                return;
-            };
-            let scale = window.scale_factor();
-            let outer = window.outer_size().to_logical::<f64>(scale);
-            let inner = window.inner_size().to_logical::<f64>(scale);
-            let content = LogicalSize::new(
-                frame.w - (outer.width - inner.width),
-                frame.h - (outer.height - inner.height),
-            );
-            if (content.width - inner.width).abs() + (content.height - inner.height).abs() > 0.5 {
-                let _ = window.request_inner_size(content);
+            if let Some(window) = self.window {
+                let _ = placement::set_outer_frame(window, frame);
             }
-            window.set_outer_position(LogicalPosition::new(frame.x, frame.y));
         }
 
         fn zoom(&self) {

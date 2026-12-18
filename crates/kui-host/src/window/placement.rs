@@ -214,7 +214,9 @@ impl RestoreTracker {
 #[cfg(target_os = "macos")]
 pub(crate) use macos::ns_window;
 #[cfg(target_os = "macos")]
-pub use macos::{PlacementObserver, connected_screens, title_bar_inset, window_now};
+pub use macos::{
+    PlacementObserver, connected_screens, set_outer_frame, title_bar_inset, window_now,
+};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -261,6 +263,14 @@ mod macos {
             main_height - rect.origin.y - rect.size.height,
             rect.size.width,
             rect.size.height,
+        )
+    }
+
+    /// A y-down [`Frame`] as AppKit's y-up rect: [`flipped`]'s inverse.
+    fn unflipped(frame: Frame, main_height: f64) -> NSRect {
+        NSRect::new(
+            NSPoint::new(frame.x, main_height - frame.y - frame.h),
+            NSSize::new(frame.w, frame.h),
         )
     }
 
@@ -387,6 +397,24 @@ mod macos {
         })
     }
 
+    /// Set `window`'s outer frame, and read back the frame AppKit kept.
+    ///
+    /// `frame` is in global points, y down, as [`window_now`] reads it;
+    /// one `-setFrame:display:NO` sets it, and what AppKit kept may
+    /// differ. For a window not yet shown: AppKit can make a window
+    /// elsewhere than asked (winit's position at creation is fitted onto
+    /// a display), and a set before the first order-front holds where
+    /// creation did not, on a display beside the main one too. One call,
+    /// not winit's content size then outer position, so no frame between
+    /// the two is ever applied. `None` off the main thread, or for a
+    /// window that is not an AppKit window.
+    pub fn set_outer_frame(window: &winit::window::Window, frame: Frame) -> Option<Frame> {
+        let window = ns_window(window)?;
+        let height = main_height();
+        window.setFrame_display(unflipped(frame, height), false);
+        Some(flipped(window.frame(), height))
+    }
+
     /// The notifications the blocks push, in the order AppKit posted them;
     /// read and written on the main thread only.
     type Queue = Rc<RefCell<Vec<PlacementEvent>>>;
@@ -506,6 +534,30 @@ mod macos {
                 // SAFETY: each observer is a token this center returned.
                 unsafe { center.removeObserver(observer.as_ref()) };
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Frame, flipped, unflipped};
+
+        /// A frame set goes to AppKit flipped against the main display, and
+        /// reads back as it was: on the main display, on one above it
+        /// (negative y down) and on one beside it.
+        #[test]
+        fn a_frame_set_reads_back_as_it_was() {
+            for frame in [
+                Frame::new(40.0, 60.0, 900.0, 600.0),
+                Frame::new(-335.0, -1360.0, 900.0, 600.0),
+                Frame::new(2675.0, -1005.0, 800.0, 500.0),
+            ] {
+                let rect = unflipped(frame, 982.0);
+                assert_eq!(flipped(rect, 982.0), frame);
+            }
+            // y up: a window at the main display's top-left sits at its
+            // height less its own.
+            let rect = unflipped(Frame::new(0.0, 0.0, 900.0, 600.0), 982.0);
+            assert_eq!((rect.origin.x, rect.origin.y), (0.0, 382.0));
         }
     }
 }
