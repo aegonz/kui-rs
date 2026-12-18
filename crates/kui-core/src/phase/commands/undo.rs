@@ -1348,13 +1348,14 @@ impl EventCx<'_> {
         phases.marks.commands.field_stamp(modal)
     }
 
-    /// Report this node's text history after each change, undo or redo,
-    /// and as it takes the focus: the window composes the Edit menu from
-    /// it while this node has the focus, so a blur needs no report. An
-    /// equal report marks nothing. One from a node without the focus, while
-    /// the focused node's report is held (a field an ingest changed behind
-    /// the focus), is dropped, not kept: a field reports again, always, as
-    /// it takes the focus.
+    /// Report this node's text history after each change, undo or redo:
+    /// the window composes the Edit menu from it while this node has the
+    /// focus, and reads another node's held report as none, so a field that
+    /// takes the focus holding nothing needs no report. An equal report
+    /// marks nothing. One from a node without the focus, while the focused
+    /// node's report is held (a field an ingest changed behind the focus),
+    /// is dropped, not kept: a field holds its history only while it has
+    /// the focus, and reports it as it changes.
     pub fn set_text_undo(&mut self, text: TextUndo) {
         let node = self.node();
         let phases = &mut *self.lease().phases;

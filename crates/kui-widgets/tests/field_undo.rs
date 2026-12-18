@@ -51,6 +51,8 @@ kui_core::state! {
         /// Another state the search field is bound to while `rebound`.
         alias: FieldState,
         rebound: Local<bool>,
+        /// The password field shows its text (it is no password field).
+        shown: Local<bool>,
         enabled: Local<bool>,
         /// The app pushes no undo edit for what a field tells it.
         forgets: Local<bool>,
@@ -165,6 +167,7 @@ impl Component for FormScreen {
         let (form, style) = (self.form, self.style);
         let enabled = *ui.read(&ui.state(form).enabled);
         let heard = *ui.read(&ui.state(form).heard);
+        let shown = *ui.read(&ui.state(form).shown);
         ui.column().gap(8.0).show(|ui| {
             ui.add(
                 TextField::of(Form::note(form), style)
@@ -184,7 +187,7 @@ impl Component for FormScreen {
             );
             ui.add(
                 TextField::of(Form::password(form), style)
-                    .secure(true)
+                    .secure(!shown)
                     .on_change(heard.then(|| Action::new(form, (), set_password)))
                     .on_submit(Action::new(form, (), set_password)),
             );
@@ -285,6 +288,7 @@ impl Rig {
                 title: FieldState::new(cx),
                 alias: FieldState::with_text(cx, "other"),
                 rebound: cx.local(false),
+                shown: cx.local(false),
                 enabled: cx.local(true),
                 forgets: cx.local(false),
                 heard: cx.local(false),
@@ -1082,6 +1086,16 @@ fn a_program_write_ends_the_fields_history() {
         rig.type_char('c');
         rig.answers(SEARCH, name);
     }
+    // A write that keeps the typed bytes where the history put them: only
+    // the count of edits tells the history the text changed.
+    let mut rig = Rig::at(SEARCH);
+    rig.type_char('a');
+    rig.type_char('b');
+    rig.app(|form, marks| {
+        let _ = form.search.set_text(marks, "abzz");
+    });
+    rig.passes("Old", "the typed bytes kept");
+    assert_eq!(rig.texts().0[SEARCH], "abzz", "never spliced");
     let mut rig = Rig::at(SEARCH);
     rig.type_char('a');
     rig.app(|form, marks| {
@@ -1090,6 +1104,155 @@ fn a_program_write_ends_the_fields_history() {
         });
     });
     rig.answers(SEARCH, "a selection is no write");
+}
+
+/// Another value under the focused field, with a count of edits equal to
+/// the one its history saw (two states swapped, as a row moves under an
+/// index lens): the history is dropped, not spliced into the other text.
+#[test]
+fn another_value_under_the_field_ends_its_history() {
+    let mut rig = Rig::at(SEARCH);
+    rig.app(|form, marks| {
+        let _ = form.alias.set_text(marks, "q");
+        let _ = form.alias.set_text(marks, "abzz");
+    });
+    rig.type_char('a');
+    rig.type_char('b');
+    rig.app(|form, _| std::mem::swap(&mut form.search, &mut form.alias));
+    assert_eq!(rig.texts().0[SEARCH], "abzz");
+    assert_eq!(rig.undo(), ran(&["-Old"]), "the app's, not the field's");
+    assert_eq!(rig.texts().0[SEARCH], "abzz", "never spliced");
+}
+
+/// The app writes the text as the field tells it, and records nothing
+/// (an `on_submit` that empties the note, its app forgetting the undo):
+/// the write ends the field's history all the same.
+#[test]
+fn a_write_the_app_does_not_record_ends_the_history() {
+    let mut rig = Rig::at(NOTE);
+    rig.app(|form, marks| {
+        form.forgets.set(marks, true);
+    });
+    rig.type_char('m');
+    rig.tap(NamedKey::Enter);
+    assert_eq!(rig.texts().0[NOTE], "");
+    rig.passes("Old", "emptied, unrecorded");
+    assert_eq!(rig.texts().0[NOTE], "", "never spliced");
+}
+
+/// A password field the program writes keeps its rule: the Edit menu
+/// still names the typing, and the key beeps, as before the write.
+#[test]
+fn a_program_write_to_a_password_field_keeps_its_rule() {
+    let mut rig = Rig::at(PASSWORD);
+    rig.type_char('7');
+    rig.keeps("typed");
+    rig.app(|form, marks| {
+        let _ = form.password.clear(marks);
+    });
+    rig.keeps("cleared by the app");
+    rig.type_char('8');
+    rig.keeps("typed again");
+}
+
+/// A program's write ends a password field's composition, and with it the
+/// greyed Edit menu: the next key names the typing again.
+#[test]
+fn a_program_write_ends_a_password_fields_composition() {
+    let mut rig = Rig::at(PASSWORD);
+    rig.tap(NamedKey::End);
+    rig.mark("\u{b4}");
+    assert_eq!(rig.names(), [None, None], "composing");
+    rig.app(|form, marks| {
+        let _ = form.password.set_text(marks, "xy");
+    });
+    assert_eq!(rig.texts().1, None, "the write ended it");
+    rig.type_char('1');
+    rig.keeps("typed after the write");
+}
+
+/// An entry field's Escape puts its text back as one change that takes no
+/// stamp: it voids no redo list of the app's.
+#[test]
+fn a_restore_voids_no_redo() {
+    let mut rig = Rig::at(NAME);
+    assert_eq!(rig.undo(), ran(&["-Old"]));
+    rig.app(|form, marks| {
+        let _ = form.name.set_text(marks, "x");
+    });
+    rig.tap(NamedKey::Escape);
+    assert_eq!(rig.texts().0[NAME], "kettle", "put back");
+    assert_eq!(rig.names()[1], Some("Old"), "the redo stays");
+    assert_eq!(rig.redo(), ran(&["+Old"]));
+}
+
+/// A paste and a run of deletes are groups of their own: Undo takes back
+/// the paste, then the typing before it; the deletes, then the typing.
+#[test]
+fn a_paste_and_deletes_undo_apart_from_the_typing() {
+    let mut rig = Rig::at(SEARCH);
+    rig.type_char('a');
+    rig.type_char('b');
+    rig.command(Command::Paste, "cd", false);
+    assert_eq!(rig.texts().0[SEARCH], "abcd");
+    rig.field_does(Command::Undo, SEARCH, "ab", "the paste");
+    rig.field_does(Command::Undo, SEARCH, "", "the typing");
+
+    let mut rig = Rig::at(SEARCH);
+    for c in "abc".chars() {
+        rig.type_char(c);
+    }
+    rig.tap(NamedKey::Backspace);
+    rig.tap(NamedKey::Backspace);
+    assert_eq!(rig.texts().0[SEARCH], "a");
+    rig.field_does(Command::Undo, SEARCH, "abc", "both deletes");
+    rig.field_does(Command::Undo, SEARCH, "", "the typing");
+}
+
+/// A caret the pointer moves closes the typing's group, as an arrow key's
+/// does: typing after it is a group of its own.
+#[test]
+fn a_click_closes_the_typing_group() {
+    let mut rig = Rig::at(SEARCH);
+    for c in "abc".chars() {
+        rig.type_char(c);
+    }
+    let [x, y, w, h] = rig.phases.rect(rig.fields[SEARCH]).expect("laid out");
+    rig.click(Point::new(x + 4.0, y + 0.5 * h));
+    rig.click(Point::new(x + w - 4.0, y + 0.5 * h));
+    rig.type_char('d');
+    assert_eq!(rig.texts().0[SEARCH], "abcd");
+    rig.field_does(Command::Undo, SEARCH, "abc", "the typing after the clicks");
+    rig.field_does(Command::Undo, SEARCH, "", "the typing before them");
+}
+
+/// A password field that shows its text keeps Undo for what was typed
+/// while it was hidden, which it cannot undo, as the password field did;
+/// typing after it is undone; hidden again, it keeps Undo for the typing
+/// it held. The Edit menu names the typing throughout.
+#[test]
+fn a_field_that_shows_or_hides_its_text_keeps_undo_for_its_typing() {
+    let mut rig = Rig::at(PASSWORD);
+    rig.tap(NamedKey::End);
+    rig.type_char('7');
+    rig.keeps("typed while hidden");
+    rig.app(|form, marks| {
+        form.shown.set(marks, true);
+    });
+    assert_eq!(rig.phases.focused(), Some(rig.fields[PASSWORD]));
+    rig.keeps("shown");
+    rig.type_char('8');
+    assert_eq!(rig.texts().0[PASSWORD], "ab78");
+    rig.field_does(Command::Undo, PASSWORD, "ab7", "typed while shown");
+    assert_eq!(rig.names(), [Some("Typing"), Some("Typing")]);
+    assert_eq!(rig.undo(), Did::Beeped, "the typing it cannot undo");
+    rig.field_does(Command::Redo, PASSWORD, "ab78", "and back");
+    rig.app(|form, marks| {
+        form.shown.set(marks, false);
+    });
+    rig.keeps("hidden again");
+    rig.focus(None);
+    rig.passes("Old", "blurred");
 }
 
 /// An app's undo that writes the field's text back is the program's write:
@@ -1138,6 +1301,14 @@ fn a_rebind_ends_the_fields_history() {
     rig.type_char('z');
     assert_eq!(rig.texts().0[ALIAS], "otherz");
     assert_eq!(rig.texts().0[SEARCH], "a", "the old state keeps its text");
+    rig.app(|form, marks| {
+        let _ = form.search.set_text(marks, "written");
+    });
+    assert_eq!(
+        rig.names(),
+        [Some("Typing"), None],
+        "a write to the old state is not the field's"
+    );
     rig.field_does(Command::Undo, ALIAS, "other", "the new state's typing");
     rig.field_does(Command::Redo, ALIAS, "otherz", "and back");
 }

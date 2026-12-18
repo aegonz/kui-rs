@@ -43,6 +43,7 @@ use kui_core::phase::{
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
+use kui_text::edit::HistoryLimits;
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_types::PASTE_CEILING;
 use kui_widgets::feel::Recipe;
@@ -700,7 +701,11 @@ fn a_fields_cut_and_copy_allocate_only_their_text_and_a_paste_nothing() {
         menu(&mut rig, Command::Paste, PASTED),
     ];
     rig.send(&inputs);
-    for _ in 0..4 {
+    // Each cut and paste is a group of the focused field's undo history,
+    // which grows by doubling until it holds its most groups, then drops
+    // its oldest in place: warm it past that bound first.
+    let warm = 2 * usize::from(HistoryLimits::DEFAULT.groups);
+    for _ in 0..warm {
         round(&mut rig, false);
     }
     assert_eq!(round(&mut rig, true), [1, 1, 1], "the planted control");
@@ -736,6 +741,44 @@ fn a_fields_cut_and_copy_allocate_only_their_text_and_a_paste_nothing() {
         lease.state(rig.st).unwrap().a.text(&lease),
         "Entry-01 2345 6789"
     );
+}
+
+/// A run of typing in a focused field, its Undo and its Redo allocate
+/// nothing once the field's undo history has grown to hold them: each
+/// round types a run, undoes it, redoes it and undoes it again, so the text
+/// ends as it began and the run's group takes the place of the last.
+#[test]
+fn warm_typing_and_its_undo_and_redo_allocate_nothing() {
+    let (mut rig, _) = warm_rig();
+    let round = |rig: &mut Rig, plant: bool| {
+        let (allocs, ()) = allocations(|| {
+            for ch in "abcd".chars() {
+                rig.type_char(ch);
+            }
+            for command in [Command::Undo, Command::Redo, Command::Undo] {
+                let input = menu(rig, command, "");
+                rig.send(&[input]);
+            }
+            if plant {
+                drop(std::hint::black_box(Box::new(7_u64)));
+            }
+        });
+        allocs
+    };
+    let before = {
+        let lease = rig.phases.lease();
+        lease.state(rig.st).unwrap().a.text(&lease).to_owned()
+    };
+    for _ in 0..4 {
+        round(&mut rig, false);
+    }
+    assert_eq!(round(&mut rig, true), 1, "the planted control");
+    for _ in 0..16 {
+        assert_eq!(round(&mut rig, false), 0, "typing, Undo, Redo");
+    }
+    assert!(!rig.phases.take_beep(), "the field answered every command");
+    let lease = rig.phases.lease();
+    assert_eq!(lease.state(rig.st).unwrap().a.text(&lease), before);
 }
 
 /// The clipboard's order costs only its writes, each count with a
