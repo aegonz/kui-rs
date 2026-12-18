@@ -213,8 +213,13 @@ pub trait Click: Copy + PartialEq + Send + 'static {
     /// Whether a press does anything. `()`, the no-op, says no, so a
     /// control can leave out what only an action needs: a `Request` with
     /// `()` shows no Retry key and owns no state for its press. Every
-    /// other type says yes, an app's own type that does nothing included,
-    /// and so does a wrapper that runs another action.
+    /// other type says yes by default, an app's own type whose `click`
+    /// does nothing included (a `Request` shows it a Retry key that does
+    /// nothing, and owns one state for its press): set it to `false` to be
+    /// treated as `()`. A wrapper that runs another action, such as
+    /// [`OnEnter`](crate::OnEnter), keeps `true`: it acts by itself. `true`
+    /// is the safe side: a wrong `false` hides a key that works.
+    // The crate's own wrappers, `Unasked` and `Closing` (dialog), keep it too.
     const HAS_ACTION: bool = true;
 
     /// Run it, through the window's lease, in the input's frame.
