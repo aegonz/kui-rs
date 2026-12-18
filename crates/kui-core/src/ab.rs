@@ -14,6 +14,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use kui_locale::{Currency, Figure, Fixed, Fmt, Locale};
 use kui_records::{
     DeltaCapacity, FrameDelta, KindId, Paint as Fill, PaletteEntry, RowKind, RowLocal,
 };
@@ -4982,6 +4983,216 @@ impl ChainTickLoad {
     }
 }
 
+/// The width of a `core/chain_tick_locale` cell's column, in points: a
+/// money figure of six digits, its marks and its currency fit in it.
+const CHAIN_FIGURE_WIDTH: f32 = 96.0;
+
+crate::state! {
+    /// One money cell's state in `core/chain_tick_locale`: its price in
+    /// cents, the window's locale, and the price's figure in that locale.
+    struct ChainFigureState {
+        cents: Local<i64>,
+        locale: Local<Arc<Locale>>,
+        shown: Memo<Figure>,
+    }
+}
+
+fn format_chain_figure(rd: &Rd<'_, lane::Memo>, st: StateId<ChainFigureState>) -> Figure {
+    let state = rd.state(st);
+    let locale = rd.local(&state.locale);
+    Fmt::money(
+        Fixed::new(*rd.local(&state.cents), 2),
+        Currency::code(*b"EUR"),
+    )
+    .figure(locale)
+}
+
+/// A fixed-column money cell drawn through the figure verb
+/// ([`PaintCx::figure`]); its column is fixed, so, as [`ChainCell`], it
+/// measures nothing.
+struct ChainFigureCell {
+    state: StateId<ChainFigureState>,
+    style: StyleId,
+}
+
+impl Body for ChainFigureCell {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(CHAIN_FIGURE_WIDTH, 20.0)
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let shown = *rd.memo(&rd.state(self.state).shown);
+        cx.figure(
+            [CHAIN_FIGURE_WIDTH, 10.0],
+            &shown,
+            self.style,
+            Align2::RIGHT_CENTER,
+            Fill::slot(1),
+        );
+    }
+}
+
+/// `core/chain_tick_locale`'s window and frame: [`ChainTickLoad`]'s 1,000
+/// cells as money in a locale's figures, every price a new cent each frame
+/// (the `pct100` arm's ticks).
+///
+/// Each cell is a `Memo<Figure>` of its cents, drawn through the figure
+/// verb: its body from the numeric table, its currency from the window's
+/// affix cache, in one glyph run. Read beside `core/chain_tick_pct100`, the
+/// same fixed cells in ASCII through [`PaintCx::numeric`], neither
+/// measured again: what a locale's figure adds per placed glyph, and the
+/// `Memo<Figure>` beside `Memo<NumBuf>`.
+pub struct ChainFigureLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    cells: Vec<StateId<ChainFigureState>>,
+    runs: u64,
+}
+
+impl ChainFigureLoad {
+    /// Build the 1,000 money cells in `locale` with `fonts`, wait for the
+    /// numeric table to land, and run the first FULL frame.
+    ///
+    /// The prices, `100.00` to `998.99`, are written in the table's
+    /// alphabet in a locale such as en_DE, whose money joins no mark: a
+    /// locale whose figures hold one (fr's grouping space) draws through
+    /// the shaper until the mark's proof lands, which nothing here waits
+    /// for.
+    ///
+    /// # Panics
+    ///
+    /// When the table does not land within the worker's backstop (kui-text's
+    /// F-419 budget, counted in sleeps).
+    #[must_use]
+    pub fn new(locale: Arc<Locale>, fonts: Arc<FontLibrary>) -> Self {
+        let mut styles = DeclaredStyles::new();
+        let style = styles.declare(
+            &TextStyle::default()
+                .font_size(13.0)
+                .max_lines(1)
+                .shaping(TextShaping::Numeric),
+        );
+        let config = Config {
+            nodes: 2 + CHAIN_CELLS,
+            cells: 4 + CHAIN_CELLS * 4,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(fonts, styles));
+        let mut phases = Phases::new(config, || {}, ());
+        phases.set_viewport(800, 600, 2.0);
+        // As `ChainTickLoad::new` waits, in sleeps (F-513).
+        {
+            let engine = phases.text_mut().expect("window has text");
+            let mut ticks = 0_u32;
+            while engine.numeric(style).is_none() {
+                engine.drain_numeric();
+                ticks += 1;
+                assert!(
+                    ticks < CHAIN_TABLE_TICKS,
+                    "numeric table did not land for ChainFigureLoad"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let col_spec = MountSpec::new(NodeKind::new(1));
+        let cell_spec = MountSpec {
+            reserve: RecordReserve::NONE.glyph_run(16),
+            ..col_spec.segment(SegmentSpec::default())
+        };
+        let mut cells = Vec::with_capacity(CHAIN_CELLS);
+        {
+            let mut lease = phases.lease();
+            let root = lease.root();
+            let column = lease
+                .mount(Some(root), At::End, col_spec, Flex::column())
+                .expect("column mount");
+            for index in 0..CHAIN_CELLS {
+                let state = lease.insert_state(|cx| ChainFigureState {
+                    cents: cx.local(chain_cents(index, 0)),
+                    locale: cx.local(Arc::clone(&locale)),
+                    shown: cx.memo(format_chain_figure),
+                });
+                cells.push(state);
+                lease
+                    .mount(
+                        Some(column),
+                        At::End,
+                        cell_spec,
+                        ChainFigureCell { state, style },
+                    )
+                    .expect("cell mount");
+            }
+        }
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 512 << 10,
+            segments: 2048,
+            runs: 2048,
+            edits: 64,
+            ids: 2048,
+        });
+        phases.frame(true, &mut delta);
+        delta.reset();
+        Self {
+            phases,
+            delta,
+            cells,
+            runs: 0,
+        }
+    }
+
+    /// Run frame `k`: every price moves to a new cent. Returns segments
+    /// written plus one when the frame showed.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        {
+            let mut lease = self.phases.lease();
+            for (index, &cell) in self.cells.iter().enumerate() {
+                let cents = chain_cents(index, k + 1);
+                lease.update(cell, |state, marks| state.cents.set(marks, cents));
+            }
+        }
+        let frame = self.phases.frame(false, &mut self.delta);
+        let written = self.delta.segments().len() as u64 + u64::from(frame.shown);
+        self.runs = self.delta.runs().len() as u64;
+        self.delta.reset();
+        written
+    }
+
+    /// The glyph runs the last frame wrote.
+    #[must_use]
+    pub const fn runs(&self) -> u64 {
+        self.runs
+    }
+
+    /// The window (tests).
+    #[must_use]
+    pub const fn phases(&self) -> &Phases {
+        &self.phases
+    }
+
+    /// Cumulative glyph slot stats.
+    #[must_use]
+    pub fn slot_stats(&self) -> Option<SlotStats> {
+        self.phases.slot_stats()
+    }
+
+    /// Cumulative shapes and cache evictions.
+    ///
+    /// # Panics
+    ///
+    /// Never: the window has text.
+    pub fn shapes(&mut self) -> (u64, u64) {
+        let engine = self.phases.text_mut().expect("window has text");
+        (engine.shape_invocations(), engine.evictions())
+    }
+}
+
+/// Cell `index`'s price in cents at tick `k`: `100.00` to `998.99`, a new
+/// cent each tick, six digits wide (as `ChainTickLoad`'s ticking arms).
+fn chain_cents(index: usize, k: u64) -> i64 {
+    10_000 + ((index as u64 * 17 + k) % 89_900) as i64
+}
+
 /// Values per [`NumFormatLoad`] frame.
 pub const NUM_FORMATS: usize = 1_000;
 
@@ -5595,20 +5806,22 @@ impl LoopOutsideLoad {
 mod tests {
     use std::sync::{Arc, OnceLock};
 
+    use kui_locale::Locale;
+    use kui_locale::testing::fixture;
     use kui_text::FontLibrary;
     use kui_types::catalog::CatalogId;
 
     use super::{
-        BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
-        DecoratedFrame, DecoratedTextLoad, EQUAL, FocusLoad, FocusScopesLoad, FocusTabsLoad,
-        FreshKind, FreshPaintLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HIDDEN_ONESHOTS,
-        HiddenOneshotLoad, HitLoad, ICONS, IconLoad, KeyRouteDeadlineLoad, KeyRouteLoad,
-        KeyRouteUnfocusedLoad, LABELS, LOOP_NODES, LayoutLoad, LayoutStep, LoopOutsideKind,
-        LoopOutsideLoad, NOTE_EVERY, NumericDecoratedLoad, PAINT_TEXT_CHANGE_EVERY,
-        PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad, PaintTextLoad, PaintWakeKind,
-        PaintWakeLoad, RESIZE_JUMP, ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad, TextStep,
-        UnfocusedHomes, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED, grid_lines, resize_width,
-        strip_quads,
+        BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainFigureLoad,
+        ChainTickArm, ChainTickLoad, DecoratedFrame, DecoratedTextLoad, EQUAL, FocusLoad,
+        FocusScopesLoad, FocusTabsLoad, FreshKind, FreshPaintLoad, GRID_COLUMNS, GRID_ROWS,
+        GridLoad, HIDDEN_ONESHOTS, HiddenOneshotLoad, HitLoad, ICONS, IconLoad,
+        KeyRouteDeadlineLoad, KeyRouteLoad, KeyRouteUnfocusedLoad, LABELS, LOOP_NODES, LayoutLoad,
+        LayoutStep, LoopOutsideKind, LoopOutsideLoad, NOTE_EVERY, NumericDecoratedLoad,
+        PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad, PaintTextLoad,
+        PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad,
+        TextStep, UnfocusedHomes, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED, grid_lines,
+        resize_width, strip_quads,
     };
     use kui_records::KindId;
 
@@ -6355,6 +6568,41 @@ mod tests {
                 "{arm:?}: zero new glyph slot assignments once warm"
             );
         }
+    }
+
+    /// `ChainFigureLoad` (`core/chain_tick_locale`): once warm, every one of
+    /// the 1,000 money figures moves a cent each frame and is drawn again
+    /// (its column is fixed, so nothing is measured or placed), each in one
+    /// glyph run, with no shape and no new glyph slot.
+    #[test]
+    fn chain_figure_load_draws_one_run_a_figure_and_shapes_nothing() {
+        let locale = Arc::new(Locale::from_raw(&fixture("en_DE").raw).0);
+        let mut load = ChainFigureLoad::new(locale, fonts());
+        for k in 0..8 {
+            load.frame(k);
+        }
+        let (shapes, evicted) = load.shapes();
+        let slots_before = load.slot_stats().unwrap();
+        let cells = CHAIN_CELLS as u64;
+        for k in 8..14 {
+            let visits_before = load.phases().visits();
+            let written = load.frame(k);
+            let visits = load.phases().visits().since(visits_before);
+            assert_eq!(written, cells + 1, "frame {k}");
+            assert_eq!(load.runs(), cells, "frame {k}: one run a figure");
+            assert_eq!(
+                (visits.lane(MEASURE), visits.lane(PLACE), visits.lane(PAINT)),
+                (0, 0, cells),
+                "frame {k}: {visits:?}"
+            );
+        }
+        assert_eq!(load.shapes(), (shapes, evicted), "zero shapes once warm");
+        let slots_after = load.slot_stats().unwrap();
+        assert_eq!(
+            (slots_after.assigned, slots_after.resets, slots_after.full),
+            (slots_before.assigned, 0, 0),
+            "zero new glyph slot assignments once warm"
+        );
     }
 
     /// Each frame reads `k` from each of the three value cells, takes the

@@ -888,6 +888,7 @@ mod tests {
         "core/chain_tick_pct10",
         "core/chain_tick_pct100",
         "core/chain_tick_sub",
+        "core/chain_tick_locale",
         "core/num_format",
         "core/palette_equal",
         "core/caret_stops",

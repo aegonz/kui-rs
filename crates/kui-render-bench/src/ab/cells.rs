@@ -184,6 +184,12 @@
 //!   prices move a cent (their memo formats, Measure and Paint run), or
 //!   all move within the cent (`sub`: every memo formats and backdates, so
 //!   nothing else runs).
+//! - `core/chain_tick_locale`: the same 1,000 fixed cells as money in
+//!   en_DE's figures (a `Memo<Figure>` each, drawn through the figure
+//!   verb: the body from the numeric table, the currency and the space
+//!   before it from the window's affix cache, one glyph run; measured
+//!   once, as `pct100`'s), every price a new cent each frame: read beside
+//!   `pct100`, what a locale's figure costs per placed glyph.
 //! - `core/num_format`: the number formatter alone, 1,000 `Num::format`
 //!   calls a frame (decimals, grouped totals, signed percents, integers).
 //! - `core/palette_equal`: a palette write of 105 entries from slot 1
@@ -216,13 +222,15 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use kui_core::ab::{
-    BoxedLoad, CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
+    BoxedLoad, CaretLoad, CellStore, CellStoreEqual, ChainFigureLoad, ChainTickArm, ChainTickLoad,
     DecoratedTextLoad, FocusLoad, FocusScopesLoad, FocusTabsLoad, FreshKind, FreshPaintLoad,
     GridLoad, HiddenOneshotLoad, HitLoad, IconLoad, KeyRouteDeadlineLoad, KeyRouteHotkeysLoad,
     KeyRouteLoad, KeyRouteUnfocusedLoad, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad,
     NumFormatLoad, NumericDecoratedLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad,
     PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep, UnfocusedHomes,
 };
+use kui_locale::Locale;
+use kui_locale::testing::fixture;
 use kui_text::FontLibrary;
 use kui_types::catalog::CatalogId;
 
@@ -404,6 +412,9 @@ const CHAINS: &[(&str, ChainTickArm)] = &[
     ("core/chain_tick_sub", ChainTickArm::SubPrecision),
 ];
 
+/// The numeric-table cells as money in a locale's figures.
+const CHAIN_LOCALE: &str = "core/chain_tick_locale";
+
 /// The formatter's, the equal palette write's, the caret stops' and the
 /// hidden one-shots' workloads.
 const NUM_FORMAT: &str = "core/num_format";
@@ -489,6 +500,7 @@ pub const NAMES: &[&str] = &[
     CHAINS[0].0,
     CHAINS[1].0,
     CHAINS[2].0,
+    CHAIN_LOCALE,
     NUM_FORMAT,
     PALETTE_EQUAL,
     CARET_STOPS,
@@ -639,6 +651,13 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if let Some(&(_, arm)) = CHAINS.iter().find(|workload| workload.0 == name) {
         let mut load = ChainTickLoad::new(arm, Arc::new(kui_text::testing::plex_sans()));
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
+    }
+    if name == CHAIN_LOCALE {
+        let locale = Arc::new(Locale::from_raw(&fixture("en_DE").raw).0);
+        let mut load = ChainFigureLoad::new(locale, Arc::new(kui_text::testing::plex_sans()));
         return measure(name, advisory, |k| {
             black_box(load.frame(k));
         });
@@ -872,9 +891,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        CHAINS, FRESH, HITS, ICONS, LAYOUT, LOOPS, NAMES, NUMERIC_DECORATED, PAINTS, RECONCILE,
-        ROWS, TEXT, TEXT_BOLD, TEXT_CUT, TEXT_CUT_JUMP, TEXT_DECORATED, TEXT_MADE, TEXT_PAINT,
-        WAKES,
+        CHAIN_LOCALE, CHAINS, FRESH, HITS, ICONS, LAYOUT, LOOPS, NAMES, NUMERIC_DECORATED, PAINTS,
+        RECONCILE, ROWS, TEXT, TEXT_BOLD, TEXT_CUT, TEXT_CUT_JUMP, TEXT_DECORATED, TEXT_MADE,
+        TEXT_PAINT, WAKES,
     };
 
     /// Every row of every workload table is listed in [`NAMES`] exactly
@@ -893,6 +912,7 @@ mod tests {
             .chain(FRESH.iter().map(|row| row.0))
             .chain(WAKES.iter().map(|row| row.0))
             .chain(CHAINS.iter().map(|row| row.0))
+            .chain([CHAIN_LOCALE])
             .chain(LOOPS.iter().map(|row| row.0));
         for name in rows {
             let listed = NAMES.iter().filter(|&&listed| listed == name).count();

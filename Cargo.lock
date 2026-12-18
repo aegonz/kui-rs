@@ -1695,6 +1695,7 @@ dependencies = [
  "kui-data",
  "kui-frame",
  "kui-host",
+ "kui-locale",
  "kui-perf-schema",
  "kui-records",
  "kui-render",

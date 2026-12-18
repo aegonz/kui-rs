@@ -61,6 +61,8 @@ kui-render = { workspace = true, features = ["testing"] }
 # shape the same on every machine.
 kui-text = { workspace = true, features = ["testing"] }
 kui-types.workspace = true
+# `core/chain_tick_locale`'s locale: en_DE's captured facts (`testing`).
+kui-locale = { workspace = true, features = ["testing"] }
 # The timing check's `widgets/` workloads and the feel switch's render scene:
 # the theme's switches and the builder, stepped headless.
 kui-theme-rubber.workspace = true

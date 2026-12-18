@@ -201,6 +201,7 @@ core/paint_wake_scroll\ncore/paint_wake_scroll_pending\ncore/paint_scroll\n\
 core/paint_wake_scroll_outside\n\
 core/paint_wake_resize_pending\ncore/paint_wake_move_all\n\
 core/chain_tick_pct10\ncore/chain_tick_pct100\ncore/chain_tick_sub\n\
+core/chain_tick_locale\n\
 core/num_format\ncore/palette_equal\ncore/caret_stops\ncore/oneshot_hidden_64\n\
 core/loop_scroll_outside\ncore/loop_move_outside\ncore/loop_toggle\n\
 core/loop_move_all\n\
@@ -403,6 +404,7 @@ fn the_formatter_palette_caret_chain_and_anim_workloads_allocate_nothing_once_wa
             "core/chain_tick_pct10",
             "core/chain_tick_pct100",
             "core/chain_tick_sub",
+            "core/chain_tick_locale",
             "core/num_format",
             "core/palette_equal",
             "core/caret_stops",
