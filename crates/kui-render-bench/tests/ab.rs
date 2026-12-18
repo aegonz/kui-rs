@@ -236,6 +236,10 @@ table/scroll_in_window_1m\ntable/arrow_fed_100k\ntable/resize_drag_100k\n\
 table/resize_drag_text_100k (advisory: each frame cuts the names in view at a width \
 never seen and shapes each cut, which allocates (a name that fits keeps its shape); \
 table/resize_drag_100k gates the table's share)\n\
+table/hscroll_pinned\ntable/thumb_drag_100k_30x20_pinned\ntable/pinned_crossing_pair \
+(advisory: each step rebuilds the table twice, which allocates; table/hscroll_pinned and \
+table/thumb_drag_100k_30x20_pinned gate its frames)\ntable/totals_filter (advisory: each \
+step re-keys every slot in view, as table/resort_apply_100k's apply does)\n\
 data/resort_100k\ndata/merge_ticks_300_100k\ndata/burst_3000_1m\ndata/totals_only_1m\n\
 chart/ticks_money_12\nchart/bars_96_data\nchart/bars_1000_data\nchart/resize_drag\n\
 chart/scheme_switch\nchart/locale_switch\nchart/hover_bars\nchart/hover_days_365\n\
@@ -425,7 +429,9 @@ fn the_formatter_palette_caret_chain_and_anim_workloads_allocate_nothing_once_wa
 /// fed table's drags, fling, ticks (the cursor's cell's two, advisory),
 /// re-sort, scroll, arrow and resize drag, but for the text drag and the
 /// resize over names, whose shapes allocate (advisory; the resize over names
-/// is 60 frames). Each frame asserts its own visits
+/// is 60 frames). So do a pinned table's sideways wheel and thumb drag and a
+/// totals row's filter (advisory), but for the pinned table's crossing,
+/// whose rebuilds allocate (advisory). Each frame asserts its own visits
 /// and segments, so a run that completes did each frame's work.
 #[test]
 fn the_table_workload_allocates_nothing_once_warm() {
@@ -465,7 +471,11 @@ fn the_table_workload_allocates_nothing_once_warm() {
             "table/scroll_in_window_1m",
             "table/arrow_fed_100k",
             "table/resize_drag_100k",
-            "table/resize_drag_text_100k"
+            "table/resize_drag_text_100k",
+            "table/hscroll_pinned",
+            "table/thumb_drag_100k_30x20_pinned",
+            "table/pinned_crossing_pair",
+            "table/totals_filter"
         ]
     );
     for run in &runs {
@@ -477,8 +487,10 @@ fn the_table_workload_allocates_nothing_once_warm() {
         assert!(run.thread_instructions > 0, "{run:?}");
         let text = run.workload == "table/thumb_drag_text_100k" || fresh;
         let cell = run.workload.starts_with("table/sorted_ticks_300_cursor");
-        assert_eq!(run.advisory, text || cell, "{run:?}");
-        if !text {
+        let crossing = run.workload == "table/pinned_crossing_pair";
+        let filter = run.workload == "table/totals_filter";
+        assert_eq!(run.advisory, text || cell || crossing || filter, "{run:?}");
+        if !text && !crossing {
             assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
         }
         // Only a render run reads a span.

@@ -45,6 +45,17 @@
 //!   multi-select fed table over 100,000 rows that selects every row from
 //!   the first: the set is the order's positions, as keys, and the frame
 //!   repaints Rows' fills and the selection node, never a slot.
+//! - [`PinnedScrollLoad`], [`PinnedDragLoad`] and [`CrossingLoad`]: the
+//!   30-row scene of 20 columns on a table that pins its first column, 960
+//!   points wide, so it splits: `table/hscroll_pinned`, a sideways wheel
+//!   of a point, which moves the head's, the rows' and the totals row's
+//!   ports in Props and paints nothing; `table/thumb_drag_100k_30x20_pinned`,
+//!   the random thumb drag, each re-keyed row painting its two halves; and
+//!   `table/pinned_crossing_pair`, the window widened until the columns fit
+//!   and narrowed again, a rebuild each way.
+//! - [`TotalsFilterLoad`]: `table/totals_filter`, the apply of the worker's
+//!   publications for two filters by turns on a table with a totals row:
+//!   the count, the rows in view and the sums change each frame.
 
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
@@ -52,7 +63,7 @@ use std::time::Instant;
 
 use kui_core::cells::{Capacity, Local, RowSlots, RowTable, RowTableTx};
 use kui_core::inbox::{Inbox, Never};
-use kui_core::input::{Button, Input, Modifiers, Pending, Point, Stamp};
+use kui_core::input::{Button, Input, Modifiers, Pending, Point, Stamp, WheelPhase};
 use kui_core::layout::{Align, Axis};
 use kui_core::node::NodeId;
 use kui_core::numeric::Num;
@@ -61,7 +72,7 @@ use kui_core::phase::{
     lane,
 };
 use kui_core::visits::Visits;
-use kui_data::ab::{BLANK, Columns, Rng, Row, VALUE};
+use kui_data::ab::{BLANK, Below, Columns, Rng, Row, VALUE};
 use kui_data::testing::{Control, Pump, Turn};
 use kui_data::{PubMsg, SortSpec};
 use kui_records::{DeltaCapacity, FrameDelta};
@@ -72,7 +83,10 @@ use kui_widgets::{Component, ScrollAt, ScrollAxes, Theme, Ui};
 use crate::fed::{FedParts, FedSource};
 use crate::state::TableScroll;
 use crate::tracks::MIN_COL_W;
-use crate::{Cell, Col, Level, Nav, RowInk, Source, Table, TableHeadBody, TableState, Tone};
+use crate::{
+    Cell, Col, Level, MAX_TOTALS, Nav, RowInk, Source, Table, TableBody, TableHeadBody, TableState,
+    Tone, Totals, TotalsBody,
+};
 
 /// A row's height in logical points.
 const ROW_H: f32 = 20.0;
@@ -288,6 +302,20 @@ fn ink(_rd: &Rd<'_, lane::Paint>, _s: &Shelf, row: &Row) -> RowInk {
     }
 }
 
+/// The totals row's cells: the amounts' sum under the amount, the values'
+/// under the group, each cut to its low six digits as the rows' figures
+/// are. A whole sum overflows the column's 7 characters, and every
+/// overflow draws the same mark: a new sum would paint the same bytes,
+/// which the painter's cutoff keeps from the frame's writes.
+fn sums_cell(sums: &[i128; MAX_TOTALS], col: u8) -> Cell {
+    let fit = |sum: i128| Cell::Num(Num::wide(sum % 1_000_000, 0), Tone::Plain);
+    match col {
+        1 => fit(sums[0]),
+        2 => fit(sums[1]),
+        _ => Cell::Empty,
+    }
+}
+
 #[derive(PartialEq)]
 struct Screen {
     source: Source<Shelf, Row>,
@@ -295,6 +323,10 @@ struct Screen {
     figures: kui_text::StyleId,
     text: kui_text::StyleId,
     resizable: bool,
+    /// It pins its first column and shows a totals row.
+    pinned: bool,
+    /// It shows a totals row.
+    totals: bool,
 }
 
 impl Component for Screen {
@@ -304,11 +336,15 @@ impl Component for Screen {
             Cols::Twenty => Table::new(&COLS_20, self.source, figure_cell, ink),
             Cols::Text => Table::new(&COLS_TEXT, self.source, text_cell, ink).texts(texts),
         };
-        ui.add(
-            table
-                .styles(self.figures, self.text)
-                .resizable(self.resizable),
-        );
+        let table = table
+            .styles(self.figures, self.text)
+            .resizable(self.resizable)
+            .pinned(u8::from(self.pinned));
+        if self.totals {
+            ui.add(table.totals(Totals::new("Sum", sums_cell)));
+        } else {
+            ui.add(table);
+        }
     }
 }
 
@@ -323,6 +359,10 @@ enum Mode {
     /// Its source keeps the cursor's row in a cell of its own
     /// ([`FED_CURSOR`]).
     Cursor,
+    /// It pins its first column and shows a totals row.
+    Pinned,
+    /// It shows a totals row.
+    Totals,
 }
 
 /// A mounted fed table and its worker's loop body.
@@ -446,6 +486,8 @@ impl Rig {
             figures,
             text,
             resizable: mode == Mode::Resizable,
+            pinned: mode == Mode::Pinned,
+            totals: matches!(mode, Mode::Pinned | Mode::Totals),
         }));
         let mut rig = Self {
             phases,
@@ -700,6 +742,322 @@ impl Rig {
             "{what}: {} Paints, past every slot and Rows, its bar and port",
             v.lane(PAINT)
         );
+    }
+
+    /// [`Self::assert_moved`] for a split table: each re-keyed row paints
+    /// its two halves. The scrolled halves' pane reads no base, so a
+    /// rebase measures as it does on a whole table.
+    fn assert_split_moved(&self, v: Visits, what: &str) {
+        let measures =
+            u64::from(self.rebased) + u64::from(self.reheight) + 2 * u64::from(self.respan);
+        assert_eq!(
+            [v.lane(BUILD), v.lane(MEASURE)],
+            [0, measures],
+            "{what} builds nothing and measures as a whole table's frame does"
+        );
+        assert!(
+            v.lane(PAINT) <= 2 * u64::from(self.pool) + 3,
+            "{what}: {} Paints, past both halves of every slot and Rows, its bar and port",
+            v.lane(PAINT)
+        );
+    }
+
+    /// Whether the table is split into its panes.
+    fn split(&self) -> bool {
+        let table = super::find_body::<TableBody<Shelf, Row>>(&self.phases).expect("a table");
+        self.phases
+            .body::<TableBody<Shelf, Row>>(table)
+            .expect("the table")
+            .is_split()
+    }
+
+    /// The table's sideways offset and sums.
+    fn sideways_and_totals(&mut self) -> (f32, [i128; MAX_TOTALS]) {
+        let lease = self.phases.lease();
+        let table = &lease.state(self.state).expect("shelf").table;
+        (table.sideways(&lease), table.totals(&lease))
+    }
+}
+
+/// A pinned table's width in the split scenes: under its 20 columns.
+const SPLIT_W: u32 = 960;
+/// A width its 20 columns fit in.
+const WHOLE_W: u32 = 1_600;
+/// Where the sideways scroll starts: room to scroll a point either way.
+const SIDEWAYS_X: f32 = 40.0;
+
+/// Mount the pinned 30-row scene of 20 columns over 100,000 rows, split.
+fn split_rig(theme: &Theme, fonts: Arc<FontLibrary>) -> Rig {
+    let size = (SPLIT_W, SCENE_H);
+    let rig = Rig::mount(
+        theme,
+        fonts,
+        100_000,
+        SCENE_POOL,
+        Cols::Twenty,
+        size,
+        Mode::Pinned,
+    );
+    assert!(rig.split(), "the pinned scene overflows its width");
+    rig
+}
+
+/// A sideways wheel on a split table (see the module doc).
+pub struct PinnedScrollLoad {
+    rig: Rig,
+    frame: u32,
+}
+
+impl PinnedScrollLoad {
+    /// Mount the split scene, scroll it [`SIDEWAYS_X`] sideways and rest
+    /// the pointer over its scrolled columns.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s, or the table does
+    /// not split.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        let mut rig = split_rig(theme, fonts);
+        rig.phases.lease().update(rig.state, |s, marks| {
+            let _ = s.table.set_sideways(marks, SIDEWAYS_X);
+        });
+        let at = Point::new(600.0, 5.5 * ROW_H);
+        rig.send(Input::Move {
+            at,
+            stamp: Stamp::at(Instant::now()),
+        });
+        let _ = rig.frame();
+        assert_eq!(rig.sideways_and_totals().0, SIDEWAYS_X, "the scroll lands");
+        Self { rig, frame: 0 }
+    }
+
+    /// One wheel of a point sideways (back and forth by turns), then the
+    /// frame. Returns the frame's Props visits (3).
+    ///
+    /// # Panics
+    ///
+    /// If the frame ran any Build, Measure, Place or Paint visit, or did not
+    /// write exactly the three ports' rows.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        let dx = if self.frame.is_multiple_of(2) {
+            -1.0
+        } else {
+            1.0
+        };
+        self.frame = self.frame.wrapping_add(1);
+        self.rig.send(Input::Wheel {
+            delta: Point::new(dx, 0.0),
+            phase: WheelPhase::None,
+            stamp: Stamp::at(Instant::now()),
+        });
+        let v = self.rig.frame();
+        assert_eq!(
+            [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+            [0; 4],
+            "a sideways scroll runs no Build, Measure, Place or Paint"
+        );
+        assert_eq!(
+            v.lane(PROPS),
+            3,
+            "the head's, the rows' and the totals' ports"
+        );
+        assert_eq!(self.rig.delta.rows().len(), 3, "the three ports' rows");
+        v.lane(PROPS)
+    }
+
+    /// Assert the offset is where the wheels left it. Not timed.
+    ///
+    /// # Panics
+    ///
+    /// If it is not.
+    pub fn assert_shown(&mut self) {
+        let want = SIDEWAYS_X + f32::from(u8::from(self.frame % 2 == 1));
+        assert_eq!(self.rig.sideways_and_totals().0, want, "the wheels move it");
+    }
+}
+
+/// A thumb drag on a split table (see the module doc).
+pub struct PinnedDragLoad {
+    rig: Rig,
+    rng: Rng,
+}
+
+impl PinnedDragLoad {
+    /// Mount the split scene.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s, or the table does
+    /// not split.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        Self {
+            rig: split_rig(theme, fonts),
+            rng: Rng::new(0x6472_6167),
+        }
+    }
+
+    /// One thumb move to a seeded random fraction, then the frame. Returns
+    /// the frame's Paint visits.
+    ///
+    /// # Panics
+    ///
+    /// If the frame built or measured, or painted past both halves of
+    /// every slot and Rows, or the realized rows do not cover the viewport.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        #[expect(clippy::cast_precision_loss, reason = "below 2^20")]
+        let f = self.rng.below(1 << 20) as f64 / f64::from(1_u32 << 20);
+        self.rig.set_fraction(f);
+        let v = self.rig.frame();
+        self.rig.assert_split_moved(v, "a pinned thumb drag");
+        assert!(self.rig.covers(SCENE_ROWS), "a thumb drag shows every row");
+        v.lane(PAINT)
+    }
+
+    /// Assert every row in view shows its key's newest row. Not timed.
+    ///
+    /// # Panics
+    ///
+    /// If one shows the blank or another key's row.
+    pub fn assert_shown(&mut self) {
+        self.rig.assert_shown(SCENE_ROWS, "a pinned thumb drag");
+    }
+}
+
+/// A pinned table widened until its columns fit and narrowed again (see
+/// the module doc).
+pub struct CrossingLoad {
+    rig: Rig,
+}
+
+impl CrossingLoad {
+    /// Mount the split scene.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s, or the table does
+    /// not split.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        Self {
+            rig: split_rig(theme, fonts),
+        }
+    }
+
+    /// The window widened, a frame, narrowed, a frame. Returns the two
+    /// frames' Build visits.
+    ///
+    /// # Panics
+    ///
+    /// If the table is not whole after the first frame and split after the
+    /// second.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        let mut builds = 0;
+        for (width, split) in [(WHOLE_W, false), (SPLIT_W, true)] {
+            self.rig.phases.set_viewport(width, SCENE_H, 1.0);
+            builds += self.rig.frame().lane(BUILD);
+            assert_eq!(self.rig.split(), split, "{width} points wide");
+        }
+        builds
+    }
+}
+
+/// The two filters [`TotalsFilterLoad`] applies by turns: the rows of the
+/// lower 32 groups, and of the lower 16 (of 64).
+const FILTERS: [Below; 2] = [Below(32), Below(16)];
+
+/// A filter's apply on a table with a totals row (see the module doc).
+pub struct TotalsFilterLoad {
+    rig: Rig,
+    /// The totals row.
+    totals: NodeId,
+    /// Each filter's sums.
+    sums: [[i128; MAX_TOTALS]; 2],
+    frame: u32,
+}
+
+impl TotalsFilterLoad {
+    /// Mount 100,000 rows in 8 columns with a totals row, publish the two
+    /// filters' orders, and keep the first's to apply by turns.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s, or the two filters'
+    /// sums draw alike.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        let size = (960, SCENE_H);
+        let mut rig = Rig::mount(
+            theme,
+            fonts,
+            100_000,
+            SCENE_POOL,
+            Cols::Eight,
+            size,
+            Mode::Totals,
+        );
+        let mut sums = [[0; MAX_TOTALS]; 2];
+        rig.control.set_query(Some(FILTERS[0]));
+        rig.publish();
+        sums[0] = rig.sideways_and_totals().1;
+        rig.control.set_query(Some(FILTERS[1]));
+        rig.publish_keeping();
+        sums[1] = rig.sideways_and_totals().1;
+        // The cells show each sum's low six digits (`sums_cell`).
+        let drawn = |sums: &[i128; MAX_TOTALS]| [sums[0] % 1_000_000, sums[1] % 1_000_000];
+        assert_ne!(
+            drawn(&sums[0]),
+            drawn(&sums[1]),
+            "the filters' sums draw apart"
+        );
+        let totals = super::find_body::<TotalsBody<Shelf>>(&rig.phases).expect("a totals row");
+        Self {
+            rig,
+            totals,
+            sums,
+            frame: 0,
+        }
+    }
+
+    /// The other filter's publication applied, then the frame. Returns the
+    /// frame's Paint visits.
+    ///
+    /// # Panics
+    ///
+    /// If the frame built, or did not repaint the totals row.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        self.frame = self.frame.wrapping_add(1);
+        self.rig.apply_kept();
+        let v = self.rig.frame();
+        assert_eq!(v.lane(BUILD), 0, "a filter's apply builds nothing");
+        let totals = self.totals.index();
+        assert!(
+            self.rig
+                .delta
+                .segments()
+                .iter()
+                .any(|w| w.id.index() == totals),
+            "a filter's apply repaints the totals row"
+        );
+        v.lane(PAINT)
+    }
+
+    /// Assert the sums are the filter's the last step applied, and every
+    /// row in view shows its key's newest row. Not timed.
+    ///
+    /// # Panics
+    ///
+    /// If the sums are another filter's, or a row shows the blank or
+    /// another key's row.
+    pub fn assert_shown(&mut self) {
+        let want = self.sums[usize::from(self.frame.is_multiple_of(2))];
+        assert_eq!(self.rig.sideways_and_totals().1, want, "the filter's sums");
+        self.rig.assert_shown(SCENE_ROWS, "a filter's apply");
     }
 }
 

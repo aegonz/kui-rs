@@ -397,6 +397,16 @@ pub const TOOL: Tool = Tool {
             "table/sorted_ticks_300_cursor with the cursor on a ticking row, whose \
              slot changes and whose row is copied into its cell every frame",
         ),
+        (
+            "table/pinned_crossing_pair",
+            "each step rebuilds the table twice, which allocates; table/hscroll_pinned \
+             and table/thumb_drag_100k_30x20_pinned gate its frames",
+        ),
+        (
+            "table/totals_filter",
+            "each step re-keys every slot in view, as table/resort_apply_100k's \
+             apply does",
+        ),
     ],
     run,
 };
@@ -942,6 +952,10 @@ mod tests {
         "table/arrow_fed_100k",
         "table/resize_drag_100k",
         "table/resize_drag_text_100k",
+        "table/hscroll_pinned",
+        "table/thumb_drag_100k_30x20_pinned",
+        "table/pinned_crossing_pair",
+        "table/totals_filter",
         "data/resort_100k",
         "data/merge_ticks_300_100k",
         "data/burst_3000_1m",
@@ -1035,7 +1049,8 @@ mod tests {
     }
 
     /// The shaping resizes, the busy band tick (F-867), the table's text
-    /// drags and the cursor's cell ticks alone are advisory, and they are
+    /// drags, the cursor's cell ticks, the pinned table's crossing and the
+    /// totals row's filter alone are advisory, and they are
     /// workloads.
     #[test]
     fn the_shaping_resizes_and_the_busy_band_tick_alone_are_advisory() {
@@ -1051,6 +1066,8 @@ mod tests {
             "table/resize_drag_text_100k",
             "table/sorted_ticks_300_cursor",
             "table/sorted_ticks_300_cursor_ticking",
+            "table/pinned_crossing_pair",
+            "table/totals_filter",
         ];
         assert_eq!(
             TOOL.advisory

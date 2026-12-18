@@ -1,12 +1,16 @@
 //! Design 1.5 §9 test 15: a thumb drag down a fed table's 100,000 rows,
 //! through rows never shown, allocates nothing once warm; nor does a fling,
-//! a tick frame's apply or a re-sort's. Its own test binary, one test: the
-//! counting allocator counts every thread.
+//! a tick frame's apply or a re-sort's, a pinned table's sideways wheel or
+//! thumb drag, or a filter's apply under a totals row. Its own test binary,
+//! one test: the counting allocator counts every thread.
 
 use std::sync::Arc;
 
 use kui_counters::alloc::{Counting, Snapshot};
-use kui_table::ab::{Drag, DragLoad, FlingLoad, ResortLoad, TicksLoad};
+use kui_table::ab::{
+    Drag, DragLoad, FlingLoad, PinnedDragLoad, PinnedScrollLoad, ResortLoad, TicksLoad,
+    TotalsFilterLoad,
+};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -45,4 +49,10 @@ fn fed_frames_allocate_nothing() {
     allocates_nothing("a tick frame", 50, || ticks.step());
     let mut resort = ResortLoad::new(theme, fonts());
     allocates_nothing("a re-sort's apply", 20, || resort.step());
+    let mut sideways = PinnedScrollLoad::new(theme, fonts());
+    allocates_nothing("a sideways wheel", 50, || sideways.step());
+    let mut pinned = PinnedDragLoad::new(theme, fonts());
+    allocates_nothing("a pinned thumb drag", 100, || pinned.step());
+    let mut filter = TotalsFilterLoad::new(theme, fonts());
+    allocates_nothing("a filter's apply", 20, || filter.step());
 }

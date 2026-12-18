@@ -34,6 +34,9 @@
 //! [`FedResizeLoad`]) mount a table whose rows a data worker orders, for
 //! design 1.5 §6.1's fed-table rows, the fed table's arrow and its column
 //! resize (over figures, and over names at a new width every frame).
+//! [`PinnedScrollLoad`], [`PinnedDragLoad`] and [`CrossingLoad`] run a fed
+//! table that pins its first column, split, and [`TotalsFilterLoad`] one
+//! with a totals row.
 //!
 //! The caller brings the theme and the fonts, so the table reaches no theme
 //! crate and no test font of its own (kui-core's dependency gate).
@@ -57,8 +60,8 @@ use crate::{Cell, Col, Level, RowAction, RowInk, RowKey, Slot, Source, Table, Ta
 
 mod fed;
 pub use fed::{
-    Drag, DragLoad, FedArrowLoad, FedResizeLoad, FedScrollLoad, FedSelectLoad, FlingLoad,
-    ResortLoad, TicksLoad,
+    CrossingLoad, Drag, DragLoad, FedArrowLoad, FedResizeLoad, FedScrollLoad, FedSelectLoad,
+    FlingLoad, PinnedDragLoad, PinnedScrollLoad, ResortLoad, TicksLoad, TotalsFilterLoad,
 };
 
 /// The keys the table names.

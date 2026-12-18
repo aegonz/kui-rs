@@ -46,6 +46,18 @@
 //!   point a frame, a width not seen before each frame, so each frame cuts
 //!   the names in view anew and shapes each cut (60 frames after 4, the
 //!   drag's room to the least; advisory).
+//! - `table/hscroll_pinned`: per frame a sideways wheel of a point on a
+//!   fed table that pins its first column, 960 points wide, so its 20
+//!   columns split into the pinned one and a sideways port; the frame
+//!   moves the head's, the rows' and the totals row's ports in Props and
+//!   paints nothing.
+//! - `table/thumb_drag_100k_30x20_pinned`: `table/thumb_drag_100k_30x20`
+//!   on that split table: each re-keyed row paints its two halves.
+//! - `table/pinned_crossing_pair`: per step that table widened until its
+//!   columns fit and narrowed again, a rebuild each way (advisory).
+//! - `table/totals_filter`: per frame the apply of the worker's
+//!   publications for two filters, by turns, on a fed table with a totals
+//!   row: the count, the rows in view and the sums change (advisory).
 //!
 //! The frames are `kui_table::ab`'s, as the `widgets/` workloads' are
 //! kui-widgets' (base's copy of this file is built against head's crates),
@@ -56,8 +68,9 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use kui_table::ab::{
-    Arm, ArrowLoad, Drag, DragLoad, FedArrowLoad, FedResizeLoad, FedScrollLoad, FlingLoad,
-    ResortLoad, ScrollLoad, ShiftLoad, StepLoad, TickLoad, TicksLoad,
+    Arm, ArrowLoad, CrossingLoad, Drag, DragLoad, FedArrowLoad, FedResizeLoad, FedScrollLoad,
+    FlingLoad, PinnedDragLoad, PinnedScrollLoad, ResortLoad, ScrollLoad, ShiftLoad, StepLoad,
+    TickLoad, TicksLoad, TotalsFilterLoad,
 };
 
 use super::cells::{measure, measure_for};
@@ -107,6 +120,14 @@ const FED_ARROW: &str = "table/arrow_fed_100k";
 const FED_RESIZE: &str = "table/resize_drag_100k";
 /// The drag over a column of names, at a new width every frame.
 const FED_RESIZE_TEXT: &str = "table/resize_drag_text_100k";
+/// A sideways wheel on a table that pins its first column.
+const HSCROLL_PINNED: &str = "table/hscroll_pinned";
+/// The random thumb drag on that table.
+const DRAG_PINNED: &str = "table/thumb_drag_100k_30x20_pinned";
+/// That table widened until its columns fit and narrowed again.
+const CROSSING: &str = "table/pinned_crossing_pair";
+/// A filter's apply on a table with a totals row.
+const TOTALS_FILTER: &str = "table/totals_filter";
 
 /// The workloads, in report order: a slice, as [`super::cells::NAMES`]
 /// explains.
@@ -133,6 +154,10 @@ pub const NAMES: &[&str] = &[
     FED_ARROW,
     FED_RESIZE,
     FED_RESIZE_TEXT,
+    HSCROLL_PINNED,
+    DRAG_PINNED,
+    CROSSING,
+    TOTALS_FILTER,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -262,6 +287,22 @@ fn run_fed(name: &str, advisory: bool) -> Option<WorkloadRun> {
         }
         FED_RESIZE => {
             let mut load = FedResizeLoad::new(theme, fonts());
+            Box::new(move || load.step())
+        }
+        HSCROLL_PINNED => {
+            let mut load = PinnedScrollLoad::new(theme, fonts());
+            Box::new(move || load.step())
+        }
+        DRAG_PINNED => {
+            let mut load = PinnedDragLoad::new(theme, fonts());
+            Box::new(move || load.step())
+        }
+        CROSSING => {
+            let mut load = CrossingLoad::new(theme, fonts());
+            Box::new(move || load.step())
+        }
+        TOTALS_FILTER => {
+            let mut load = TotalsFilterLoad::new(theme, fonts());
             Box::new(move || load.step())
         }
         _ => return None,

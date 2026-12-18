@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use kui_table::ab::{
-    Drag, DragLoad, FedArrowLoad, FedResizeLoad, FedScrollLoad, FedSelectLoad, FlingLoad,
-    ResortLoad, TicksLoad,
+    CrossingLoad, Drag, DragLoad, FedArrowLoad, FedResizeLoad, FedScrollLoad, FedSelectLoad,
+    FlingLoad, PinnedDragLoad, PinnedScrollLoad, ResortLoad, TicksLoad, TotalsFilterLoad,
 };
 
 /// The rows the 30-row scenes show.
@@ -151,6 +151,47 @@ fn fed_frames_hold_their_gates() {
         assert_eq!(arrow.step(), 1, "an arrow repaints the selection node");
         arrow.assert_shown();
     }
+}
+
+/// A table that pins its first column, split: a sideways wheel moves its
+/// three ports and paints nothing, a thumb drag paints both halves of each
+/// row it brings in, and a crossing rebuilds each way. A filter's apply
+/// repaints a totals row with the filter's sums. Each step asserts its own
+/// gates; the counts print with `--nocapture`.
+#[test]
+fn pinned_and_totals_frames_hold_their_gates() {
+    let theme = &kui_theme_rubber::THEME;
+    let fonts = || Arc::new(kui_text::testing::plex_sans());
+    let mut scroll = PinnedScrollLoad::new(theme, fonts());
+    for _ in 0..6 {
+        assert_eq!(scroll.step(), 3, "the three ports' Props");
+        scroll.assert_shown();
+    }
+    let mut drag = PinnedDragLoad::new(theme, fonts());
+    let paints: Vec<u64> = (0..12)
+        .map(|_| {
+            let paints = drag.step();
+            drag.assert_shown();
+            paints
+        })
+        .collect();
+    eprintln!("pinned drag paints {paints:?}");
+    assert!(
+        paints.iter().all(|&p| p >= 2 * SCENE_ROWS),
+        "a pinned drag paints both halves of the rows in view: {paints:?}"
+    );
+    let mut crossing = CrossingLoad::new(theme, fonts());
+    let builds: Vec<u64> = (0..3).map(|_| crossing.step()).collect();
+    eprintln!("crossing pair builds {builds:?}");
+    let mut filter = TotalsFilterLoad::new(theme, fonts());
+    let paints: Vec<u64> = (0..6)
+        .map(|_| {
+            let paints = filter.step();
+            filter.assert_shown();
+            paints
+        })
+        .collect();
+    eprintln!("totals filter paints {paints:?}");
 }
 
 /// A Shift-click across 100,000 rows of a multi-select fed table
