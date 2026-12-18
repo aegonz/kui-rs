@@ -778,6 +778,37 @@ fn a_single_select_table_is_unchanged() {
     assert!(!win.update(|table, marks| table.select_all(marks)));
 }
 
+/// A single-select table's Paint reads no set: neither Rows' nor the
+/// selection node's last Paint lists a read of it, after a click and after
+/// an arrow. A multi-select table's both do, so the check sees a read when
+/// there is one.
+#[test]
+fn a_single_select_tables_paint_reads_no_set() {
+    fn paint_reads_set(win: &mut Win) -> [bool; 2] {
+        let set = win.with(|_, s| s.table.picks_src());
+        let rows = nodes_of::<Rows>(&win.phases)[0];
+        let selection = nodes_of::<SelectionBody<Shelf>>(&win.phases)[0];
+        [rows, selection].map(|node| win.phases.reads(node, PAINT).any(|src| src == set))
+    }
+    for (bound, reads) in [(None, false), (Some(ROWS), true)] {
+        let mut win = Win::mount(bound);
+        win.click(2, NONE);
+        assert!(win.cursor_drawn(), "the selection node paints its row");
+        assert_eq!(
+            paint_reads_set(&mut win),
+            [reads; 2],
+            "after a click ({bound:?})"
+        );
+        win.press(Key::Named(NamedKey::ArrowDown), NONE);
+        assert_eq!(win.cursor(), Some(3));
+        assert_eq!(
+            paint_reads_set(&mut win),
+            [reads; 2],
+            "after an arrow ({bound:?})"
+        );
+    }
+}
+
 /// On a two-band table the set holds band 0's keys: a move into the other
 /// band, or in it, leaves the set as it is, and the cursor there shows as
 /// on a single-select table.
@@ -855,6 +886,9 @@ kui_core::state! {
         table: TableState,
         cells: Box<[Local<Row>]>,
         rows: Untracked<RowSlots<Row>>,
+        /// The table shows [`FED_PLAIN`], which keeps no cursor cell,
+        /// in place of [`FED`].
+        plain: Local<bool>,
     }
 }
 
@@ -943,15 +977,20 @@ static FED_COLS: [Col; 1] = [Col {
 
 #[derive(PartialEq)]
 struct FedScreen {
-    table: kui_core::phase::Lens<Feed, TableState>,
+    st: StateId<Feed>,
     figures: StyleId,
     text: StyleId,
 }
 
 impl Component for FedScreen {
     fn view(&self, ui: &mut Ui<'_>) {
+        let source = if *ui.read(&ui.state(self.st).plain) {
+            &FED_PLAIN
+        } else {
+            &FED
+        };
         ui.add(
-            Table::fed(&FED_COLS, self.table, &FED, row_cell, row_ink)
+            Table::fed(&FED_COLS, Feed::table(self.st), source, row_cell, row_ink)
                 .styles(self.figures, self.text)
                 .keys(NavKeys::ARROWS),
         );
@@ -1003,6 +1042,7 @@ impl Fed {
                 table: TableState::fed(cx, POOL, ROW_H).multi_select(cx, KEYS),
                 cells: (0..=POOL).map(|_| cx.local(WAITING)).collect(),
                 rows: Untracked::new(slots),
+                plain: cx.local(false),
             });
             lease.own_row_table(table.feed, st, drained);
             lease.own_inbox(inbox, st, applied);
@@ -1010,7 +1050,7 @@ impl Fed {
             (themes, st, table.tx, pump, control)
         };
         let phases = unrooted.root(themes.root(FedScreen {
-            table: Feed::table(st),
+            st,
             figures,
             text,
         }));
@@ -1360,6 +1400,43 @@ fn the_cursor_row_follows_a_bare_writer_at_rows_build() {
     });
     fed.frame();
     assert_eq!(fed.cursor_row(), row_of_key(600), "out of view: watched");
+}
+
+/// A fed source with no cursor cell, swapped in for one with a cell,
+/// drops the cell at Rows' Build: a writer that holds the table only then
+/// asks Rows for no Build, as on a table that never kept a cell. Swapped
+/// back, the cell follows the cursor again.
+#[test]
+fn a_source_swapped_to_no_cursor_cell_drops_the_cell() {
+    fn bare_select(fed: &mut Fed, key: RowKey) -> u64 {
+        let st = fed.st;
+        let before = fed.phases.visits();
+        fed.phases.lease().update(st, |s, marks| {
+            let _ = s.table.select(marks, Some(key), 0);
+        });
+        fed.frame();
+        fed.phases.visits().since(before).lane(BUILD)
+    }
+    fn show_plain(fed: &mut Fed, plain: bool) {
+        let st = fed.st;
+        fed.phases.lease().update(st, |s, marks| s.plain.set(marks, plain));
+        fed.frame();
+    }
+    let mut fed = Fed::new(1_000);
+    fed.select(Some(fed.keys[4]));
+    let key = fed.keys[5];
+    assert_ne!(bare_select(&mut fed, key), 0, "control: the cell asks Rows' Build");
+    show_plain(&mut fed, true);
+    let key = fed.keys[6];
+    assert_eq!(bare_select(&mut fed, key), 0, "no cell: no Build");
+    show_plain(&mut fed, false);
+    assert_eq!(
+        fed.cursor_row(),
+        row_of_key(6),
+        "swapped back, Rows' Build binds the cell and fills it"
+    );
+    fed.select(Some(fed.keys[7]));
+    assert_eq!(fed.cursor_row(), row_of_key(7), "the cell follows again");
 }
 
 /// A fed table's writers (`Source::select`, `Source::nav`) make the set

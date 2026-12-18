@@ -88,6 +88,15 @@ impl<S, R> FedSource<S, R> {
     pub(crate) fn settle(&self, state: &mut S, marks: &mut Marks) {
         (self.settle)(self, state, marks);
     }
+
+    /// Bind the table to this source's cursor cell, or to none: Rows' Build
+    /// does, before its settle, so a source swapped in with no cell drops
+    /// the one the last source kept, and a settle of a source with none
+    /// tests nothing more.
+    pub(crate) fn bind_mirror(&self, state: &mut S) {
+        let at = self.cursor.map(|(at, _)| at);
+        (self.parts)(state).table.set_mirror(at);
+    }
 }
 
 impl<S, R: Copy + PartialEq + Send + 'static> FedSource<S, R> {
@@ -128,7 +137,9 @@ impl<S, R: Copy + PartialEq + Send + 'static> FedSource<S, R> {
     /// watch it in, or a slot still waiting for it. A writer that holds the
     /// table only ([`TableState::select`] and the like) moves it at the
     /// table's next Build, as it does the slots; [`crate::Source`]'s
-    /// writers at once.
+    /// writers at once. A writer through another source of the same table,
+    /// one that keeps no cell, leaves the cell as it is until the next
+    /// settle through this one.
     #[must_use]
     pub const fn with_cursor_cell(mut self, cell: fn(&S, u32) -> &Local<R>, at: u32) -> Self {
         self.cursor = Some((at, cell));
@@ -141,23 +152,26 @@ impl<S, R: Copy + PartialEq + Send + 'static> FedSource<S, R> {
             cells,
             slots,
         } = (self.parts)(state);
-        let mirror = self.cursor.map(|(at, _)| at);
-        if let Some(at) = mirror {
-            assert!(
-                (at as usize) < cells.len() && at >= table.slots_len().into(),
-                "FedSource::with_cursor_cell: cell {at} is not past the pool and among the cells"
-            );
-        }
-        table.set_mirror(mirror);
+        // A source with no cursor cell settles its slots alone: Rows' next
+        // Build unbinds a cell another source left (`bind_mirror`).
+        let Some((at, _)) = self.cursor else {
+            if table.owes_slots() {
+                self.settle_slots(table, cells, slots, marks);
+            }
+            return;
+        };
+        assert!(
+            (at as usize) < cells.len() && at >= table.slots_len().into(),
+            "FedSource::with_cursor_cell: cell {at} is not past the pool and among the cells"
+        );
+        table.set_mirror(Some(at));
         if !table.owes() {
             return;
         }
         self.settle_slots(table, cells, slots, marks);
         // The cursor's cell follows the slot that now shows the cursor's
         // row, by the row table's word for it.
-        if let Some(at) = mirror
-            && let Some(from) = table.remirror(|slot| slots.key(slot))
-        {
+        if let Some(from) = table.remirror(|slot| slots.key(slot)) {
             let row = match cells.get_mut(from as usize) {
                 Some(cell) => *cell.current(),
                 None => (self.blank)(),

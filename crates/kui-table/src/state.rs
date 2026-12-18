@@ -791,7 +791,9 @@ pub(crate) struct Book {
     /// The cell the fed source keeps the cursor's row in
     /// ([`crate::FedSource::with_cursor_cell`]), `u32::MAX` for none;
     /// whether the cursor or its slot may have moved since the last
-    /// settle; and the slot and key the last settle saw the cursor's row in
+    /// settle (every follow sets it, with no test, and it counts only while
+    /// a cell is bound); and the slot and key the last settle saw the
+    /// cursor's row in
     /// (`u32::MAX` and `NO_KEY` for none): a drain into that slot is the
     /// cursor's row.
     mirror_at: u32,
@@ -832,7 +834,7 @@ impl Book {
         };
         let watched = watched_key(publication, cursor, range);
         self.watch = watch_slot(&self.next, &self.shown, self.watch, watched);
-        self.mirror_owed |= self.mirror_at != u32::MAX;
+        self.mirror_owed = true;
         let order = publication.order();
         for s in 0..self.shown.len() {
             let want = wants(&self.next, order, self.watch, s, watched);
@@ -854,7 +856,7 @@ impl Book {
             return;
         };
         let watched = watched_key(publication, cursor, range);
-        self.mirror_owed |= self.mirror_at != u32::MAX;
+        self.mirror_owed = true;
         let old = self.watch;
         if old == u16::MAX && watched.is_none() {
             return;
@@ -1070,6 +1072,11 @@ kui_core::state! {
         // and the selection node read it, so a selection change repaints
         // those two and never a slot.
         picks: Local<KeySet>,
+        // Whether the table selects many rows: written once, by
+        // `Self::multi_select`, and never edited. The table's Build reads it
+        // into Rows' and the selection node's props, so a single-select
+        // table's Paint reads no set, and its writers test this flag alone.
+        multi: Local<bool>,
         // The cursor's band, written by `select`. Nothing reads it yet: the
         // contract keeps it for MT-17's single-band tier, which draws one
         // band of a ladder.
@@ -1134,6 +1141,7 @@ impl TableState {
             past_pool: cx.local(false),
             cursor_cell: cx.local(Cursor::default()),
             picks: cx.local(KeySet::none()),
+            multi: cx.local(false),
             band: cx.local(0),
             list: ListState::with_window(cx, 0, row_h, 0.0, ListPos::default(), TABLE_WINDOW),
             sel_rect: cx.local(SlotRect::NONE),
@@ -1923,8 +1931,9 @@ impl TableState {
     /// that row the anchor (nothing, and no anchor, for no cursor). A
     /// cursor in a ladder's band 1 leaves the set as it is; a single-select
     /// table has none.
+    #[inline]
     fn pick_cursor(&mut self, marks: &mut Marks) {
-        if self.picks.current().mode() == Selection::Single {
+        if !*self.multi.current() {
             return;
         }
         let cursor = *self.cursor_cell.current();
@@ -1965,7 +1974,13 @@ impl TableState {
     /// settle.
     pub(crate) fn owes(&mut self) -> bool {
         let book = self.book.get_mut();
-        !book.rekeyed.is_empty() || book.mirror_owed
+        !book.rekeyed.is_empty() || (book.mirror_owed && book.mirror_at != u32::MAX)
+    }
+
+    /// Whether a fed table's slots wait for a settle: a source that keeps
+    /// no cursor cell asks this alone.
+    pub(crate) fn owes_slots(&mut self) -> bool {
+        !self.book.get_mut().rekeyed.is_empty()
     }
 
     /// Tracked: bumped when a fed table's slots wait for a settle; Rows'
@@ -2117,8 +2132,13 @@ impl TableState {
     }
 
     /// [`Self::nav`], its caller settling a fed table's slots.
+    #[inline]
     pub(crate) fn nav_picking(&mut self, marks: &mut Marks, verb: Nav) -> NavOutcome {
         let outcome = self.nav_at(marks, verb);
+        // A single-select table tests the flag alone.
+        if !*self.multi.current() {
+            return outcome;
+        }
         let edge = matches!(outcome, NavOutcome::Edge) && verb.is_vertical();
         if matches!(outcome, NavOutcome::Moved(_)) || edge {
             self.pick_cursor(marks);
@@ -2333,6 +2353,7 @@ impl TableState {
     pub fn multi_select<S: Send + 'static>(mut self, cx: &mut StateCx<'_, S>, keys: u32) -> Self {
         assert!(keys > 0, "TableState::multi_select: keys is 0");
         self.picks = cx.local(KeySet::with_keys(keys));
+        self.multi = cx.local(true);
         self
     }
 
@@ -2429,6 +2450,18 @@ impl TableState {
 
     pub(crate) const fn picks_local(&self) -> &Local<KeySet> {
         &self.picks
+    }
+
+    pub(crate) const fn multi_local(&self) -> &Local<bool> {
+        &self.multi
+    }
+
+    /// Testing: the set's source id, as `Phases::reads` lists a read of it.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn picks_src(&self) -> u32 {
+        self.picks.src()
     }
 
     pub(crate) const fn cursor_local(&self) -> &Local<Cursor> {
@@ -2894,6 +2927,14 @@ impl<S, R> Source<S, R> {
     pub(crate) fn settle(&self, state: &mut S, marks: &mut Marks) {
         if let Rows::Fed(fed) = self.rows {
             fed.settle(state, marks);
+        }
+    }
+
+    /// Bind a fed table to its source's cursor cell, or to none (nothing
+    /// for an app-ordered one): Rows' Build, before its settle.
+    pub(crate) fn bind_mirror(&self, state: &mut S) {
+        if let Rows::Fed(fed) = self.rows {
+            fed.bind_mirror(state);
         }
     }
 }

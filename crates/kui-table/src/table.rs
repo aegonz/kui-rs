@@ -820,6 +820,8 @@ where
         let st = rd.field(table.source.table);
         let slots = st.slots_len();
         let row_h = *rd.local(st.row_h_local());
+        // Written once, at setup: this read never runs the Build again.
+        let multi = *rd.local(st.multi_local());
         let head_h = table.effective_head_h(row_h);
 
         let full = all_cols_mask(table.cols.len());
@@ -867,6 +869,7 @@ where
                     text: table.text,
                     slots,
                     row_h,
+                    multi,
                     alerts: table.alerts,
                     scrollbar: table.scrollbar,
                     on_pick: table.on_pick,
@@ -1571,6 +1574,9 @@ struct RowsNode<S, R, P, A, RA, SE> {
     text: StyleId,
     slots: u16,
     row_h: f32,
+    /// Whether the table selects many rows (`TableState::multi_select`):
+    /// Rows' and the selection node's Paint read the set only then.
+    multi: bool,
     alerts: bool,
     scrollbar: bool,
     on_pick: P,
@@ -1605,6 +1611,7 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq, SE: PartialEq> PartialEq
             && self.slots == other.slots
             && self.scrollbar == other.scrollbar
             && self.row_h.to_bits() == other.row_h.to_bits()
+            && self.multi == other.multi
             && self.alerts == other.alerts
             && self.on_pick == other.on_pick
             && self.on_select == other.on_select
@@ -1698,6 +1705,7 @@ where
             SelectionNode {
                 table: rows.source.table,
                 row_h: rows.row_h,
+                multi: rows.multi,
             }
             .key(u64::MAX - 2),
         );
@@ -1774,6 +1782,7 @@ where
                 if let Some(vh) = vh {
                     source.table.get_mut(s).realize_for(marks, vh);
                 }
+                source.bind_mirror(s);
                 source.settle(s, marks);
             });
         }
@@ -1926,27 +1935,33 @@ where
         // selected rows take the selected fill: Rows reads the set and the
         // keys of the slots in view only while some row is selected, so a
         // selection change repaints Rows (and the selection node), never a
-        // slot.
-        let picks = rd.local(st.picks_local());
-        let any = picks.count() != 0;
-        // Its fill is read only while some row is selected.
-        let picked_fill = if any {
-            look.paint(role_token(Role::RowSelected))
+        // slot. A single-select table's Rows reads no set.
+        let picks = if rows.multi {
+            Some(rd.local(st.picks_local())).filter(|picks| picks.count() != 0)
         } else {
-            base_fill
+            None
         };
         let pitch = snap_pitch(rows.row_h, cx.scale());
-        for (slot, &pos) in layout.iter().enumerate().filter(|&(_, &p)| p != FREE) {
-            let y0 = pos_y(pos, base, pitch);
-            let picked = any && picks.contains(rd.local(&st.slots_slice()[slot]).keys[0]);
-            let fill = if picked {
-                picked_fill
-            } else if pos % 2 == 0 {
-                base_fill
-            } else {
-                alt_fill
-            };
-            cx.fill_rect([0.0, y0, width, y0 + pitch], fill);
+        if let Some(picks) = picks {
+            // Its fill is read only while some row is selected.
+            let picked_fill = look.paint(role_token(Role::RowSelected));
+            for (slot, &pos) in layout.iter().enumerate().filter(|&(_, &p)| p != FREE) {
+                let y0 = pos_y(pos, base, pitch);
+                let fill = if picks.contains(rd.local(&st.slots_slice()[slot]).keys[0]) {
+                    picked_fill
+                } else if pos % 2 == 0 {
+                    base_fill
+                } else {
+                    alt_fill
+                };
+                cx.fill_rect([0.0, y0, width, y0 + pitch], fill);
+            }
+        } else {
+            for &pos in layout.iter().filter(|&&p| p != FREE) {
+                let y0 = pos_y(pos, base, pitch);
+                let fill = if pos % 2 == 0 { base_fill } else { alt_fill };
+                cx.fill_rect([0.0, y0, width, y0 + pitch], fill);
+            }
         }
 
         let muted = look.paint(role_token(Role::MutedInk));
@@ -1990,6 +2005,9 @@ fn slot_box(
 struct SelectionNode<S> {
     table: kui_core::phase::Lens<S, TableState>,
     row_h: f32,
+    /// Whether the table selects many rows: its Paint reads the set only
+    /// then.
+    multi: bool,
 }
 
 impl<S> Clone for SelectionNode<S> {
@@ -2002,7 +2020,9 @@ impl<S> Copy for SelectionNode<S> {}
 
 impl<S> PartialEq for SelectionNode<S> {
     fn eq(&self, other: &Self) -> bool {
-        self.table == other.table && self.row_h.to_bits() == other.row_h.to_bits()
+        self.table == other.table
+            && self.row_h.to_bits() == other.row_h.to_bits()
+            && self.multi == other.multi
     }
 }
 
@@ -2066,8 +2086,8 @@ impl<S: State> Body for SelectionBody<S> {
         // while it is in the set (a Command-click takes it out). The set
         // holds band 0's keys: a cursor in a ladder's other band shows as
         // on a single-select table.
-        let picks = rd.local(table.picks_local());
-        if picks.mode() == Selection::Multi {
+        if props.multi {
+            let picks = rd.local(table.picks_local());
             let cursor = *rd.local(table.cursor_local());
             if cursor.band == 0 && !cursor.key.is_some_and(|key| picks.contains(key)) {
                 return;
