@@ -210,7 +210,9 @@ impl<A: BoolSource> Spinner<A> {
     }
 
     /// Shown once the wait has lasted `delay`. [`Duration::ZERO`] shows it
-    /// at once and at full strength: the answer to a press.
+    /// at once and at full strength: the answer to a press. A delay only
+    /// shortens while a wait lasts: a longer one given during the wait
+    /// changes nothing, so a figure once shown is never hidden or faded.
     #[must_use]
     pub const fn after(mut self, delay: Duration) -> Self {
         self.after = delay;

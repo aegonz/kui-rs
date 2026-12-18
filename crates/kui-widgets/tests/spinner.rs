@@ -36,6 +36,8 @@ kui_core::state! {
         busy: Local<bool>,
         /// Mounts the second figure of [`Show::Two`].
         second: Local<bool>,
+        /// Gives the figure of [`Show::Delayed`] the default delay.
+        late: Local<bool>,
     }
 }
 
@@ -57,6 +59,8 @@ enum Show {
     /// A bar 20 points wide, after the default delay: its part moves a
     /// pixel every few refreshes, so pacing by the pixel would skip most.
     BarAfterDelay,
+    /// At once, or after the default delay while `late` is set.
+    Delayed,
 }
 
 #[derive(PartialEq)]
@@ -93,6 +97,11 @@ impl Component for View {
                 if *ui.read(&ui.state(self.st).second) {
                     ui.add(at_once);
                 }
+            }
+            Show::Delayed => {
+                let late = *ui.read(&ui.state(self.st).late);
+                let spinner = if late { Spinner::new() } else { at_once };
+                ui.add(spinner.active(busy));
             }
             Show::BarAfterDelay => {
                 ui.sized(SizedBox::fixed(Size::new(20.0, 20.0))).show(|ui| {
@@ -147,6 +156,7 @@ impl Window {
             let st = lease.insert_state(|cx| Page {
                 busy: cx.local(false),
                 second: cx.local(false),
+                late: cx.local(false),
             });
             (st, themes)
         };
@@ -198,6 +208,12 @@ impl Window {
         self.phases
             .lease()
             .update(self.st, |page, marks| page.busy.set(marks, busy));
+    }
+
+    fn set_late(&mut self, late: bool) {
+        self.phases
+            .lease()
+            .update(self.st, |page, marks| page.late.set(marks, late));
     }
 
     fn set_motion(&mut self, mode: MotionMode) {
@@ -390,6 +406,39 @@ fn an_answer_within_the_delay_draws_nothing_and_the_next_wait_has_its_own() {
         only(0, false),
         "a Paint while it is off"
     );
+}
+
+/// A wait's delay only shortens while the wait lasts: a figure shown at
+/// once is neither hidden nor faded when its delay goes back to 300 ms
+/// within the first 300 ms (as a Request's does when an app's edit ends a
+/// press's hold). At full strength its brightest spoke is at least
+/// 1 - 0.8 / 7 of the ink's alpha, whatever the turn. The next wait has
+/// the delay it is given.
+#[test]
+fn a_delay_lengthened_while_it_shows_does_not_hide_the_figure() {
+    let mut window = Window::now(Show::Delayed);
+    let peak = |window: &Window| window.strengths(0).into_iter().max().unwrap_or(0);
+    window.set_busy(true);
+    let _ = window.frame(10 * MS);
+    let full = peak(&window);
+    assert!(full > 0, "at once");
+    window.set_late(true);
+    let mut at = 110 * MS;
+    while at < 700 * MS {
+        let _ = window.frame(at);
+        let now = peak(&window);
+        // A count of margin for the alphas' rounding.
+        assert!(
+            (u32::from(now) + 1) * 100 >= u32::from(full) * 88,
+            "{now} at {at:?}"
+        );
+        at += REFRESH;
+    }
+    window.set_busy(false);
+    let _ = window.frame(710 * MS);
+    window.set_busy(true);
+    let _ = window.frame(720 * MS);
+    assert_eq!((window.lines(0), window.wake()), (vec![], Some(1020 * MS)));
 }
 
 #[test]
