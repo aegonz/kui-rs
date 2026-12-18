@@ -34,6 +34,22 @@
 //!
 //! The accepted set is the walk's set, less the fewest characters that
 //! clear every probe failure ([`probe::largest_clear_subset`]).
+//!
+//! **The marks.** A figure's body may also hold a few characters past the
+//! alphabet ([`NUMERIC_MARKS`]: `/`, `'`, the two no-break spaces, the
+//! Swiss grouping quote and the minus sign, the last four written as codes
+//! past 127). A face proves its alphabet when a style first asks for its
+//! table (stage one) and each mark the first time a figure holds it (stage
+//! two, [`probe::accept_mark`]: the mark beside the accepted characters,
+//! 1,181 strings, then beside the marks accepted before it), so a mark
+//! never costs the alphabet a character; the mark's table then replaces
+//! the face's, accepted or refused. A face with no glyph for a no-break
+//! space draws its space glyph, as harfrust does ([`walk`]).
+//!
+//! **The digit pitch.** At 1x and 1.25x, up to 24 device pixels, a
+//! figure's advances are whole device pixels on both paths, the table's
+//! and the shaper's ([`pitch`]), so a figure keeps its place when its
+//! table or a mark lands.
 
 mod pitch;
 pub(crate) mod probe;
