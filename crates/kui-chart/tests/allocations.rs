@@ -1,6 +1,7 @@
 //! The chart's per-frame and per-update work allocates nothing: value and
-//! date ticks, their labels, and `Cats` and `Slices` writes within the
-//! capacity reserved for them. The control grows past it and allocates.
+//! date ticks, their labels, `Cats` and `Slices` writes, series pushes and
+//! their windows' writes within the capacity reserved for them. The
+//! controls grow past it and allocate.
 //!
 //! In a window: a value change inside the ticks, a live resize drag, and a
 //! scheme switch allocate nothing once warm (charts design 1.14 §5.2), and
@@ -11,8 +12,9 @@ use std::sync::Arc;
 use kui_chart::ab::{ChartLoad, DRAG, Shape, TicksMoney};
 use kui_chart::labels::{self, Unit};
 use kui_chart::locale::{CivilDate, Currency, Fixed, Locale, Weekday};
+use kui_chart::series::{Base, Window};
 use kui_chart::ticks::{LevelWidths, dates, nice, target_for};
-use kui_chart::{CatLabel, Cats, Month, Slices};
+use kui_chart::{CatLabel, Cats, Month, Series, Slices};
 use kui_core::phase::{MEASURE, PAINT};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_locale::testing::fixture;
@@ -359,4 +361,57 @@ fn a_year_of_days_second_hover_sweep_allocates_nothing() {
     sweep(&mut load);
     let n = allocs(|| sweep(&mut load));
     assert_eq!(n, 0, "a second sweep");
+}
+
+#[test]
+fn series_pushes_and_window_writes_allocate_nothing() {
+    let mut series = Series::with_capacity(200_001);
+    let mut sparse = Series::with_capacity(300);
+    let at = |i: u32| f64::from(i) * 1.37;
+    let pushes = allocs(|| {
+        // Past 4,096 points: the tree's build and appends, in its room.
+        for i in 0..200_000 {
+            series.push(at(i), f64::from(i % 1_009)).unwrap();
+        }
+        for i in 0..300 {
+            sparse
+                .push(
+                    f64::from(i) * 10.0,
+                    (f64::from(i) / 9.0).sin() * 40.0 + 50.0,
+                )
+                .unwrap();
+        }
+    });
+    assert_eq!(
+        pushes, 0,
+        "pushes within capacity, the tree's build included"
+    );
+
+    let mut base = Base::new();
+    let mut window = Window::for_series(&series, 2_000.0);
+    let mut smooth = Window::for_series(&sparse, 2_000.0).smooth(true);
+    let rect = [0.0, 0.0, 2_000.0, 400.0];
+    let writes = allocs(|| {
+        for (from, to) in [
+            (10_000.0, 100_000.0),
+            (12_000.0, 102_000.0), // inside the margin
+            (60_000.0, 150_000.0), // past it
+            (60_000.0, 61_000.0),  // a zoom
+        ] {
+            let map = base.follow(rect, from..to, 0.0..1_009.0);
+            std::hint::black_box(series.window(&mut window, &map));
+            std::hint::black_box(series.y_range(from..to));
+        }
+        series.push(at(200_000), 1.0).unwrap();
+        let map = base.follow(rect, 0.0..3_000.0, 0.0..100.0);
+        std::hint::black_box(sparse.window(&mut smooth, &map));
+    });
+    assert_eq!(writes, 0, "window writes within the room reserved");
+    assert!(window.stats().writes >= 3 && smooth.stats().smoothed);
+
+    let grown = allocs(|| series.push(at(200_001), 1.0).unwrap());
+    assert!(
+        grown > 0,
+        "control: a push past capacity allocates ({grown})"
+    );
 }

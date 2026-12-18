@@ -6,6 +6,11 @@
 //!   reserves its capacity once and copies into it, so a change that fits
 //!   allocates nothing, and a write of equal contents reports no change, so
 //!   `Local::edit_if` marks no reader.
+//! - **Series** ([`series`]) hold x/y points in `f64`, dates as days or
+//!   seconds, a missing value as NaN. A plot's [`series::Window`] thins
+//!   them for the screen (each bucket's lowest and highest, at most 4
+//!   points a px, a min/max tree past 4,096 points) and keeps them until
+//!   the data or the view moves past its margin.
 //! - **Value ticks** ([`ticks::nice`]) are exact: a step of 1, 2, 2.5 or 5
 //!   × 10^k in the data's own units, found and snapped on integers (no
 //!   float on the way), never more than 13 ticks.
@@ -49,6 +54,7 @@ mod parts;
 mod plot;
 mod readout;
 pub mod roles;
+pub mod series;
 pub mod ticks;
 
 pub use axis::{MAX_X_LABELS, X_LABEL_GAP};
@@ -59,6 +65,7 @@ pub use legend::{Legend, MAX_ENTRIES, SWATCH};
 pub use parts::{CATALOG, READOUT};
 pub use plot::TARGET_WIDTH;
 pub use roles::{Role, paint, series_paint};
+pub use series::Series;
 
 /// The locale types kui-chart's API names, for an app that names only the
 /// `kui` facade.

@@ -1,0 +1,507 @@
+//! A series' window: the points one plot shows, thinned once and kept
+//! until the data, the base, the bucket width or the margin says otherwise.
+
+use kui_core::range::{PlotMap, Points, Revision};
+
+use super::Series;
+use super::smooth;
+use super::tree::NONE;
+use crate::data::warn_grew;
+
+/// The most points a px a thinned window sends: two a bucket, a bucket
+/// half a px wide at the least. A series of at most this many points a px
+/// of the widest the plot draws goes whole.
+pub const POINTS_PER_PX: f64 = 4.0;
+
+/// The margin each side of the view a thinned window holds, as a share of
+/// the view: a pan inside it writes no point.
+const MARGIN: f64 = 0.25;
+
+/// Points a px above which a smooth line adds nothing and is not smoothed.
+const SMOOTH_MAX_PER_PX: f64 = 0.5;
+
+/// A smooth window's room past [`room`]: the two segments to the points
+/// beyond the view, cut into the most pieces a segment takes.
+const SMOOTH_SLACK: usize = 2 * smooth::MAX_PIECES as usize;
+
+/// Room past the per-px count: the ends, a partial bucket each side, a gap.
+const ROOM_SLACK: usize = 8;
+
+/// `v` as a count, saturating; NaN and negatives give 0.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "saturates by design"
+)]
+fn count(v: f64) -> usize {
+    v as usize
+}
+
+/// A count as an `f64`, exact below 2^53.
+#[expect(clippy::cast_precision_loss, reason = "counts stay far below 2^53")]
+fn real(n: usize) -> f64 {
+    n as f64
+}
+
+/// The nearest `f32`: points are `f32` by design.
+#[expect(clippy::cast_possible_truncation, reason = "points are f32 by design")]
+fn narrow(v: f64) -> f32 {
+    v as f32
+}
+
+/// The points a window `px` px wide holds at most: `share` a px over the
+/// view and its two margins.
+fn room(px: f32, share: f64) -> usize {
+    count((f64::from(px) * share * 2.0f64.mul_add(MARGIN, 1.0)).ceil()) + ROOM_SLACK
+}
+
+/// The power of two at or below `v` (finite, above 0).
+fn floor_log2(v: f64) -> i32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to f64's exponents"
+    )]
+    let mut k = v.log2().floor().clamp(-1022.0, 1023.0) as i32;
+    if k > -1022 && 2.0f64.powi(k) > v {
+        k -= 1;
+    }
+    if k < 1023 && 2.0f64.powi(k + 1) <= v {
+        k += 1;
+    }
+    k
+}
+
+/// The power of two at or above `v` (finite, above 0).
+fn ceil_log2(v: f64) -> i32 {
+    let k = floor_log2(v);
+    if k < 1023 && 2.0f64.powi(k) < v {
+        k + 1
+    } else {
+        k
+    }
+}
+
+/// What a plot map asks of a window.
+struct Scale {
+    /// The bucket width's power of two: between half a px and 1 px.
+    bucket: i32,
+    /// The px a unit of x and of y.
+    px_per_unit: [f64; 2],
+    /// Their powers of two at or above: a smooth line is cut for these, so
+    /// a resize within a power of two keeps it.
+    rounded: [i32; 2],
+}
+
+impl Scale {
+    /// `None` when the map draws nothing: an empty or broken box or range.
+    fn of(map: &PlotMap) -> Option<Self> {
+        let [x0, y0, x1, y1] = map.rect.map(f64::from);
+        let size = [x1 - x0, y1 - y0];
+        let span = [map.x.end - map.x.start, map.y.end - map.y.start];
+        let units_per_px = span[0] / size[0];
+        let px_per_unit = [size[0] / span[0], size[1] / span[1]];
+        let ok = |v: f64| v.is_finite() && v > 0.0;
+        let all = size.into_iter().chain(span).chain(px_per_unit).all(ok);
+        (all && ok(units_per_px)
+            && map.x.start.is_finite()
+            && map.base.iter().all(|b| b.is_finite()))
+        .then(|| Self {
+            bucket: floor_log2(units_per_px),
+            px_per_unit,
+            rounded: px_per_unit.map(ceil_log2),
+        })
+    }
+}
+
+/// What a window holds, to keep it while a call asks for the same.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Held {
+    stamp: u64,
+    base: [f32; 2],
+    /// A thinned window's bucket power and the x it covers; `None`: the
+    /// whole series.
+    thinned: Option<(i32, [f64; 2])>,
+    /// The [`Scale::rounded`] a smoothed write was cut for; `None`: not
+    /// smoothed.
+    smoothed: Option<[i32; 2]>,
+}
+
+/// Counters of a window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowStats {
+    /// Times its points were written.
+    pub writes: u64,
+    /// Times a call kept what it held: the same call again, a pan inside
+    /// the margin, a resize of a series sent whole, a map that draws
+    /// nothing.
+    pub kept: u64,
+    /// The last write's buckets (0 for a whole series).
+    pub buckets: u64,
+    /// Points and tree nodes the last write read to find its buckets'
+    /// lowest and highest values.
+    pub reads: u64,
+    /// Whether the last write sent the whole series.
+    pub whole: bool,
+    /// Whether the last write smoothed the line.
+    pub smoothed: bool,
+}
+
+/// The points one series sends one plot, in a buffer the plot body owns
+/// (one a series), reserved once for the widest the plot draws.
+///
+/// [`Series::window`] fills it: thinned to the plot's view and a quarter
+/// more each side, or the whole series when it holds at most
+/// [`POINTS_PER_PX`] points a px of that width (a smooth window: and lies
+/// inside that cover). Points are `f32`, x and y less the plot's base; a
+/// gap is one point with a NaN y and x at the gap's middle.
+#[derive(Debug)]
+pub struct Window {
+    points: Vec<[f32; 2]>,
+    revision: Revision,
+    base: [f32; 2],
+    held: Option<Held>,
+    max_px: f32,
+    smooth: bool,
+    /// A smooth window's points before smoothing, and their tangents.
+    raw: Vec<[f32; 2]>,
+    tangents: Vec<f64>,
+    stats: WindowStats,
+}
+
+impl Window {
+    /// A window for a plot at most `max_px` px wide (the display's width,
+    /// or a sparkline's own) of a series of up to `points` points. It
+    /// reserves `min(points, 6 × max_px)` points (the view and its margins
+    /// at 4 points a px), so a later write allocates nothing.
+    #[must_use]
+    pub fn new(max_px: f32, points: usize) -> Self {
+        let max_px = if max_px.is_finite() && max_px > 0.0 {
+            max_px
+        } else {
+            0.0
+        };
+        Self {
+            points: Vec::with_capacity(room(max_px, POINTS_PER_PX).min(points)),
+            revision: Revision::next(),
+            base: [0.0; 2],
+            held: None,
+            max_px,
+            smooth: false,
+            raw: Vec::new(),
+            tangents: Vec::new(),
+            stats: WindowStats::default(),
+        }
+    }
+
+    /// [`Self::new`] for as many points as `series` has room for.
+    #[must_use]
+    pub fn for_series(series: &Series, max_px: f32) -> Self {
+        Self::new(max_px, series.capacity().max(series.len()))
+    }
+
+    /// Smooths the line, a monotone cubic flattened to within 0.1 px, when
+    /// it has at most half a point a px, and reserves the room for it.
+    /// Pieces are no narrower than half a px and at most 64 a segment,
+    /// past which a very sharp bend may stray further.
+    #[must_use]
+    pub fn smooth(mut self, on: bool) -> Self {
+        self.smooth = on;
+        if on {
+            let sparse = self.points.capacity();
+            self.raw.reserve(sparse);
+            self.tangents.reserve(sparse);
+            let pieces = room(self.max_px, POINTS_PER_PX) + SMOOTH_SLACK;
+            self.points
+                .reserve(pieces.saturating_sub(self.points.len()));
+        }
+        self
+    }
+
+    /// The widest, in px, the plot draws.
+    #[must_use]
+    pub const fn max_px(&self) -> f32 {
+        self.max_px
+    }
+
+    /// What it holds: the points, their base and their revision.
+    #[must_use]
+    pub fn points(&self) -> Points<'_> {
+        Points {
+            points: &self.points,
+            base: self.base,
+            revision: self.revision,
+        }
+    }
+
+    /// Its counters.
+    #[must_use]
+    pub const fn stats(&self) -> WindowStats {
+        self.stats
+    }
+
+    pub(crate) fn fill(&mut self, series: &Series, map: &PlotMap) -> Points<'_> {
+        let Some(scale) = Scale::of(map) else {
+            // Draws nothing: keep the points unless the base moved.
+            if self.base == map.base {
+                self.stats.kept += 1;
+            } else {
+                self.points.clear();
+                self.base = map.base;
+                self.revision = Revision::next();
+                self.held = None;
+            }
+            return self.points();
+        };
+        let (start, end) = (map.x.start, map.x.end);
+        let span = end - start;
+        let cover = [span.mul_add(-MARGIN, start), span.mul_add(MARGIN, end)];
+        let extent = series.x_range();
+        let fits = series.len() <= count((POINTS_PER_PX * f64::from(self.max_px)).floor());
+        // A smooth line is cut by the px, so it goes whole only while the
+        // whole series lies in the cover: its pieces then stay in the room.
+        let whole = fits
+            && (!self.smooth
+                || extent
+                    .as_ref()
+                    .is_none_or(|x| cover[0] <= x.start && x.end <= cover[1]));
+        let smooth_whole = whole
+            && self.smooth
+            && extent
+                .as_ref()
+                .is_some_and(|x| sparse(series.len(), x.end - x.start, scale.px_per_unit[0]));
+        if let Some(held) = self.held
+            && held.stamp == series.stamp()
+            && held.base == map.base
+            && match held.thinned {
+                None => whole && held.smoothed == smooth_whole.then_some(scale.rounded),
+                Some((k, kept)) => {
+                    !whole
+                        && k == scale.bucket
+                        && kept[0] <= start
+                        && end <= kept[1]
+                        && held.smoothed.is_none_or(|cut| cut == scale.rounded)
+                }
+            }
+        {
+            self.stats.kept += 1;
+            return self.points();
+        }
+
+        let reserved = self.points.capacity();
+        self.points.clear();
+        self.base = map.base;
+        let mut stats = WindowStats {
+            writes: self.stats.writes + 1,
+            kept: self.stats.kept,
+            whole,
+            ..WindowStats::default()
+        };
+        let mut emit = Emit {
+            out: &mut self.points,
+            base: map.base.map(f64::from),
+            prev_x: None,
+            gap: false,
+            last: None,
+        };
+        let thinned = if whole {
+            for (i, (&x, &y)) in series.xs().iter().zip(series.ys()).enumerate() {
+                emit.entry(i, x, y);
+            }
+            None
+        } else {
+            thin(series, &mut emit, cover, scale.bucket, &mut stats);
+            Some((scale.bucket, cover))
+        };
+        let smooth = if whole {
+            smooth_whole
+        } else {
+            self.smooth && self.sparse_written(scale.px_per_unit[0])
+        };
+        if smooth {
+            self.smooth_written(scale.rounded.map(|k| 2.0f64.powi(k)));
+        }
+        stats.smoothed = smooth;
+        warn_grew("series window", self.points.len(), reserved);
+        self.revision = Revision::next();
+        self.held = Some(Held {
+            stamp: series.stamp(),
+            base: map.base,
+            thinned,
+            smoothed: smooth.then_some(scale.rounded),
+        });
+        self.stats = stats;
+        self.points()
+    }
+
+    /// Whether the points written hold at most half a point a px.
+    fn sparse_written(&self, px_per_x: f64) -> bool {
+        match (self.points.first(), self.points.last()) {
+            (Some(a), Some(b)) => sparse(
+                self.points.len(),
+                f64::from(b[0]) - f64::from(a[0]),
+                px_per_x,
+            ),
+            _ => false,
+        }
+    }
+
+    /// Smooths the points written, cut for `px_per_unit` of x and y.
+    fn smooth_written(&mut self, px_per_unit: [f64; 2]) {
+        let reserved = self.raw.capacity();
+        self.raw.clear();
+        self.raw.extend_from_slice(&self.points);
+        warn_grew("series window (smooth)", self.raw.len(), reserved);
+        self.points.clear();
+        smooth::flatten(&self.raw, px_per_unit, &mut self.tangents, &mut self.points);
+    }
+}
+
+/// Whether `points` points over `extent` units of x, at `px_per_x`, hold
+/// at most half a point a px (and more than two, so a curve can bend).
+fn sparse(points: usize, extent: f64, px_per_x: f64) -> bool {
+    points > 2 && real(points) <= SMOOTH_MAX_PER_PX * extent * px_per_x
+}
+
+/// Thins the points with x in `cover` into buckets `2^bucket` wide from
+/// x = 0, keeping each bucket's lowest and highest in time order, one
+/// point beyond each side, and the newest.
+fn thin(
+    series: &Series,
+    emit: &mut Emit<'_>,
+    cover: [f64; 2],
+    bucket: i32,
+    stats: &mut WindowStats,
+) {
+    let (xs, ys) = (series.xs(), series.ys());
+    let width = 2.0f64.powi(bucket);
+    let lo = xs.partition_point(|&x| x < cover[0]);
+    let hi = xs.partition_point(|&x| x <= cover[1]);
+    if let Some(before) = lo.checked_sub(1) {
+        emit.entry(before, xs[before], ys[before]);
+    }
+    let mut s = lo;
+    while s < hi {
+        let e = gallop(xs, s, hi, ((xs[s] / width).floor() + 1.0) * width);
+        stats.buckets += 1;
+        if e - s <= 2 {
+            // Sparse: both points, and the gap a missing one leaves.
+            for i in s..e {
+                emit.entry(i, xs[i], ys[i]);
+            }
+        } else {
+            match series.extremes(s, e, &mut stats.reads) {
+                [NONE, _] | [_, NONE] => emit.missing(),
+                [a, b] => {
+                    let (first, then) = (a.min(b) as usize, a.max(b) as usize);
+                    emit.value(first, xs[first], ys[first]);
+                    if then != first {
+                        emit.value(then, xs[then], ys[then]);
+                    }
+                }
+            }
+        }
+        s = e;
+    }
+    if let Some(newest) = xs.len().checked_sub(1)
+        && (lo..hi).contains(&newest)
+        && emit.last != Some(newest)
+    {
+        emit.entry(newest, xs[newest], ys[newest]);
+    }
+    if hi < xs.len() {
+        emit.entry(hi, xs[hi], ys[hi]);
+    }
+}
+
+/// The first index after `s` and up to `hi` whose x reaches `end`, found
+/// by doubling steps from `s`: a bucket of `b` points costs about
+/// `2 log2 b` reads of x. Always past `s`, so a bucket narrower than x's
+/// precision still moves on.
+fn gallop(xs: &[f64], s: usize, hi: usize, end: f64) -> usize {
+    let (mut below, mut step) = (s, 1);
+    let mut probe = s + 1;
+    while probe < hi && xs[probe] < end {
+        below = probe;
+        step *= 2;
+        probe = s + step;
+    }
+    let top = probe.min(hi);
+    below + 1 + xs[below + 1..top].partition_point(|&x| x < end)
+}
+
+/// Writes points less the base, merging missing values into gap markers.
+struct Emit<'a> {
+    out: &'a mut Vec<[f32; 2]>,
+    base: [f64; 2],
+    /// The last value's x.
+    prev_x: Option<f64>,
+    /// A missing value since the last value.
+    gap: bool,
+    /// The last value's index.
+    last: Option<usize>,
+}
+
+impl Emit<'_> {
+    fn entry(&mut self, i: usize, x: f64, y: f64) {
+        if y.is_nan() {
+            self.missing();
+        } else {
+            self.value(i, x, y);
+        }
+    }
+
+    /// A missing value: a gap, unless no value came before it.
+    fn missing(&mut self) {
+        self.gap |= self.prev_x.is_some();
+    }
+
+    /// A value, after one gap marker at the gap's middle when values went
+    /// missing since the last one.
+    fn value(&mut self, i: usize, x: f64, y: f64) {
+        if self.gap
+            && let Some(prev) = self.prev_x
+        {
+            let middle = (x - prev).mul_add(0.5, prev);
+            self.out.push([narrow(middle - self.base[0]), f32::NAN]);
+        }
+        self.gap = false;
+        self.out
+            .push([narrow(x - self.base[0]), narrow(y - self.base[1])]);
+        self.prev_x = Some(x);
+        self.last = Some(i);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn powers_of_two_bracket_exactly() {
+        assert_eq!(floor_log2(1.0), 0);
+        assert_eq!(floor_log2(0.75), -1);
+        assert_eq!(floor_log2(500.0), 8);
+        assert_eq!(floor_log2(512.0), 9);
+        assert_eq!(ceil_log2(512.0), 9);
+        assert_eq!(ceil_log2(513.0), 10);
+        assert_eq!(floor_log2(f64::MIN_POSITIVE / 8.0), -1022);
+        assert_eq!(ceil_log2(1e308), 1023);
+    }
+
+    #[test]
+    fn a_gallop_finds_a_buckets_end_and_always_moves_on() {
+        let xs: Vec<f64> = (0..100).map(f64::from).collect();
+        for s in [0, 3, 50, 98] {
+            for end in [0.0, 1.0, 37.5, 64.0, 99.0, 1e9] {
+                let want = xs.partition_point(|&x| x < end).max(s + 1);
+                assert_eq!(gallop(&xs, s, 100, end), want.min(100), "{s} {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_room_holds_the_view_and_its_margins_at_four_a_px() {
+        assert_eq!(room(2_000.0, POINTS_PER_PX), 12_008);
+        assert_eq!(room(0.0, POINTS_PER_PX), ROOM_SLACK);
+    }
+}

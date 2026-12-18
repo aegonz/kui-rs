@@ -109,7 +109,7 @@ impl CatLabel {
 
 /// Warns, in a debug build, that `what` grew past the capacity reserved for
 /// it: that write allocated, where one inside the capacity does not.
-fn warn_grew(what: &str, needed: usize, reserved: usize) {
+pub(crate) fn warn_grew(what: &str, needed: usize, reserved: usize) {
     if cfg!(debug_assertions) && needed > reserved {
         tracing::warn!(
             container = what,
