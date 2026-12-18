@@ -1102,7 +1102,13 @@ impl<Src, OnChg, OnSub, OnBlur> TextField<Src, OnChg, OnSub, OnBlur> {
     /// ```
     #[must_use]
     pub const fn bare(mut self, insets: EdgeInsets) -> Self {
-        self.bare = Some(insets);
+        // Non-negative, as the bay's insets are (a NaN reads as 0).
+        self.bare = Some(EdgeInsets {
+            top: insets.top.max(0.0),
+            right: insets.right.max(0.0),
+            bottom: insets.bottom.max(0.0),
+            left: insets.left.max(0.0),
+        });
         self
     }
 
@@ -1113,7 +1119,9 @@ impl<Src, OnChg, OnSub, OnBlur> TextField<Src, OnChg, OnSub, OnBlur> {
     /// wide as the box or wider starts at the left edge and scrolls to keep
     /// the caret in view, whatever the alignment, as a Mac field does. The
     /// text is placed on whole device pixels, as a label anchored at the
-    /// same point by the same alignment is.
+    /// same point by the same alignment is. A placeholder is anchored by
+    /// the alignment even when it is wider than the box, as a label is, so
+    /// a long one is cut at its start or at both ends.
     #[must_use]
     pub const fn align(mut self, align: Align) -> Self {
         self.align = align;
@@ -1167,13 +1175,23 @@ impl<Src, OnChg, OnSub, OnBlur> TextField<Src, OnChg, OnSub, OnBlur> {
 
     /// Fire `on_blur` each time the field loses the focus, whatever moved
     /// it: a click elsewhere, Tab, the program's [`Lease::focus`], an entry
-    /// field's Enter or Escape, or the field hiding or turning disabled
-    /// while it has the focus. It fires once per loss, after the field has
-    /// settled its own state (an entry field has put its text back, or kept
-    /// its commit), so the action reads the text the field keeps. It does
-    /// not fire while the window only stops being the key window (the
-    /// focus stays), nor when the field unmounts with the focus (no focus
+    /// field's Enter or Escape, or the field hiding while it has the focus.
+    /// It fires once per loss, after the field has settled its own state
+    /// (an entry field has put its text back, or kept its commit), so the
+    /// action reads the text the field keeps. It does not fire while the
+    /// window only stops being the key window (the focus stays), when the
+    /// field turns disabled (it keeps the focus, so nothing fires until the
+    /// focus moves), nor when the field unmounts with the focus (no focus
     /// event reaches a gone node).
+    ///
+    /// The field fires the action of its latest build at the moment the
+    /// focus leaves, so an action that carries an edit's number names the
+    /// edit the field was last built for. A focus moved from outside a
+    /// handler leaves at the next input's dispatch or at the hover re-test
+    /// after a frame, so a build may come between the program's move and
+    /// the blur: a holder that ends one edit and begins the next in the
+    /// same field, with the focus about to leave, must not rely on the
+    /// number alone.
     ///
     /// The action runs inside the focus change, so it cannot move the focus
     /// (a focus event's lease asks nothing): it is for reading and writing
@@ -2955,6 +2973,34 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shift lands on whole device pixels, rounded half up as an
+    /// aligned label is; it is 0 at the start, for a text as wide as the
+    /// box or wider, and for a box or a scale that is not a number.
+    #[test]
+    fn align_shift_rounds_to_whole_device_pixels() {
+        // Room 59.75 points: 119.5 pixels at 2x.
+        assert_eq!(align_shift(Align::Max, 100.0, 40.25, 2.0), 60.0);
+        assert_eq!(align_shift(Align::Center, 100.0, 40.25, 2.0), 30.0);
+        assert_eq!(align_shift(Align::Center, 100.0, 40.25, 1.0), 30.0);
+        assert_eq!(align_shift(Align::Max, 100.0, 40.25, 1.0), 60.0);
+        assert_eq!(align_shift(Align::Max, 100.0, 99.6, 1.0), 0.0);
+        assert_eq!(align_shift(Align::Max, 100.0, 99.4, 1.0), 1.0);
+        assert_eq!(align_shift(Align::Min, 100.0, 40.25, 2.0), 0.0);
+        for (inner_w, text_w, scale) in [
+            (100.0, 100.0, 2.0),
+            (100.0, 140.0, 2.0),
+            (f32::NAN, 40.0, 2.0),
+            (100.0, f32::NAN, 2.0),
+            (100.0, 40.0, 0.0),
+            (100.0, 40.0, f32::NAN),
+        ] {
+            for align in [Align::Center, Align::Max] {
+                let shift = align_shift(align, inner_w, text_w, scale);
+                assert_eq!(shift, 0.0, "{align:?} {inner_w} {text_w} {scale}");
+            }
+        }
+    }
 
     #[test]
     fn keep_caret_visible_clamps_and_scrolls_minimally() {

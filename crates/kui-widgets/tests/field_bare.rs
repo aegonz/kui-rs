@@ -110,6 +110,11 @@ kui_core::state! {
         open: Local<Option<u32>>,
         /// Each edit the editor's blur committed.
         commits: Local<Vec<u32>>,
+        /// Bare, right-aligned, empty, with a placeholder.
+        hint: FieldState,
+        /// Themed, tells its blurs, shown while `shown` holds.
+        gone: FieldState,
+        shown: Local<bool>,
     }
 }
 
@@ -123,7 +128,9 @@ const ENTRY: usize = 5;
 const SECRET: usize = 6;
 const QUIET: usize = 7;
 const EDITOR: usize = 8;
-const FIELDS: usize = 9;
+const HINT: usize = 9;
+const GONE: usize = 10;
+const FIELDS: usize = 11;
 
 fn blurred(cx: &mut ActionCx<'_>, sheet: StateId<Sheet>, which: &'static str, (): ()) {
     let _ = cx.update(sheet, |state, marks| {
@@ -211,6 +218,20 @@ impl Component for SheetScreen {
                     .bare(CELL)
                     .on_blur(Action::new(sheet, began, commit_open)),
             );
+            ui.add(
+                TextField::of(Sheet::hint(sheet), style)
+                    .width(WIDTH)
+                    .bare(CELL)
+                    .align(Align::Max)
+                    .placeholder("1234"),
+            );
+            if *ui.read(&ui.state(sheet).shown) {
+                ui.add(
+                    TextField::of(Sheet::gone(sheet), style)
+                        .width(WIDTH)
+                        .on_blur(told("gone")),
+                );
+            }
         });
     }
 }
@@ -232,12 +253,17 @@ fn now() -> Stamp {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_scale(1.0)
+    }
+
+    /// The rig in a window at `scale`.
+    fn with_scale(scale: f32) -> Self {
         let mut declared = DeclaredStyles::new();
         let line = TextStyle::default().font_size(13.0).max_lines(1);
         let style = declared.declare(&line.overflow(TextOverflow::Visible));
         let cfg = Config::default().with_text(TextConfig::new(library(), declared));
         let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
-        unrooted.set_viewport(400, 600, 1.0);
+        unrooted.set_viewport(400, 600, scale);
         let (themes, wide, sheet) = {
             let mut lease = unrooted.lease();
             let themes = THEME.install(&mut lease);
@@ -256,6 +282,9 @@ impl Rig {
                 began: cx.local(0),
                 open: cx.local(None),
                 commits: cx.local(Vec::new()),
+                hint: FieldState::new(cx),
+                gone: FieldState::new(cx),
+                shown: cx.local(true),
             });
             (themes, wide, sheet)
         };
@@ -290,7 +319,8 @@ impl Rig {
                 rig.fields[CENTER],
                 rig.fields[TALL_AT],
                 rig.fields[SECRET],
-                rig.fields[QUIET]
+                rig.fields[QUIET],
+                rig.fields[HINT]
             ]
         );
         rig
@@ -577,6 +607,14 @@ fn an_entry_fields_blur_reads_the_text_it_keeps() {
     rig.tap(NamedKey::Enter);
     assert_eq!(rig.focused(), None, "the commit cleared the focus");
     assert_eq!(rig.blurs()[1..], [blur("entry", "pan")]);
+
+    // Escape puts the text back, then lets the focus go: the blur reads
+    // the text kept.
+    rig.focus(Some(ENTRY));
+    rig.type_str("pot");
+    rig.tap(NamedKey::Escape);
+    assert_eq!(rig.focused(), None, "Escape cleared the focus");
+    assert_eq!(rig.blurs()[2..], [blur("entry", "pan")]);
 }
 
 /// A bare field draws its caret and its selection only: no bay, no ring.
@@ -712,6 +750,25 @@ fn alignment_places_the_text_its_caret_and_its_clicks() {
         "the caret before the text: {:?} against {right}",
         quads[0].rect
     );
+    // The selection goes with the text: it starts at the first glyph.
+    rig.set(CELL_AT, |value| {
+        let _ = value.apply(Edit::SelectAll);
+    });
+    let (quads, _) = rig.drawn(CELL_AT);
+    assert_eq!(quads.len(), 2, "the selection and the caret");
+    assert!(
+        (quads[0].rect[0] - right).abs() <= 1.0,
+        "the selection's start: {:?} against {right}",
+        quads[0].rect
+    );
+
+    // An empty right-aligned field's placeholder ends at the inner right
+    // edge, as the same text would.
+    let hint = rig.first_glyph_x(HINT);
+    assert!(
+        (hint - right).abs() <= 1.0,
+        "the placeholder at the right: {hint} against {right}"
+    );
 
     // Wider than the field: from the left edge, scrolled to the caret, as
     // the left-aligned field.
@@ -797,4 +854,116 @@ fn a_hover_paints_nothing_in_a_bare_field() {
     };
     assert_eq!(painted(LEFT), 0, "the bare field");
     assert!(painted(PLAIN) > 0, "the themed field");
+}
+
+/// A bare field clips its text to its own insets, not the bay's: the
+/// scroll row it writes holds its box less those insets.
+#[test]
+fn a_bare_field_clips_to_its_own_insets() {
+    let mut rig = Rig::new();
+    rig.delta.reset();
+    let _ = rig.phases.frame(true, &mut rig.delta);
+    for (field, insets) in [(CELL_AT, CELL), (TALL_AT, TALL)] {
+        let [x0, y0, x1, y1] = rig.bounds(field);
+        let row = rig
+            .phases
+            .nodes()
+            .node(rig.fields[field])
+            .expect("mounted")
+            .rows()
+            .get(0)
+            .expect("the scroll row");
+        let written = rig
+            .delta
+            .rows()
+            .iter()
+            .find(|write| write.id == row)
+            .expect("written on a full pass")
+            .row;
+        let want = [
+            insets.left,
+            insets.top,
+            x1 - x0 - insets.right,
+            y1 - y0 - insets.bottom,
+        ];
+        for (got, want) in written.params.iter().zip(want) {
+            assert!(
+                (got - want).abs() <= 0.5,
+                "field {field}: {:?} against {want:?}",
+                written.params
+            );
+        }
+    }
+}
+
+/// At 2x a text narrower than the field still lands on whole device
+/// pixels, half and all the room along.
+#[test]
+fn alignment_lands_on_whole_device_pixels_at_2x() {
+    let mut rig = Rig::with_scale(2.0);
+    // The right-aligned cell with the left and centred fields' text.
+    rig.set(CELL_AT, |value| {
+        let _ = value.set_text("1234");
+    });
+    let left = rig.first_glyph_x(LEFT);
+    let center = rig.first_glyph_x(CENTER);
+    let right = rig.first_glyph_x(CELL_AT);
+    assert!(
+        center > left + 10.0 && right > center + 10.0,
+        "{left} {center} {right}"
+    );
+    for x in [center, right] {
+        let pixels = (x - left) * 2.0;
+        assert_eq!(
+            pixels.fract(),
+            0.0,
+            "{x} against {left}: whole pixels at 2x"
+        );
+    }
+    assert!(
+        (right - left - 2.0 * (center - left)).abs() <= 1.0,
+        "centred halfway: {left} {center} {right}"
+    );
+}
+
+/// A field that unmounts with the focus fires no blur: no focus event
+/// reaches a gone node. Moved away while mounted, it does (positive
+/// control).
+#[test]
+fn an_unmounted_field_fires_no_blur() {
+    let mut rig = Rig::new();
+    rig.focus(Some(GONE));
+    rig.focus(Some(QUIET));
+    assert_eq!(rig.blurs(), [blur("gone", "kettle")]);
+    rig.focus(Some(GONE));
+    let sheet = rig.sheet;
+    let _ = rig
+        .phases
+        .lease()
+        .update(sheet, |state, marks| state.shown.set(marks, false));
+    rig.send(&[]);
+    rig.send(&[]);
+    assert_eq!(rig.blurs(), [blur("gone", "kettle")], "no second blur");
+}
+
+/// Bare insets are never negative: a negative side, or one that is not a
+/// number, reads as 0.
+#[test]
+fn bare_insets_are_never_negative() {
+    let rig = Rig::new();
+    let style = DeclaredStyles::new().declare(&TextStyle::default());
+    let insets = EdgeInsets {
+        top: -3.0,
+        right: f32::NAN,
+        bottom: 2.0,
+        left: -0.5,
+    };
+    let field = TextField::of(Sheet::cell(rig.sheet), style).bare(insets);
+    let kept = EdgeInsets {
+        top: 0.0,
+        right: 0.0,
+        bottom: 2.0,
+        left: 0.0,
+    };
+    assert_eq!(field.bare, Some(kept));
 }
