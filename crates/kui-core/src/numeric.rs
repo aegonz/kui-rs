@@ -1745,7 +1745,16 @@ mod tests {
     /// The reference for a wide decimal: std's digits of `|raw|`, the point
     /// put in by hand and the integer part grouped by hand.
     fn wide_reference(raw: i128, scale: u8, grouped: bool) -> String {
-        let digits = raw.unsigned_abs().to_string();
+        let sign = if raw < 0 { "-" } else { "" };
+        format!(
+            "{sign}{}",
+            magnitude_reference(raw.unsigned_abs(), scale, grouped)
+        )
+    }
+
+    /// [`wide_reference`] of a magnitude, with no sign.
+    fn magnitude_reference(magnitude: u128, scale: u8, grouped: bool) -> String {
+        let digits = magnitude.to_string();
         let scale = usize::from(scale);
         let digits = format!("{digits:0>width$}", width = scale + 1);
         let (int, frac) = digits.split_at(digits.len() - scale);
@@ -1756,11 +1765,10 @@ mod tests {
             }
             int_out.push(c);
         }
-        let sign = if raw < 0 { "-" } else { "" };
         if frac.is_empty() {
-            format!("{sign}{int_out}")
+            int_out
         } else {
-            format!("{sign}{int_out}.{frac}")
+            format!("{int_out}.{frac}")
         }
     }
 
@@ -1904,10 +1912,20 @@ mod tests {
                 for grouped in [false, true] {
                     for percent in [false, true] {
                         let out = format_scaled_u128(u128::MAX, decimals, sign, grouped, percent);
-                        assert!(
-                            out.as_str() == "--" || !out.is_empty(),
-                            "{decimals} {grouped} {percent}"
-                        );
+                        let mark = match sign {
+                            Sign::None => "",
+                            Sign::Minus => "-",
+                            Sign::Plus => "+",
+                        };
+                        let figure = magnitude_reference(u128::MAX, decimals, grouped);
+                        let pct = if percent { "%" } else { "" };
+                        let whole = format!("{mark}{figure}{pct}");
+                        let want = if whole.len() > MAX_NUM_BYTES {
+                            "--"
+                        } else {
+                            whole.as_str()
+                        };
+                        assert_eq!(out.as_str(), want, "{decimals} {grouped} {percent}");
                         assert!(out.len() <= MAX_NUM_BYTES);
                     }
                 }

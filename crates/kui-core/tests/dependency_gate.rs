@@ -56,9 +56,11 @@
 //!   neither do the core or the host.
 //! - **The window proofs** (`kui-proofs`, F-397): an unpublishable
 //!   workspace crate with normal dependencies only (zero dev-dependencies)
-//!   that builds on-screen window proofs (`theme_switch`) against
-//!   `kui-app/metrics` and `kui-widgets` without enabling `kui-core/mutants`
-//!   or any `testing` feature, and reaches neither `kui` nor any benchmark
+//!   that builds on-screen window proofs (`theme_switch`, the table
+//!   gallery) against `kui-app/metrics`, `kui-widgets`, `kui-table` and
+//!   `kui-data` without enabling `kui-core/mutants` or any `testing`
+//!   feature (the app's, the renderer's, the host's, the table's, the data
+//!   layer's or the widgets'), and reaches neither `kui` nor any benchmark
 //!   or oracle crate. No other crate depends on it.
 //! - **The leaf crates** (ADR-049 decision 1): `kui-types`, `kui-records`
 //!   and `kui-text` are shared by the core, the renderer and the host, so
@@ -1688,10 +1690,12 @@ fn the_app_reaches_widgets_as_a_dev_dependency_only() {
 }
 
 /// `kui-proofs` (F-397) is an unpublishable leaf proof package with normal
-/// dependencies only: it reaches `kui-app` and `kui-widgets` (not `kui`,
-/// `kui-oracle`, `kui-reference`, or `kui-render-bench`), nothing in the
-/// workspace depends on it, and its resolved feature graph activates
-/// `kui-app/metrics` without `kui-core/mutants` or any `testing` feature.
+/// dependencies only: it reaches `kui-app`, `kui-widgets`, `kui-table` and
+/// `kui-data` (not `kui`, `kui-oracle`, `kui-reference`, or
+/// `kui-render-bench`), nothing in the workspace depends on it, and its
+/// resolved feature graph activates `kui-app/metrics` without
+/// `kui-core/mutants` or any `testing` feature, the table's, the data
+/// layer's and the widgets' among them.
 #[test]
 fn kui_proofs_builds_without_testing_or_mutants_and_reaches_no_facade() {
     let graph = graph();
@@ -1700,8 +1704,11 @@ fn kui_proofs_builds_without_testing_or_mutants_and_reaches_no_facade() {
     assert!(
         reached_names.contains("kui-app")
             && reached_names.contains("kui-widgets")
-            && reached_names.contains("kui-theme-rubber"),
-        "control: kui-proofs must reach kui-app, kui-widgets, and kui-theme-rubber: {reached_names:?}"
+            && reached_names.contains("kui-theme-rubber")
+            && reached_names.contains("kui-table")
+            && reached_names.contains("kui-data"),
+        "control: kui-proofs must reach kui-app, kui-widgets, kui-theme-rubber, kui-table and \
+         kui-data: {reached_names:?}"
     );
     for forbidden in ["kui", "kui-oracle", "kui-reference", "kui-render-bench"] {
         assert!(
@@ -1778,6 +1785,9 @@ fn kui_proofs_builds_without_testing_or_mutants_and_reaches_no_facade() {
         "kui-app feature \"testing\"",
         "kui-render feature \"testing\"",
         "kui-host feature \"testing\"",
+        "kui-table feature \"testing\"",
+        "kui-data feature \"testing\"",
+        "kui-widgets feature \"testing\"",
         "kui-tokio feature \"readings\"",
     ] {
         assert!(
