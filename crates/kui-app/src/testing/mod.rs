@@ -35,6 +35,8 @@ mod drawn;
 mod floors;
 mod harness;
 pub mod incremental;
+#[cfg(feature = "session")]
+pub mod session_load;
 
 pub use drawn::{Drawn, Last, Rec, Seg, Tapped, tap};
 pub use floors::ALLOC_WARM_UP;

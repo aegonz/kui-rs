@@ -92,10 +92,12 @@ pub(crate) const fn marker_at_exit(armed: bool, restored: bool, clean: bool) -> 
     }
 }
 
-#[cfg(all(feature = "session", any(test, feature = "testing")))]
-pub(crate) use run::SessionRun;
 #[cfg(all(feature = "session", test))]
-pub(crate) use run::{PlacementHost, WindowPlacement, placement_attributes};
+pub(crate) use run::placement_attributes;
+#[cfg(all(feature = "session", feature = "testing"))]
+pub(crate) use run::pull_apart;
+#[cfg(all(feature = "session", any(test, feature = "testing")))]
+pub(crate) use run::{PlacementHost, SessionRun, WindowPlacement};
 
 #[cfg(feature = "session")]
 #[cfg_attr(
@@ -107,6 +109,8 @@ pub(crate) use run::{PlacementHost, WindowPlacement, placement_attributes};
 )]
 mod run {
     use std::path::Path;
+    #[cfg(any(test, feature = "testing"))]
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -232,6 +236,7 @@ mod run {
         remembered: Arc<Mutex<RememberHandOff>>,
         role: String,
         epoch: u32,
+        #[cfg(any(test, feature = "testing"))] pulls: Arc<AtomicU64>,
     ) -> Pull<SessionFile> {
         // This run's number, read at the first hand-over: the last run's,
         // plus one. The values the window was handed came from that file.
@@ -243,6 +248,8 @@ mod run {
         // the store's), so it never waits.
         let batch = Mutex::new(RememberBatch::default());
         Box::new(move |file: &mut SessionFile| {
+            #[cfg(any(test, feature = "testing"))]
+            pulls.fetch_add(1, Ordering::Relaxed);
             #[cfg(test)]
             super::tests::step(&role, super::tests::Step::Pull);
             {
@@ -329,6 +336,24 @@ mod run {
                 crate::probe::qos(),
             );
         })
+    }
+
+    /// The save thread's pull of a session that saves `options`'s role, on
+    /// `remembered`, apart from any store: the pull load's
+    /// (`testing::session_load`), which calls it on its own thread with no
+    /// save around it. Its placement slot stays empty.
+    #[cfg(feature = "testing")]
+    pub(crate) fn pull_apart(
+        remembered: Arc<Mutex<RememberHandOff>>,
+        options: &SessionOptions,
+    ) -> Pull<SessionFile> {
+        pull(
+            Arc::new(Mutex::new(Slot::default())),
+            remembered,
+            options.role.clone(),
+            options.epoch,
+            Arc::default(),
+        )
     }
 
     /// Where a restored window opens: its content rectangle in points, y
@@ -529,6 +554,10 @@ mod run {
         /// capture under way.
         #[cfg(feature = "probe-placement")]
         laps: crate::probe::Laps,
+        /// The pulls the store ran, one at the start of each save
+        /// ([`Self::pulls`]).
+        #[cfg(any(test, feature = "testing"))]
+        pulls: Arc<AtomicU64>,
     }
 
     impl std::fmt::Debug for SessionRun {
@@ -573,11 +602,15 @@ mod run {
             let started = Instant::now();
             let slot = Arc::new(Mutex::new(Slot::default()));
             let remembered = Arc::new(Mutex::new(RememberHandOff::default()));
+            #[cfg(any(test, feature = "testing"))]
+            let pulls = Arc::new(AtomicU64::new(0));
             let pull = pull(
                 Arc::clone(&slot),
                 Arc::clone(&remembered),
                 options.role.clone(),
                 options.epoch,
+                #[cfg(any(test, feature = "testing"))]
+                Arc::clone(&pulls),
             );
             match kui_session::open_with_pull(dir, STORE, pull) {
                 Ok(session) => {
@@ -619,6 +652,8 @@ mod run {
                         exit_marker: None,
                         #[cfg(feature = "probe-placement")]
                         laps: crate::probe::Laps::start(),
+                        #[cfg(any(test, feature = "testing"))]
+                        pulls,
                     };
                     (Some(run), last_launch)
                 }
@@ -645,6 +680,14 @@ mod run {
         #[cfg(any(test, feature = "testing"))]
         pub(crate) fn flush_within(&self, within: Duration) -> kui_persist::Flushed {
             self.session.store.flush(within)
+        }
+
+        /// The pulls the store has run so far: one at the start of each save
+        /// (tests, and the session rows' check that no save runs inside a
+        /// sample).
+        #[cfg(any(test, feature = "testing"))]
+        pub(crate) fn pulls(&self) -> u64 {
+            self.pulls.load(Ordering::Relaxed)
         }
 
         /// The session as the store holds it.

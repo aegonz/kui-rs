@@ -156,6 +156,13 @@ required-features = ["metrics"]
 name = "menu_titles"
 harness = false
 
+# The session's rows for `cargo perfcheck` (`app/session_write`,
+# `app/session_turn`, `app/session_pull`): a session on, as a facade app
+# keeps one by default.
+[[bench]]
+name = "session_alloc"
+harness = false
+
 # A self-driving window proof: it reads the window's counts.
 [[example]]
 name = "covered_feed"

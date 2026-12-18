@@ -521,6 +521,19 @@ pub struct Harness {
     disk: Option<SessionRun>,
 }
 
+/// Where a harness window hands its remembered values over.
+enum Hands {
+    /// To the harness's own hand-off ([`Harness::session_snapshot`]).
+    Harness,
+    /// To a session on disk (`Harness::with_session`).
+    #[cfg(feature = "session")]
+    Disk(RememberShare),
+    /// To no one, as a runner's window whose session is off
+    /// (`Harness::with_session_off`).
+    #[cfg(feature = "session")]
+    Nowhere,
+}
+
 /// Where a harness window hands its remembered values: to `disk`, a
 /// session on disk (`Harness::with_session`), when given, else to the
 /// harness's own hand-off, `remembered` ([`Harness::session_snapshot`]).
@@ -582,7 +595,15 @@ impl Harness {
         root: impl Body,
         attach: impl FnOnce(CoreWindow) -> CoreWindow,
     ) -> Self {
-        Self::make_attached(env, config, move |_| root, None, attach, Vec::new(), None)
+        Self::make_attached(
+            env,
+            config,
+            move |_| root,
+            None,
+            attach,
+            Vec::new(),
+            Hands::Harness,
+        )
     }
 
     /// [`Self::with_config`], building the root body through `root` with a
@@ -631,7 +652,7 @@ impl Harness {
             None,
             |core| core,
             events.into_iter().collect(),
-            None,
+            Hands::Harness,
         )
     }
 
@@ -772,7 +793,7 @@ impl Harness {
             None,
             |core| core,
             Vec::new(),
-            share,
+            share.map_or(Hands::Harness, Hands::Disk),
         );
         harness.disk = disk;
         harness
@@ -832,13 +853,49 @@ impl Harness {
         root: impl FnOnce(&mut SetupCx<'_>) -> B,
         tap: Option<Box<Tap>>,
     ) -> Self {
-        Self::make_attached(env, config, root, tap, |core| core, Vec::new(), None)
+        Self::make_attached(
+            env,
+            config,
+            root,
+            tap,
+            |core| core,
+            Vec::new(),
+            Hands::Harness,
+        )
+    }
+
+    /// [`Self::with_options`] for a window whose session is off, as a
+    /// runner makes it: it hands its remembered values over to no one, so
+    /// [`Self::session_snapshot`] holds none and [`Self::session_marks`]
+    /// stays 0. The session rows' control (`testing::session_load`).
+    #[cfg(feature = "session")]
+    pub(crate) fn with_session_off<B: Body>(
+        env: Env,
+        options: WindowOptions,
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
+    ) -> Self {
+        Self::make_attached(
+            env.for_options(&options),
+            options.config,
+            root,
+            None,
+            |core| core,
+            Vec::new(),
+            Hands::Nowhere,
+        )
+    }
+
+    /// The harness's own hand-off: the window's, unless it hands its values
+    /// to a session on disk ([`Self::with_session`]) or to no one. The pull
+    /// load drains it (`testing::session_load`).
+    #[cfg(feature = "session")]
+    pub(crate) fn hand_off(&self) -> Arc<Mutex<RememberHandOff>> {
+        Arc::clone(&self.remembered)
     }
 
     /// The window, its `launch` events sent after its setup and before its
     /// first frame ([`Self::with_launch_events`]), handing its remembered
-    /// values to `disk`, a session on disk, when given
-    /// ([`Self::with_session`]).
+    /// values over where `hands` says.
     fn make_attached<B: Body>(
         env: Env,
         config: Config,
@@ -846,7 +903,7 @@ impl Harness {
         tap: Option<Box<Tap>>,
         attach: impl FnOnce(CoreWindow) -> CoreWindow,
         launch: Vec<AppEvent>,
-        disk: Option<RememberShare>,
+        hands: Hands,
     ) -> Self {
         let drawing = env.pixels.then(|| {
             let mut renderer = crate::renderer_config(&config, super::window_config());
@@ -867,7 +924,13 @@ impl Harness {
         let host = Arc::new(FakeHost::new());
         let remembered = Arc::new(Mutex::new(RememberHandOff::default()));
         let remember_marks = Arc::new(AtomicU32::new(0));
-        let share = remember_share(&remembered, &remember_marks, disk);
+        let share = match hands {
+            Hands::Harness => Some(remember_share(&remembered, &remember_marks, None)),
+            #[cfg(feature = "session")]
+            Hands::Disk(disk) => Some(remember_share(&remembered, &remember_marks, Some(disk))),
+            #[cfg(feature = "session")]
+            Hands::Nowhere => None,
+        };
         let (host_calls, _wakes) = HostCallCell::counting_routed(
             kui_host::window::WindowId::next(),
             Arc::clone(&host) as Arc<dyn JobRoute>,
@@ -889,8 +952,10 @@ impl Harness {
                 drawing,
             )
             .with_max_drawable_px(env.max_drawable_px)
-            .with_host_calls(Arc::clone(&host_calls))
-            .with_remembered(share);
+            .with_host_calls(Arc::clone(&host_calls));
+            if let Some(share) = share {
+                core = core.with_remembered(share);
+            }
             if let Some(bg) = env.background {
                 core = core.with_background(bg);
             }
@@ -1589,6 +1654,23 @@ impl Harness {
     /// step that changed any, none for a step that changed none.
     pub fn session_marks(&self) -> u32 {
         self.remember_marks.load(Ordering::Relaxed)
+    }
+
+    /// Save the session on disk ([`Self::with_session`]) now, within two
+    /// minutes, as [`Self::end_run`] does, and go on with the run: the
+    /// session rows call it between their samples, so no save runs inside
+    /// one. `None` with no session on disk.
+    #[cfg(feature = "session")]
+    pub fn session_flush(&self) -> Option<kui_persist::Flushed> {
+        (self.disk.as_ref()).map(|disk| disk.flush_within(Duration::from_mins(2)))
+    }
+
+    /// The saves the session on disk ([`Self::with_session`]) has started
+    /// so far: its store's pulls, one at the start of each. 0 with no
+    /// session on disk.
+    #[cfg(feature = "session")]
+    pub fn session_saves(&self) -> u64 {
+        self.disk.as_ref().map_or(0, SessionRun::pulls)
     }
 
     /// Resize the window to `(width_px, height_px)` device pixels at the
