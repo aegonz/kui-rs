@@ -1318,6 +1318,14 @@ struct PaletteFadeHeader {
     curve: Curve,
 }
 
+/// The palette slots a theme's blocks use, from slot 0.
+///
+/// kui-widgets' `APP_SLOTS`, the first an app's own colours take, equals
+/// it. Palette fades reserve this many slots when they first start, so a
+/// fade of a theme block never grows their mirror; a fade above it (an
+/// app's slot) does once.
+pub const PALETTE_FADE_SLOTS: u16 = 1_024;
+
 /// Cold, lazily-allocated slot-indexed palette cross-fade table owned inside
 /// [`AnimTable`].
 ///
@@ -1333,10 +1341,13 @@ struct PaletteFades {
 }
 
 impl PaletteFades {
-    /// Pre-reserved header capacity covering all 33 theme blocks plus splits.
-    const INITIAL_HEADERS: usize = 40;
-    /// Pre-reserved slot mirror matching `APP_SLOTS` (512 slots = 8 KiB/vec).
-    const INITIAL_SLOTS: usize = 512;
+    /// Pre-reserved headers: a theme fade starts at most three ambient
+    /// blocks (chrome, accent and its catalogs' colours) and one per fixed
+    /// block, 53 at most below [`PALETTE_FADE_SLOTS`], with room for splits.
+    const INITIAL_HEADERS: usize = 64;
+    /// Pre-reserved slot mirror: every theme slot (1,024 slots = 16 KiB per
+    /// `Vec`).
+    const INITIAL_SLOTS: usize = PALETTE_FADE_SLOTS as usize;
 
     fn new() -> Self {
         Self {

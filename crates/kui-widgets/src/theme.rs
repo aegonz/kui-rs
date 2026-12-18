@@ -183,12 +183,21 @@ pub const ACCENT_TOKENS: usize = Token::Clear as usize - CHROME_TOKENS;
 
 /// The first palette slot an app's own colours may use.
 ///
-/// Slot 0, the theme's two ambient blocks and its fixed blocks
-/// ([`crate::Themes::fixed_chrome`]) fit below it: room for four fixed
-/// chrome blocks or many more accent ones.
-pub const APP_SLOTS: u16 = 512;
+/// Slot 0, the theme's two ambient blocks, room kept for its catalogs'
+/// colours (256) and its fixed blocks ([`crate::Themes::fixed_chrome`])
+/// fit below it: with no catalog colours, room for nine fixed chrome
+/// blocks or 53 accent ones. The palette fade mirror reserves as many
+/// slots ([`kui_core::anim::PALETTE_FADE_SLOTS`]), so a theme's fade never
+/// grows it.
+pub const APP_SLOTS: u16 = 1_024;
 
 const _: () = assert!(1 + CHROME_TOKENS + ACCENT_TOKENS <= APP_SLOTS as usize);
+const _: () = assert!(APP_SLOTS == kui_core::anim::PALETTE_FADE_SLOTS);
+
+/// The most catalog colours a window's palette will hold, right after its
+/// ambient accent block and before its fixed blocks: room kept for them
+/// below [`APP_SLOTS`].
+pub(crate) const EXTENSION_SLOTS: u16 = 256;
 
 /// The tokens that are translucent, in either block; every other token
 /// is opaque.
@@ -687,7 +696,10 @@ impl AccentBlock {
 /// The first slot after the ambient blocks: where fixed blocks go.
 pub(crate) const FIXED_SLOTS: u16 = AccentBlock::AMBIENT.0 + ACCENT_TOKENS as u16;
 
-const _: () = assert!(FIXED_SLOTS as usize + 4 * CHROME_TOKENS <= APP_SLOTS as usize);
+// Four fixed chrome blocks still fit beside a full extension.
+const _: () = assert!(
+    FIXED_SLOTS as usize + EXTENSION_SLOTS as usize + 4 * CHROME_TOKENS <= APP_SLOTS as usize
+);
 
 /// An accent token's index in its block.
 const fn acc(token: Token) -> usize {

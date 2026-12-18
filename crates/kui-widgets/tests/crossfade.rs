@@ -11,7 +11,7 @@ use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry};
 use kui_widgets::probe;
 use kui_widgets::theme::{
-    ACCENT_TOKENS, AccentBlock, CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token,
+    ACCENT_TOKENS, APP_SLOTS, AccentBlock, CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token,
 };
 use kui_widgets::{Button, Component, Look, Theme, Themes, Ui};
 
@@ -629,7 +629,7 @@ fn warm_many_block_scheme_and_palette_crossfade_allocates_nothing() {
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     let themes = Theme::new(dark_a, probe::PALETTE, &probe::FEEL).install(&mut unrooted.lease());
     // S6: register 10 following fixed blocks (2 chrome pairs + 8 accent pairs/followers
-    // = 12 concurrent fading blocks > old 8-pair pool!) within APP_SLOTS (512).
+    // = 12 concurrent fading blocks > old 8-pair pool!) within APP_SLOTS.
     let (light_id, pal_b_id, pair_c, follow_a) = {
         let mut lease = unrooted.lease();
         let l = themes.add_scheme(&mut lease, light_a);
@@ -713,6 +713,96 @@ fn warm_many_block_scheme_and_palette_crossfade_allocates_nothing() {
     assert_eq!(lane_counts(&phases, visits_before), [0, 0, 0, 0, 0]);
     assert_eq!(seg_writes, 0);
     assert!(!phases.wants_frame());
+}
+
+/// A fixed block placed across slot 512 fades with the rest of a scheme
+/// switch and allocates nothing on the fade's frames, once a first fade
+/// (the ambient accent block's alone) has made the fade mirror: the mirror
+/// holds every theme slot from the start, so a block placed high never
+/// grows it.
+#[test]
+fn fade_high_block_zero_alloc() {
+    let dark_a = dark_scheme("DarkA", 0x16_18_1C, 0x22_25_2B);
+    let light_a = light_scheme("LightA", 0xF3_F2_ED, 0xE7_E5_DE);
+    let pal_b = probe::PALETTE
+        .derive("Mint")
+        .with(Token::Accent, Srgb::hex(0x00_AA_77));
+
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    let themes = Theme::new(dark_a, probe::PALETTE, &probe::FEEL).install(&mut unrooted.lease());
+    let (light_id, pal_b_id, high) = {
+        let mut lease = unrooted.lease();
+        let light = themes.add_scheme(&mut lease, light_a);
+        let mint = themes.add_palette(&mut lease, pal_b);
+        // Four chrome blocks that follow nothing fill slots 115..503.
+        for k in 0..4_u32 {
+            let bg = 0x20_20_20 + k * 0x04_04_04;
+            let scheme = themes.add_scheme(&mut lease, dark_scheme("Fixed", bg, bg));
+            let _ = themes.fixed_chrome(&mut lease, scheme).unwrap();
+        }
+        // Mint's accent under the window's scheme: it follows a scheme
+        // switch, not a palette one.
+        let high = themes.fixed_accent(&mut lease, Some(mint), None).unwrap();
+        themes.set_crossfade(&mut lease, Themes::SCHEME_FADE);
+        (light, mint, high)
+    };
+    let base = usize::from(high.base());
+    assert!(
+        base < 512 && base + ACCENT_TOKENS > 512,
+        "the block crosses slot 512: {base}"
+    );
+    let mut phases = unrooted.root(themes.root(StripView {
+        fixed_look: themes.look(),
+        pair_look: themes.look(),
+        follow_accent_look: themes.look().with_accent(high),
+    }));
+    phases.set_viewport(400, 300, 1.0);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    phases.frame_sampled(true, t0, &mut delta);
+    delta.reset();
+
+    // The first fade: the window's palette, so the ambient accent block
+    // alone.
+    assert!(themes.set_palette(&mut phases.lease(), pal_b_id));
+    assert_eq!(phases.active_animations(), 1);
+    for step in 0..=15 {
+        phases.frame_sampled(false, t0 + Duration::from_millis(step * 16), &mut delta);
+        delta.reset();
+    }
+    assert!(!phases.wants_frame());
+
+    let mut shadow = PaletteShadow::new();
+    shadow
+        .slots
+        .resize(usize::from(APP_SLOTS), PaletteEntry::default());
+    let t1 = t0 + Duration::from_secs(5);
+    let mut touched = false;
+    let (allocs, ()) = allocations(|| {
+        assert!(themes.set_scheme(&mut phases.lease(), light_id));
+        assert_eq!(
+            phases.active_animations(),
+            3,
+            "chrome, accent, the high block"
+        );
+        for step in 0..=15 {
+            phases.frame_sampled(false, t1 + Duration::from_millis(step * 16), &mut delta);
+            touched |= delta_touches_range(&delta, high.base(), ACCENT_TOKENS);
+            shadow.apply(&delta);
+            delta.reset();
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "a scheme fade over a block past slot 512 allocates nothing"
+    );
+    assert!(touched, "the high block faded");
+    assert!(!phases.wants_frame());
+    assert_eq!(
+        shadow.range(high.base(), ACCENT_TOKENS),
+        &pal_b.entries(&light_a),
+        "the high block settles on Mint under the new scheme"
+    );
 }
 
 #[test]

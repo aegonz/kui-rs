@@ -16,7 +16,7 @@ mod phases_size;
 
 use std::time::{Duration, Instant};
 
-use kui_core::anim::{Curve, MotionMode};
+use kui_core::anim::{Curve, MotionMode, PALETTE_FADE_SLOTS};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Config, DemandClass, MEASURE, PAINT, PLACE, PROPS, Phases, StateId,
     Untracked,
@@ -592,6 +592,66 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
         "Phases size under mutants feature must stay pinned at {} B",
         phases_size::PHASES_BYTES_MUTANTS
     );
+}
+
+/// The fade mirror holds every theme slot and the headers of a theme's
+/// blocks: 56 blocks of 17 slots fading at once (a theme's three ambient
+/// blocks and 53 fixed ones) and one more ending at the last theme slot
+/// start, step and settle with no allocation, once the first fade has made
+/// the mirror.
+#[test]
+fn a_fade_of_every_theme_block_up_to_the_last_theme_slot_allocates_nothing() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    let from = entry([0.0, 0.2, 0.4, 1.0]);
+    let to = entry([1.0, 0.8, 0.6, 1.0]);
+    // The painter holds every theme slot, as a window's does once its
+    // blocks are written.
+    let init = vec![from; usize::from(PALETTE_FADE_SLOTS)];
+    phases.lease().set_palette(0, &init).unwrap();
+    phases.frame_sampled(false, t0, &mut delta);
+    delta.reset();
+    // The first fade makes the mirror.
+    phases
+        .lease()
+        .fade_palette(0, &[to], Duration::from_millis(50), Curve::Linear)
+        .unwrap();
+    for ms in [16_u64, 100] {
+        phases.frame_sampled(false, t0 + Duration::from_millis(ms), &mut delta);
+        delta.reset();
+    }
+    assert!(!phases.wants_frame());
+
+    let block = [to; 17];
+    let t1 = t0 + Duration::from_secs(1);
+    let (allocs, ()) = allocations(|| {
+        for k in 0..56_u16 {
+            phases
+                .lease()
+                .fade_palette(1 + 17 * k, &block, Duration::from_millis(180), Curve::EASE)
+                .unwrap();
+        }
+        phases
+            .lease()
+            .fade_palette(
+                PALETTE_FADE_SLOTS - 17,
+                &block,
+                Duration::from_millis(180),
+                Curve::EASE,
+            )
+            .unwrap();
+        assert_eq!(phases.active_animations(), 57);
+        for ms in [16_u64, 90, 200] {
+            phases.frame_sampled(false, t1 + Duration::from_millis(ms), &mut delta);
+            delta.reset();
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "57 theme blocks fading at once, the last ending at slot {PALETTE_FADE_SLOTS}, allocate nothing"
+    );
+    assert!(!phases.wants_frame());
 }
 
 /// What making a window with `Config::default()` allocates, pinned (F-747).

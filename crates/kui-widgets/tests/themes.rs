@@ -607,41 +607,39 @@ fn an_accent_under_a_fixed_chrome_is_solved_against_it() {
     );
 }
 
-/// Fixed blocks fit below the app's slots: four chrome blocks of four
-/// schemes, then none, then three accent blocks; the same scheme or the
-/// same accent pair again gives its block and takes no slot; both axes
-/// following the window's is the ambient block; an id not registered
-/// gives none.
+/// Fixed blocks fit below the app's slots: nine chrome blocks of nine
+/// schemes, then none, then the accent blocks the rest holds; the same
+/// scheme or the same accent pair again gives its block and takes no slot;
+/// both axes following the window's is the ambient block; an id not
+/// registered gives none.
 #[test]
 fn fixed_blocks_stop_below_the_apps_slots() {
     let foreign = foreign_palette();
     let mut w = Window::new(&THEME, &[], &[], 1.0);
     let themes = w.themes();
     let mut lease = w.phases.lease();
-    let schemes: Vec<SchemeId> = [0x30_30_30, 0x40_40_40, 0x50_50_50, 0x60_60_60]
-        .into_iter()
-        .map(|bg| {
-            let scheme = kui_widgets::probe::SCHEME
-                .derive("fixed")
-                .with(Token::Bg, Srgb::hex(bg));
-            themes.add_scheme(&mut lease, scheme)
-        })
-        .collect();
+    let schemes = derived_schemes(&themes, &mut lease, 12);
     let first = themes.fixed_chrome(&mut lease, SchemeId::INSTALLED);
     assert_eq!(
         themes.fixed_chrome(&mut lease, SchemeId::INSTALLED),
         first,
         "the same scheme, the same block"
     );
+    let fit = (usize::from(APP_SLOTS) - usize::from(first.expect("room").base())) / CHROME_TOKENS;
+    assert_eq!(fit, 9, "115 + 9 x 97 = 988 <= 1,024 < 115 + 10 x 97");
     let mut last = first;
-    for &scheme in &schemes[..3] {
+    for &scheme in &schemes[..fit - 1] {
         last = themes.fixed_chrome(&mut lease, scheme);
         assert!(last.is_some());
     }
     let end = usize::from(last.expect("room").base()) + CHROME_TOKENS;
     assert!(end <= usize::from(APP_SLOTS));
     assert!(end + CHROME_TOKENS > usize::from(APP_SLOTS));
-    assert_eq!(themes.fixed_chrome(&mut lease, schemes[3]), None, "full");
+    assert_eq!(
+        themes.fixed_chrome(&mut lease, schemes[fit - 1]),
+        None,
+        "full"
+    );
     assert_eq!(
         themes.fixed_chrome(&mut lease, SchemeId::INSTALLED),
         first,
@@ -681,6 +679,112 @@ fn fixed_blocks_stop_below_the_apps_slots() {
         ),
         ink,
         "another pair, another block"
+    );
+}
+
+/// `count` schemes, each the probe's with a background of its own.
+fn derived_schemes(themes: &Themes, lease: &mut Lease<'_>, count: u32) -> Vec<SchemeId> {
+    (0..count)
+        .map(|k| {
+            let scheme = kui_widgets::probe::SCHEME
+                .derive("fixed")
+                .with(Token::Bg, Srgb::hex(0x30_30_30 + k * 0x02_02_02));
+            themes.add_scheme(lease, scheme)
+        })
+        .collect()
+}
+
+/// The room holds 53 fixed accent blocks, and a palette switch rewrites
+/// every one that follows the window's palette, past the 32nd too: one
+/// write from the ambient accent block to the last block's end, each
+/// block the new palette solved under its scheme.
+#[test]
+fn every_fixed_accent_block_follows_a_palette_switch() {
+    let mut w = Window::new(&THEME, &[], &[], 1.0);
+    let themes = w.themes();
+    let (made, teal) = {
+        let mut lease = w.phases.lease();
+        let schemes = derived_schemes(&themes, &mut lease, 54);
+        let made: Vec<_> = schemes
+            .iter()
+            .map_while(|&scheme| {
+                let block = themes.fixed_accent(&mut lease, None, Some(scheme))?;
+                Some((scheme, block))
+            })
+            .collect();
+        (made, themes.add_palette(&mut lease, TEAL))
+    };
+    assert_eq!(made.len(), 53, "(1,024 - 115) / 17 accent blocks fit");
+    w.frame_palette();
+    assert!(themes.set_palette(&mut w.phases.lease(), teal));
+    let (_, writes) = w.frame_palette();
+    assert_eq!(writes.len(), 1);
+    let last = made.last().expect("made").1;
+    let end = usize::from(last.base()) + ACCENT_TOKENS;
+    assert_eq!(
+        (writes[0].0, writes[0].0 as usize + writes[0].1.len()),
+        (u32::from(AccentBlock::AMBIENT.base()), end),
+        "the ambient accent block, then every fixed one"
+    );
+    for (k, &(scheme, block)) in made.iter().enumerate() {
+        let k = u32::try_from(k).expect("53");
+        let under = kui_widgets::probe::SCHEME
+            .derive("fixed")
+            .with(Token::Bg, Srgb::hex(0x30_30_30 + k * 0x02_02_02));
+        assert_eq!(
+            slots(&writes[0], block.base(), ACCENT_TOKENS),
+            TEAL.entries(&under),
+            "block {k} ({scheme:?})"
+        );
+    }
+}
+
+/// A mode-following chrome pair placed after 32 fixed accent blocks, the
+/// 33rd fixed block, still follows a polarity flip: its block is written
+/// in the pair's light scheme.
+#[test]
+fn a_chrome_pair_past_the_32nd_fixed_block_follows_a_flip() {
+    let mut w = Window::new(&THEME, &[], &[], 1.0);
+    let themes = w.themes();
+    let pair_light = SLATE
+        .derive("pair-light")
+        .with_dark(false)
+        .with(Token::Bg, Srgb::hex(0xf0_ee_e8));
+    let (pair, day) = {
+        let mut lease = w.phases.lease();
+        for scheme in derived_schemes(&themes, &mut lease, 32) {
+            assert!(
+                themes
+                    .fixed_accent(&mut lease, None, Some(scheme))
+                    .is_some()
+            );
+        }
+        let dark = themes.add_scheme(&mut lease, SLATE);
+        let light = themes.add_scheme(&mut lease, pair_light);
+        let pair = themes.fixed_chrome_pair(&mut lease, dark, light);
+        let day = kui_widgets::probe::SCHEME.derive("day").with_dark(false);
+        (pair.expect("room"), themes.add_scheme(&mut lease, day))
+    };
+    assert_eq!(
+        usize::from(pair.base()),
+        usize::from(AccentBlock::AMBIENT.base()) + 33 * ACCENT_TOKENS
+    );
+    w.frame_palette();
+    assert!(themes.set_scheme(&mut w.phases.lease(), day));
+    // The painter publishes one range a frame, from the first slot that
+    // changed to the last: here it ends at the pair's end.
+    let (_, writes) = w.frame_palette();
+    assert_eq!(writes.len(), 1);
+    let (first, len) = (writes[0].0 as usize, writes[0].1.len());
+    let end = usize::from(pair.base()) + CHROME_TOKENS;
+    assert!(
+        first <= usize::from(pair.base()) && first + len == end,
+        "the pair's block is written: {first}..{}",
+        first + len
+    );
+    assert_eq!(
+        slots(&writes[0], pair.base(), CHROME_TOKENS),
+        pair_light.entries()
     );
 }
 

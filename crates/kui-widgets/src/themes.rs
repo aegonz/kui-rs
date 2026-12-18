@@ -186,8 +186,8 @@ struct Registry {
 }
 
 /// Compile-time guarantee that every fixed block below [`APP_SLOTS`] fits in a
-/// `u32` bitmask (smallest fixed block is [`ACCENT_TOKENS`]).
-const _: () = assert!((APP_SLOTS - FIXED_SLOTS) as usize / ACCENT_TOKENS < 32);
+/// `u64` bitmask (smallest fixed block is [`ACCENT_TOKENS`]): 53 at most.
+const _: () = assert!((APP_SLOTS - FIXED_SLOTS) as usize / ACCENT_TOKENS < 64);
 
 /// A scope, and the feel it holds: `None` follows the window's.
 #[derive(Clone, Copy)]
@@ -283,7 +283,7 @@ impl Registry {
     /// Bitmasks `(chrome_mask, accent_mask)` of fixed blocks that must be
     /// rewritten for a switch on `axis`. Updates `self.pairs_dark` on scheme
     /// switches so polarity flips are tracked without bloating `set_scheme`.
-    fn following_masks(&mut self, axis: Axis) -> (u32, u32) {
+    fn following_masks(&mut self, axis: Axis) -> (u64, u64) {
         let mode_flipped = if matches!(axis, Axis::Scheme) {
             let is_dark = self.scheme().is_dark();
             let flipped = is_dark != self.pairs_dark;
@@ -292,11 +292,11 @@ impl Registry {
         } else {
             false
         };
-        let (mut chrome_mask, mut accent_mask) = (0_u32, 0_u32);
+        let (mut chrome_mask, mut accent_mask) = (0_u64, 0_u64);
         for (i, fixed) in self.fixed.iter().enumerate() {
             match *fixed {
                 Fixed::Chrome { light: Some(_), .. } if mode_flipped => {
-                    chrome_mask |= 1_u32 << i;
+                    chrome_mask |= 1_u64 << i;
                 }
                 Fixed::Accent { palette, under, .. } => {
                     let follows = match axis {
@@ -308,7 +308,7 @@ impl Registry {
                         },
                     };
                     if follows {
-                        accent_mask |= 1_u32 << i;
+                        accent_mask |= 1_u64 << i;
                     }
                 }
                 Fixed::Chrome { .. } => {}

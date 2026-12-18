@@ -34,7 +34,7 @@ use kui_widgets::feel::{
     Feel, Fill, Finish, Layer, Layout, Part, Recipe, STATES, ScrollMetrics, StateLook,
 };
 use kui_widgets::probe;
-use kui_widgets::theme::{CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token};
+use kui_widgets::theme::{APP_SLOTS, CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token};
 use kui_widgets::{
     Button, ButtonBody, Component, Divider, Elevation, FeelId, FieldState, Label, Look, Mute, Root,
     SchemeId, ScrollBarBody, ScrollState, SurfaceBody, TextField, TextFieldBody, Themed, Ui,
@@ -844,7 +844,7 @@ fn setup_pair_fixture() -> PairFixture {
         pair_block,
         pinned_block,
     }));
-    let mut palette = vec![PaletteEntry { rgba: [0.0; 4] }; 512];
+    let mut palette = vec![PaletteEntry { rgba: [0.0; 4] }; usize::from(APP_SLOTS)];
     let mut delta = FrameDelta::with_capacity(DELTA);
     phases.frame(true, &mut delta);
     apply_palette(&mut palette, &delta);
@@ -1163,6 +1163,9 @@ fn mute_flags_accumulate_propagate_through_themed_and_match_fresh() {
     assert_eq!(sealed_with_mute.muted(), Mute::EFFECTS);
 }
 
+/// Fixed chrome pairs fill the room from the first one's block to
+/// `APP_SLOTS`, nine of them (115 + 9 x 97 = 988 <= 1,024 < 1,085), then
+/// are refused; a pair asked for again gives its block, full or not.
 #[test]
 fn fixed_chrome_pair_respects_slot_capacity_and_deduplicates() {
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
@@ -1186,29 +1189,36 @@ fn fixed_chrome_pair_respects_slot_capacity_and_deduplicates() {
     let l1 = themes.add_scheme(&mut lease, LIGHT_1_SCHEME);
     let l2 = themes.add_scheme(&mut lease, LIGHT_2_SCHEME);
     let l3 = themes.add_scheme(&mut lease, PAIR_LIGHT_SCHEME);
+    let pairs: Vec<_> = [d1, d2, d3, d4, d5]
+        .into_iter()
+        .flat_map(|dark| [l1, l2, l3].map(|light| (dark, light)))
+        .collect();
 
-    // 4 fixed chrome pairs fit below APP_SLOTS (512 - 106 = 406 >= 4 * 88 = 352; 5 * 88 = 440 > 406).
-    let p1 = themes
-        .fixed_chrome_pair(&mut lease, d1, l1)
+    let first = themes
+        .fixed_chrome_pair(&mut lease, pairs[0].0, pairs[0].1)
         .expect("pair 1");
-    let p2 = themes
-        .fixed_chrome_pair(&mut lease, d2, l2)
-        .expect("pair 2");
-    let p3 = themes
-        .fixed_chrome_pair(&mut lease, d3, l3)
-        .expect("pair 3");
-    let p4 = themes
-        .fixed_chrome_pair(&mut lease, d4, l1)
-        .expect("pair 4");
+    let fit = (usize::from(APP_SLOTS) - usize::from(first.base())) / CHROME_TOKENS;
+    assert_eq!(fit, 9, "nine chrome blocks fit below APP_SLOTS");
+    let mut made = vec![first];
+    for (k, &(dark, light)) in pairs.iter().enumerate().take(fit).skip(1) {
+        let block = themes.fixed_chrome_pair(&mut lease, dark, light);
+        made.push(block.unwrap_or_else(|| panic!("pair {}", k + 1)));
+    }
+    let (dark, light) = pairs[fit];
     assert!(
-        themes.fixed_chrome_pair(&mut lease, d5, l2).is_none(),
-        "5th chrome pair exceeds APP_SLOTS"
+        themes.fixed_chrome_pair(&mut lease, dark, light).is_none(),
+        "pair {} exceeds APP_SLOTS",
+        fit + 1
     );
     // Existing pairs still deduplicate to their allocated blocks even when full.
-    assert_eq!(themes.fixed_chrome_pair(&mut lease, d1, l1), Some(p1));
-    assert_eq!(themes.fixed_chrome_pair(&mut lease, d2, l2), Some(p2));
-    assert_eq!(themes.fixed_chrome_pair(&mut lease, d3, l3), Some(p3));
-    assert_eq!(themes.fixed_chrome_pair(&mut lease, d4, l1), Some(p4));
+    for (k, &(dark, light)) in pairs.iter().take(fit).enumerate() {
+        assert_eq!(
+            themes.fixed_chrome_pair(&mut lease, dark, light),
+            Some(made[k]),
+            "pair {}",
+            k + 1
+        );
+    }
 }
 
 #[test]
@@ -1317,7 +1327,7 @@ fn fixed_accent_pair_follows_mode_polarity_and_palette_with_zero_lanes() {
         pair_block: ChromeBlock::AMBIENT,
         pinned_block: ChromeBlock::AMBIENT,
     }));
-    let mut palette = vec![PaletteEntry { rgba: [0.0; 4] }; 512];
+    let mut palette = vec![PaletteEntry { rgba: [0.0; 4] }; usize::from(APP_SLOTS)];
     let mut delta = FrameDelta::with_capacity(DELTA);
     phases.frame(true, &mut delta);
     apply_palette(&mut palette, &delta);
