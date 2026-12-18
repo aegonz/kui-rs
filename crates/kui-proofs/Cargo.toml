@@ -35,10 +35,14 @@ kui-app = { workspace = true, features = ["metrics"] }
 kui-chart.workspace = true
 kui-core.workspace = true
 kui-counters.workspace = true
+# The table gallery's fed table and its data worker, with neither crate's
+# `testing` feature.
+kui-data.workspace = true
 kui-frame.workspace = true
 kui-host.workspace = true
 kui-records.workspace = true
 kui-render.workspace = true
+kui-table.workspace = true
 kui-text.workspace = true
 kui-theme-rubber.workspace = true
 kui-theme-trough.workspace = true
@@ -78,4 +82,9 @@ test = true
 [[bin]]
 name = "charts_gallery"
 path = "src/bin/charts_gallery.rs"
+test = true
+
+[[bin]]
+name = "table_gallery"
+path = "src/bin/table_gallery.rs"
 test = true
