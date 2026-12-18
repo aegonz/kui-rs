@@ -109,13 +109,6 @@ pub const STEPPER_HOLD_DELAY: Duration = Duration::from_millis(400);
 /// can wake a handler at a deadline.
 pub const STEPPER_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
 
-/// Scale threshold below which numeric glyphs snap to whole-pixel pitch
-/// (matching `kui-core`'s TL4 numeric placement).
-const SNAP_PITCH_BELOW_SCALE: f32 = 1.5;
-
-/// Device-pixel font-size ceiling for 1x whole-pixel digit pitch.
-const SNAP_PITCH_MAX_PX: f32 = 24.0;
-
 /// Snapshot of a [`NumField`]'s committed value, live app value, inline draft
 /// text, selection, dirty state, error state, and horizontal scroll.
 ///
@@ -1351,18 +1344,14 @@ impl NumStopCache {
             let device_size = text_style.font_size * scale;
             let mut placed = [GlyphPlace::default(); NUM_TEXT_CAP];
             if let Some(right) = table.place(text.as_bytes(), device_size, &mut placed) {
-                let snap_pitch = scale < SNAP_PITCH_BELOW_SCALE && device_size <= SNAP_PITCH_MAX_PX;
+                let snap_pitch = kui_text::snaps_digit_pitch(scale, device_size);
                 self.stops[0] = 0.0;
                 self.bytes[0] = 0;
                 let mut pen = 0.0_f32;
                 let mut max_right = 0.0_f32;
                 for (i, slot) in placed[..text.len()].iter().enumerate() {
                     let w = if snap_pitch {
-                        if slot.w > 0.0 {
-                            slot.w.round().max(1.0)
-                        } else {
-                            0.0
-                        }
+                        kui_text::snapped_pitch(slot.w)
                     } else {
                         slot.w
                     };

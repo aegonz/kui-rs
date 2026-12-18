@@ -84,7 +84,7 @@ pub use icons::{IconGlyph, icon_em_px};
 pub use library::{FamilyStatus, FontLibrary};
 pub use numeric::{
     ALPHABET, FailClosed, GlyphPlace, MarkStatus, NUMERIC_CODES, NUMERIC_MARKS, NUMERIC_THREAD,
-    NumericFace, ProofCost, ProofDigest,
+    NumericFace, ProofCost, ProofDigest, snap_places, snapped_pitch, snaps_digit_pitch,
 };
 pub use prewarm::{
     DeclaredStyles, FontSpec, PRINTABLE_ASCII, PrewarmReport, SHAPE_PLAN_CACHE_LIMIT, StylePrewarm,

@@ -35,6 +35,7 @@
 //! The accepted set is the walk's set, less the fewest characters that
 //! clear every probe failure ([`probe::largest_clear_subset`]).
 
+mod pitch;
 pub(crate) mod probe;
 pub(crate) mod table;
 pub(crate) mod walk;
@@ -49,6 +50,8 @@ use cosmic_text::{CacheKey, CacheKeyFlags};
 use crate::glyph_key::{GlyphKey, NO_FACE};
 use crate::raster::FaceKey;
 
+pub(crate) use pitch::{pitched_span, snap_shape};
+pub use pitch::{snap_places, snapped_pitch, snaps_digit_pitch};
 pub use table::NUMERIC_THREAD;
 pub(crate) use table::NumericKey;
 

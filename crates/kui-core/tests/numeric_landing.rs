@@ -264,11 +264,13 @@ fn one_x_numeric_landing_re_measures_and_matches_fresh_on_paint_only_frame() {
         "late runtime prewarm landing must trigger Paint (got {v2:?})"
     );
 
+    // The general shaper took the table's 1x digit pitch: the figure does
+    // not move when its table lands. The re-measure above (Measure and
+    // Paint lanes) is the positive control.
     let rect_after = phases.rect(node).expect("measured after landing");
-    assert_ne!(
-        rect_after[2], rect_before[2],
-        "positive control: 1x snapped NumericFace width ({}) must differ from general shaper ({})",
-        rect_after[2], rect_before[2]
+    assert_eq!(
+        rect_after, rect_before,
+        "the 1x figure keeps its rect when its table lands"
     );
     assert_eq!(phases.recheck_paint(), []);
 
@@ -379,19 +381,23 @@ fn late_prewarm_of_a_proved_face_re_measures_without_a_landing() {
     );
     assert!(phases.wants_frame(), "a late prewarm asks for a frame");
 
+    let before_visits = phases.visits();
     delta.reset();
     phases.frame(false, &mut delta);
+    let visits = phases.visits().since(before_visits);
     assert_eq!(
         phases.text().unwrap().numeric_landed_count(),
         landed_before,
         "no table landed: the face's table was already here"
     );
-    let rect_after = phases.rect(node).expect("re-measured");
-    assert_ne!(
-        rect_after[2], rect_before[2],
-        "positive control: the 1x NumericFace width ({}) differs from the normal shaper's ({})",
-        rect_after[2], rect_before[2]
+    // Positive control: the node re-measured on its table; the shaper had
+    // taken the table's 1x digit pitch, so its rect stays.
+    assert!(
+        visits.lane(MEASURE) >= 1 && visits.lane(PAINT) >= 1,
+        "the late style re-measures and repaints its node (got {visits:?})"
     );
+    let rect_after = phases.rect(node).expect("re-measured");
+    assert_eq!(rect_after, rect_before, "the 1x figure keeps its rect");
     assert_eq!(phases.recheck_paint(), []);
 
     let (fresh, fresh_node) = build_fresh_numeric_window(&library, &late_ts, "1,234,567.89");
@@ -486,9 +492,17 @@ fn numeric_waiter_prunes_unmounted_and_signals_wants_frame_after_manual_drain() 
         "landed table with live numeric waiter must report wants_frame() == true"
     );
 
+    let before_visits = phases.visits();
     delta.reset();
     phases.frame(false, &mut delta);
-    assert_ne!(phases.rect(keeper).unwrap()[2], keeper_before[2]);
+    let visits = phases.visits().since(before_visits);
+    // Positive control: the kept waiter re-measured on its table; the
+    // pruned one is not visited. Its 1x rect stays: one digit pitch.
+    assert!(
+        visits.lane(MEASURE) >= 1,
+        "the keeper re-measures (got {visits:?})"
+    );
+    assert_eq!(phases.rect(keeper).unwrap(), keeper_before);
     assert!(!phases.wants_frame());
     assert_eq!(phases.recheck_paint(), []);
 }
@@ -548,12 +562,18 @@ fn measure_only_numeric_node_re_measures_on_landing() {
         .unwrap()
         .prewarm(&[FontSpec::of(&numeric_ts)]);
     wait_until_library_proved(&library, &numeric_ts);
+    let before_visits = phases.visits();
     delta.reset();
     phases.frame(false, &mut delta);
+    let visits = phases.visits().since(before_visits);
+    assert!(
+        visits.lane(MEASURE) >= 1,
+        "measure-only numeric node must re-measure on landing (got {visits:?})"
+    );
     let rect_after = phases.rect(node).unwrap();
-    assert_ne!(
-        rect_after[2], rect_before[2],
-        "measure-only numeric node must re-measure to 1x snapped width on landing"
+    assert_eq!(
+        rect_after, rect_before,
+        "on the table's 1x digit pitch: the same rect as the shaper's"
     );
 }
 
@@ -931,8 +951,10 @@ fn declared_numeric_landing_wakes_idle_window_without_manual_drain() {
     assert!(v2.lane(MEASURE) >= 1 && v2.lane(MEASURE) <= 2);
     assert_eq!(phases.numeric_waiter_count(), 0);
     assert!(!phases.wants_frame());
+    // The re-measure above (Measure lane) is the positive control: the 1x
+    // figure keeps its rect, the shaper having taken the table's pitch.
     let rect_after = phases.rect(num_node).unwrap();
-    assert_ne!(rect_after[2], rect_before[2]);
+    assert_eq!(rect_after, rect_before);
     assert_eq!(phases.recheck_paint(), []);
 
     // Bit-for-bit parity with a fresh window.
@@ -1164,10 +1186,14 @@ fn style_mask_tracks_over_64_styles_and_runtime_registered_styles() {
     );
 }
 
-struct DryProbeParent;
+/// A parent that dry-queries its numeric child, counting its measures.
+struct DryProbeParent {
+    measures: Arc<AtomicUsize>,
+}
 
 impl Body for DryProbeParent {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        self.measures.fetch_add(1, Ordering::Release);
         let child = cx.first_child().expect("numeric child");
         let dry = cx.size_of(child, Constraints::loose(Size::new(600.0, 200.0)));
         Size::new(dry.width + 10.0, dry.height)
@@ -1205,6 +1231,7 @@ fn dry_only_numeric_child_re_measures_parent_on_landing() {
         (),
     );
     phases.set_viewport(600, 200, 1.0);
+    let measures = Arc::new(AtomicUsize::new(0));
     let root = phases.root();
     let parent = phases
         .lease()
@@ -1212,7 +1239,9 @@ fn dry_only_numeric_child_re_measures_parent_on_landing() {
             Some(root),
             At::End,
             MountSpec::new(NodeKind::new(4)),
-            DryProbeParent,
+            DryProbeParent {
+                measures: Arc::clone(&measures),
+            },
         )
         .unwrap();
     let _child = phases
@@ -1240,12 +1269,17 @@ fn dry_only_numeric_child_re_measures_parent_on_landing() {
     wait_for_wake(&library, &wakes, 1);
     assert!(phases.wants_frame());
 
+    let parent_measures = measures.load(Ordering::Acquire);
     delta.reset();
     phases.frame(false, &mut delta);
+    assert!(
+        measures.load(Ordering::Acquire) > parent_measures,
+        "dry-querying parent must re-measure on landing"
+    );
     let parent_after = phases.rect(parent).unwrap();
-    assert_ne!(
-        parent_after[2], parent_before[2],
-        "dry-querying parent must re-measure to 1x snapped width on landing"
+    assert_eq!(
+        parent_after, parent_before,
+        "on the table's 1x digit pitch: the parent keeps its rect"
     );
     assert_eq!(phases.numeric_waiter_count(), 0);
     assert!(!phases.wants_frame());
@@ -1268,7 +1302,9 @@ fn dry_only_numeric_child_re_measures_parent_on_landing() {
             Some(froot),
             At::End,
             MountSpec::new(NodeKind::new(4)),
-            DryProbeParent,
+            DryProbeParent {
+                measures: Arc::new(AtomicUsize::new(0)),
+            },
         )
         .unwrap();
     fresh

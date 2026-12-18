@@ -70,13 +70,6 @@ pub(super) struct NumericInkEntry {
 /// repeated scale transitions never grow unboundedly.
 const MAX_NUMERIC_INK_ENTRIES: usize = 64;
 
-/// Scale threshold below which numeric glyphs snap to whole-pixel pitch
-/// (matching F-305's hinting cutoff: hinted 1x/1.25x up to 24 device px).
-const SNAP_PITCH_BELOW_SCALE: f32 = 1.5;
-
-/// Device-pixel font-size ceiling for 1x integer digit pitch (matching F-305).
-const SNAP_PITCH_MAX_PX: f32 = 24.0;
-
 /// Inline retained [`ShapeHandle`] slots stored per node.
 ///
 /// Covers single-text labels (slot `0`) and dual-text nodes such as title +
@@ -974,13 +967,6 @@ fn measure_numeric_ink_envelope(
     envelope
 }
 
-/// Whether numeric placement snaps advances to whole device pixels at
-/// `(scale, device_size)` (1x/1.25x hinted regime up to 24 px, matching F-305).
-#[inline]
-pub(super) fn snaps_digit_pitch(scale: f32, device_size: f32) -> bool {
-    scale < SNAP_PITCH_BELOW_SCALE && device_size <= SNAP_PITCH_MAX_PX
-}
-
 /// Metrics produced by [`place_numeric`].
 #[derive(Clone, Copy)]
 pub(super) struct PlacedNumeric {
@@ -997,7 +983,7 @@ pub(super) struct PlacedNumeric {
 }
 
 /// Place `bytes` on `table` for `style` at `scale` into `out`, applying 1x
-/// integer digit pitch when [`snaps_digit_pitch`] holds.
+/// integer digit pitch when [`kui_text::snaps_digit_pitch`] holds.
 #[inline]
 pub(super) fn place_numeric(
     table: &NumericFace,
@@ -1009,17 +995,10 @@ pub(super) fn place_numeric(
     let device_size = style.font_size * scale;
     let right = table.place(bytes, device_size, out)?;
     let len = bytes.len();
-    let right_px = if snaps_digit_pitch(scale, device_size) {
-        let mut x = 0.0_f32;
-        let mut max_right = 0.0_f32;
-        for glyph in &mut out[..len] {
-            let w = snapped_pitch(glyph.w);
-            glyph.x = x;
-            glyph.w = w;
-            max_right = max_right.max(x + w);
-            x += w;
-        }
-        max_right
+    // The digit pitch kui-text's shaper takes too: a figure does not move
+    // when its table lands.
+    let right_px = if kui_text::snaps_digit_pitch(scale, device_size) {
+        kui_text::snap_places(&mut out[..len])
     } else {
         right
     };
@@ -1033,13 +1012,6 @@ pub(super) fn place_numeric(
         line_y,
         device_size,
     })
-}
-
-/// A glyph's advance on the 1x integer digit pitch ([`snaps_digit_pitch`]):
-/// a whole pixel or more, and `0` for no advance.
-#[inline]
-fn snapped_pitch(w: f32) -> f32 {
-    if w > 0.0 { w.round().max(1.0) } else { 0.0 }
 }
 
 /// Style resolution result for TL4's [`NumericFace`] path without draining

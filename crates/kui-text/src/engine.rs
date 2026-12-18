@@ -45,7 +45,7 @@ use crate::numeric::{
 use crate::prewarm::{FontSpec, PREWARM_SAMPLE, TemplateKey, template_glyphs_of};
 use crate::raster::{DrawnWeight, FaceKey, RasterFont};
 use crate::shape_cache::{CutsFor, ShapeCache, ShapeHandle, Slot};
-use crate::style::{TextDecoration, TextShaping, TextStyle};
+use crate::style::{TextDecoration, TextOverflow, TextShaping, TextStyle};
 use crate::text_buffer::{
     EllipsisContext, EllipsisMetrics, EllipsisScratch, PLACEHOLDER_METRICS, text_style_to_attrs,
 };
@@ -1467,10 +1467,18 @@ impl TextEngine {
         let scaled = self.scaled(style, scale);
         let max_width = key.width().shaping_width();
         let hinting = crate::raster::hinting(scale, scaled.font_size);
+        // A figure in a style a numeric table can serve takes the table's
+        // whole-pixel pitch in the hinted regime, whether the table landed
+        // or not, so it does not move when it lands.
+        let pitch = scaled.shape.shaping == TextShaping::Numeric
+            && scaled.shape.max_lines == 1
+            && scaled.shape.letter_spacing == 0.0
+            && crate::numeric::snaps_digit_pitch(scale, scaled.font_size);
         let scratch_buffer = self.take_scratch();
         let mut ctx = EllipsisContext {
             scratch: &mut self.ellipsis_scratch,
             metrics: ellipsis,
+            pitch,
         };
         let buffer = TextBuffer::new_in_with_ellipsis(
             scratch_buffer,
@@ -1485,6 +1493,20 @@ impl TextEngine {
         self.shape_invocations += 1;
         let mut shaped = ShapedText::from_buffer(&buffer);
         self.keep_scratch(buffer.into_buffer());
+        // An ellipsized style's shape takes the pitch only whole (a cut
+        // shape is not simple) and only where the pitch keeps it inside its
+        // width: there the table's figure is too wide too, and falls back
+        // to this shape. The ellipsis search kept whole a figure that fits
+        // on the pitch, though not on the shaper's width
+        // (`EllipsisContext::pitch`), as the table draws it.
+        if pitch {
+            let limit = max_width.filter(|_| scaled.shape.overflow == TextOverflow::Ellipsis);
+            crate::numeric::snap_shape(&mut shaped, text, limit);
+            debug_assert!(
+                shaped.fit.truncated || limit.is_none_or(|limit| shaped.size.width <= limit),
+                "{text:?}: a whole figure kept for the pitch took it"
+            );
+        }
         self.note_faces(&mut shaped);
         shaped.ink = self.bounds.ink_of(&shaped, &self.faces);
         if let Some(family) = scaled.shape.family {
@@ -2056,7 +2078,6 @@ pub(crate) mod tests {
     use crate::TextCounters;
     use crate::buffer_cache::PhysicalPositionedGlyph;
     use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled, tuffy};
-    use crate::style::TextOverflow;
     use crate::text_key::WidthKey;
     use kui_types::Color;
 

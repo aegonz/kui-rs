@@ -337,11 +337,10 @@ const TEXTS: [&str; 9] = [
 /// underline where its text shaped cuts it: its pieces the shape's, to
 /// the bit, where the figure's glyphs are the shape's, ending at the
 /// glyphs' unrounded right edge as the shape's do, not at the box's edge
-/// past it; and where 1x places the digits on whole pixels (and the shape
-/// does not quite), each glyph's cut within a device pixel of the shape's
-/// from the glyph, and the last piece at the box's right edge, which is
-/// whole there. The comma and the brackets cut, the digits and the spaces
-/// do not. No shape is made to draw them.
+/// past it; where 1x places the digits on whole pixels the shape does too,
+/// and the last piece is at the box's right edge, which is whole there.
+/// The comma and the brackets cut, the digits and the spaces do not. No
+/// shape is made to draw them.
 #[test]
 fn a_figure_s_underline_pieces_match_its_shape_s() {
     let library = library();
@@ -374,10 +373,11 @@ fn a_figure_s_underline_pieces_match_its_shape_s() {
             assert!(drawn.pieces.len() > cutters.min(1), "{at}: cut: {drawn:?}");
             let shape = shaped(&mut phases, text, id, None, scale);
             assert_same_cuts(&drawn, &shape, text, &at);
-            if !snaps(size, scale) {
-                assert_eq!(drawn.xs, shape.xs, "anchor: {at}: the shape's glyphs");
-                assert_eq!(drawn.pieces, shape.pieces, "{at}");
-            } else if !text.ends_with(')') {
+            // The shape takes the table's digit pitch where the figure
+            // does: its glyphs and pieces at every scale, to the bit.
+            assert_eq!(drawn.xs, shape.xs, "anchor: {at}: the shape's glyphs");
+            assert_eq!(drawn.pieces, shape.pieces, "{at}");
+            if snaps(size, scale) && !text.ends_with(')') {
                 // To the figure's right, where 1x places the digits.
                 let right = phases.rect(node).unwrap()[2] * scale;
                 let end = drawn.pieces.last().unwrap()[1];
@@ -391,12 +391,11 @@ fn a_figure_s_underline_pieces_match_its_shape_s() {
 /// A figure drawn while its table is pending is shaped, and cuts its
 /// underline; once the table lands it is drawn from the table and cuts
 /// it in the same places, so the underline does not switch to solid: at
-/// 2x its pieces and its strike are the shape's to the bit, right ends
-/// included (the glyphs' edge, not the box's, which is a device pixel
-/// past it for these), padded with spaces or anchored at its right. (At
-/// 1x the table places the digits on whole pixels, so the glyphs
-/// themselves move, and their cuts with them, each within a device pixel
-/// from its glyph.)
+/// 1x and 2x its glyphs, pieces and strike are the shape's to the bit,
+/// right ends included (the glyphs' edge, not the box's, which is a device
+/// pixel past it for these), padded with spaces or anchored at its right.
+/// At 1x the shape takes the table's whole-pixel digit pitch, so the
+/// glyphs do not move when the table lands (the decorated fallback at 1x).
 #[test]
 fn an_underlined_figure_keeps_its_pieces_when_its_table_lands() {
     for scale in [1.0, 2.0] {
@@ -454,11 +453,9 @@ fn an_underlined_figure_keeps_its_pieces_when_its_table_lands() {
             assert!(landed.pieces.len() >= 2, "anchor: cut: {landed:?}");
             let at = format!("{text:?} landing at {scale}x");
             assert_same_cuts(&landed, before, text, &at);
-            if !snaps(14.0, scale) {
-                assert_eq!(landed.xs, before.xs, "anchor: {at}: the shape's glyphs");
-                assert_eq!(landed.pieces, before.pieces, "{at}");
-                assert_eq!(landed.strike, before.strike, "{at}: the strike");
-            }
+            assert_eq!(landed.xs, before.xs, "anchor: {at}: the shape's glyphs");
+            assert_eq!(landed.pieces, before.pieces, "{at}");
+            assert_eq!(landed.strike, before.strike, "{at}: the strike");
             assert_eq!(landed.hangs, before.hangs, "{at}: where it hangs");
             let rows = |drawn: &Drawn| drawn.strike.map(|ab| [ab[1], ab[3]]);
             assert!(rows(&landed).is_some(), "anchor: {at}: struck");

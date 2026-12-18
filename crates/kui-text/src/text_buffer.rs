@@ -78,6 +78,11 @@ impl EllipsisScratch {
 pub(crate) struct EllipsisContext<'a> {
     pub(crate) scratch: &'a mut EllipsisScratch,
     pub(crate) metrics: &'a mut Option<EllipsisMetrics>,
+    /// The shape takes the digit pitch after it is made (the engine's
+    /// shape miss, [`crate::numeric::snap_shape`]): a one-line figure that
+    /// fits its width on the pitch is kept whole, though the shaper's own
+    /// width does not fit, as its numeric table draws it.
+    pub(crate) pitch: bool,
 }
 
 /// What the ellipsis search gives [`TextBuffer::new_in_with_ellipsis`] to
@@ -179,6 +184,7 @@ impl TextBuffer {
         let mut ctx = EllipsisContext {
             scratch: &mut scratch,
             metrics: &mut metrics,
+            pitch: false,
         };
         Self::new_in_with_ellipsis(buffer, font_system, text, style, max_width, flags, &mut ctx)
     }
@@ -493,7 +499,7 @@ fn ellipsize_single_line(
 
     // Shaped as `TextBuffer::new_in` shapes a single line: unbounded.
     let whole = measure_single_line(buffer, font_system, text, style, flags);
-    if whole.width <= max_width {
+    if whole.width <= max_width || (ctx.pitch && fits_on_pitch(buffer, text, max_width)) {
         return Ellipsized::Whole {
             shaped: Some(whole),
         };
@@ -752,6 +758,19 @@ fn measure_single_line(
 ) -> Size {
     shape_into(buffer, font_system, text, style, None, flags);
     measure_buffer(buffer, 1, style.shape.letter_spacing)
+}
+
+/// Whether `buffer`, holding `text`'s one-line shape, fits `max_width` on
+/// the digit pitch ([`crate::numeric::pitched_span`]): one left-to-right
+/// line whose right edge on the pitch rounds up to at most `max_width`.
+fn fits_on_pitch(buffer: &Buffer, text: &str, max_width: f32) -> bool {
+    let mut runs = buffer.layout_runs();
+    let (Some(run), None) = (runs.next(), runs.next()) else {
+        return false;
+    };
+    !run.rtl
+        && crate::numeric::pitched_span(text, run.glyphs.iter())
+            .is_some_and(|(_, right)| right.ceil() <= max_width)
 }
 
 /// Count the VISUAL lines in a shaped buffer: one per layout run.
@@ -1662,6 +1681,7 @@ mod tests {
                     let mut ctx = EllipsisContext {
                         scratch: &mut scratch,
                         metrics: &mut cached[flag_slot],
+                        pitch: false,
                     };
                     // The buffer holds `shown`'s shape, and `size` is its
                     // measure.
@@ -1764,6 +1784,7 @@ mod tests {
         let mut ctx = EllipsisContext {
             scratch: &mut scratch,
             metrics: &mut metrics,
+            pitch: false,
         };
         let cut = ellipsize_single_line(
             &mut buffer,
@@ -1791,6 +1812,7 @@ mod tests {
         let mut ctx = EllipsisContext {
             scratch: &mut scratch,
             metrics: &mut metrics,
+            pitch: false,
         };
         let cut2 = ellipsize_single_line(
             &mut buffer,
@@ -1852,6 +1874,7 @@ mod tests {
                 let mut ctx = EllipsisContext {
                     scratch: &mut scratch,
                     metrics: &mut metrics,
+                    pitch: false,
                 };
                 let mut buffer = Buffer::new_empty(PLACEHOLDER_METRICS);
                 let before = TextCounters::this_thread();

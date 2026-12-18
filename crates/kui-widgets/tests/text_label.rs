@@ -2067,7 +2067,8 @@ fn incremental_equals_fresh_oracle_across_label_edits_and_switches() {
 /// single-line numeric style measured at `1x` before its `NumericFace` lands
 /// must re-measure and repaint once the table lands (even when only a Paint
 /// mark triggers the next frame) so its rect, baseline, and glyph replay match
-/// a fresh post-landing window bit-for-bit.
+/// a fresh post-landing window bit-for-bit. The shaper took the table's digit
+/// pitch, so the landing moves nothing: the rect is the one measured before.
 #[test]
 fn static_numeric_label_at_1x_matches_fresh_after_table_lands() {
     let lib = Arc::new(kui_text::testing::plex_sans());
@@ -2131,10 +2132,9 @@ fn static_numeric_label_at_1x_matches_fresh_after_table_lands() {
         "waiting label must re-measure on landing"
     );
     let rect_after = inc.rect(inc_label).expect("measured after landing");
-    assert_ne!(
-        rect_after[2], rect_before[2],
-        "1x numeric label width must update from shaper ({}) to snapped NumericFace ({})",
-        rect_before[2], rect_after[2]
+    assert_eq!(
+        rect_after, rect_before,
+        "the 1x numeric label keeps its rect when its table lands"
     );
     assert_eq!(inc.recheck_paint(), []);
 
@@ -2266,8 +2266,9 @@ fn button_and_toggle_with_numeric_style_take_zero_shape_numeric_path() {
 }
 
 /// `W-R6` widget landing parity: `Button` and `Toggle` with a declared numeric
-/// style at `1x` wake when the background proof lands, re-measure to 1x snapped
-/// digit pitch, and match a fresh post-landing window bit-for-bit.
+/// style at `1x` wake when the background proof lands, re-measure on the 1x
+/// digit pitch the shaper took already (so their widths stay), and match a
+/// fresh post-landing window bit-for-bit.
 #[test]
 fn button_and_toggle_numeric_at_1x_match_fresh_after_table_lands() {
     use kui_widgets::{ButtonBody, Toggle, ToggleBody};
@@ -2337,8 +2338,16 @@ fn button_and_toggle_numeric_at_1x_match_fresh_after_table_lands() {
     let (v, shown) = step_frame(&mut inc, &mut delta, false);
     assert!(shown);
     assert!(v.lane(MEASURE) >= 2);
-    assert_ne!(inc.rect(btn).unwrap()[2], btn_before[2]);
-    assert_ne!(inc.rect(tog).unwrap()[2], tog_before[2]);
+    assert_eq!(
+        inc.rect(btn).unwrap()[2],
+        btn_before[2],
+        "the button keeps its width"
+    );
+    assert_eq!(
+        inc.rect(tog).unwrap()[2],
+        tog_before[2],
+        "the toggle keeps its width"
+    );
     assert_eq!(inc.numeric_waiter_count(), 0);
     assert!(!inc.wants_frame());
     assert_eq!(inc.recheck_paint(), []);

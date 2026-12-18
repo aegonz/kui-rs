@@ -163,6 +163,14 @@ impl PositionedGlyph {
         &self.glyph
     }
 
+    /// The glyph's layout, to move it: the digit pitch
+    /// ([`crate::numeric::snap_shape`]) puts a numeric figure's pens and
+    /// advances on whole pixels.
+    #[inline]
+    pub(crate) const fn layout_mut(&mut self) -> &mut LayoutGlyph {
+        &mut self.glyph
+    }
+
     /// The glyph's key and its whole-pixel position (x, then the baseline
     /// y) relative to the text's top-left, for the run whose baseline is
     /// `line_y`, from the shape alone: the key and position cosmic-text
@@ -353,6 +361,11 @@ pub(crate) struct FitInfo {
     pub(crate) truncated: bool,
     /// Layout runs (visual lines), uncapped.
     pub(crate) line_count: u32,
+    /// Whether this numeric figure kept the shaper's geometry because the
+    /// digit pitch would have taken it past its width
+    /// ([`crate::numeric::snap_shape`]): the unbounded shape takes the
+    /// pitch, so this one is not it.
+    pub(crate) off_pitch: bool,
 }
 
 impl ShapedText {
@@ -426,6 +439,7 @@ impl ShapedText {
             rtl,
             truncated: buffer.truncated(),
             line_count: u32::try_from(glyph_runs.len()).unwrap_or(u32::MAX),
+            off_pitch: false,
         };
         // The runs `last_baseline` counts: the first `max_lines`, or all
         // of them when it is 0.
@@ -453,7 +467,9 @@ impl ShapedText {
     ///
     /// - Single-line text shapes unbounded at every width; only the
     ///   ellipsis search reads the width, and it keeps the text when its
-    ///   measured width fits (`ellipsize_single_line`'s own test).
+    ///   measured width fits (`ellipsize_single_line`'s own test), or, for
+    ///   a figure that takes the digit pitch, when its width on the pitch
+    ///   fits: the shape's own width, since it took the pitch.
     /// - Otherwise the text must be left-to-right (right-to-left lines are
     ///   anchored at the width) and its widest line must fit: cosmic-text
     ///   adds word widths in the order it measured `line_w`, so a line
@@ -512,8 +528,12 @@ impl ShapedText {
     /// Whether this shape, made at `width`, is the unbounded shape: the
     /// cache then stores it once, under `WidthKey::Unbounded`. Implies
     /// [`Self::fits`] at `width`, so the request that stored it finds it.
+    /// A figure its width kept off the digit pitch is not: the unbounded
+    /// shape takes the pitch.
     pub(crate) fn equals_unbounded_shape(&self, style: &TextStyle, width: Option<f32>) -> bool {
-        (style.shape.max_lines == 1 || !self.fit.wrapped) && self.fits(style, width)
+        (style.shape.max_lines == 1 || !self.fit.wrapped)
+            && !self.fit.off_pitch
+            && self.fits(style, width)
     }
 
     /// The glyph runs, one per laid-out line.

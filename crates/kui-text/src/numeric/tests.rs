@@ -14,7 +14,8 @@ use super::probe::{MARK_STRINGS, PAIR_STRINGS, PROBE_STRINGS, TRIPLES, for_each_
 use super::table::{NumericKey, prove_mark, prove_walked, prove_with, wait_for_worker};
 use super::walk::{HARFRUST_DEFAULT_FEATURES, WalkFeatures, WalkReport, walk};
 use super::{
-    ALL, ALPHABET, ALPHABET_LEN, FailClosed, GlyphPlace, MarkStatus, NumericFace, alphabet_bits,
+    ALL, ALPHABET, ALPHABET_LEN, FailClosed, GlyphPlace, MarkStatus, NUMERIC_CODES, NumericFace,
+    alphabet_bits, snap_places, snaps_digit_pitch,
 };
 use crate::glyph_key::NO_FACE;
 use crate::library::tests::{PLEX, TUFFY, bundled};
@@ -285,6 +286,11 @@ fn a_price_s_keys_agree_across_shape_table_and_prewarm() {
         table
             .place(price.as_bytes(), device, &mut placed)
             .expect("every byte accepted");
+        // The engine's shape takes the digit pitch where the table's
+        // figure does.
+        if snaps_digit_pitch(scale, device) {
+            snap_places(&mut placed[..price.len()]);
+        }
         let shaped = engine.shape(price, id, None, scale).expect("declared");
         let run = shaped.displayed_runs().first().expect("one line");
         let theirs: Vec<_> = run.located().collect();
@@ -328,6 +334,7 @@ fn a_static_face_proves_one_table_for_two_weights() {
         table
             .place(figures.as_bytes(), 13.0, &mut placed)
             .expect("every byte accepted");
+        snap_places(&mut placed[..figures.len()]);
         let shaped = engine.shape(figures, id, None, 1.0).expect("declared");
         let run = shaped.displayed_runs().first().expect("one line");
         let theirs: Vec<_> = run.located().collect();
@@ -660,6 +667,210 @@ fn plex_proves_its_marks() {
         3 * MARK_STRINGS + 3 * PAIR_STRINGS + u32::try_from(TRIPLES.len()).unwrap()
     );
     assert_eq!(table.proof().walker_misses, 0);
+}
+
+/// The digit pitch on both paths (ruling B1 (c)): at 1x, 13 px, every
+/// string of one to three codes Plex's table places (its alphabet and the
+/// two spaces) has, through the engine's shape, the table's snapped
+/// figure's glyph keys (x bins included), positions and width, so a
+/// figure does not move when its table lands. Text no table could place
+/// (Arabic-Indic digits, a letter) keeps the shaper's geometry.
+#[test]
+fn the_shaper_takes_the_tables_digit_pitch() {
+    let library = bundled()
+        .font_data(PLEX)
+        .default_family("IBM Plex Sans")
+        .build();
+    let style = numeric_style("IBM Plex Sans");
+    let table = prove_face_and_marks(&library, &style, &[NBSP, NNBSP], &|_| false);
+    let codes: Vec<u8> = NUMERIC_CODES
+        .into_iter()
+        .filter(|code| table.accepts(*code))
+        .collect();
+    assert_eq!(codes.len(), ALPHABET_LEN + 2);
+    let mut engine = TextEngine::new(&library);
+    let id = engine.style(&style);
+    assert!(snaps_digit_pitch(1.0, 13.0));
+    let mut out = [GlyphPlace::default(); 3];
+    let mut compared = 0;
+    let mut mismatches = Vec::new();
+    super::probe::for_each_string_over(&codes, 3, |bytes| {
+        let text: String = bytes
+            .iter()
+            .map(|code| super::code_char(super::alphabet_index(*code).expect("a code")))
+            .collect();
+        table.place(bytes, 13.0, &mut out).expect("accepted");
+        let right = snap_places(&mut out[..bytes.len()]);
+        let shaped = engine.shape(&text, id, None, 1.0).expect("declared");
+        let run = shaped.displayed_runs().first().expect("one line");
+        let theirs: Vec<_> = run.located().collect();
+        let ours: Vec<_> = out[..bytes.len()]
+            .iter()
+            .map(|glyph| table.locate(glyph, 13.0, 1.0, run.line_y()))
+            .collect();
+        compared += 1;
+        let width = right.ceil();
+        if ours != theirs || shaped.width() != width {
+            mismatches.push(format!("{text:?}: {} against {}", shaped.width(), width));
+        }
+    });
+    assert_eq!(compared, 21 + 21 * 21 + 21 * 21 * 21);
+    assert!(
+        mismatches.is_empty(),
+        "{} of {compared}: {mismatches:?}",
+        mismatches.len()
+    );
+
+    // Not a figure a table could place (digits past ASCII, a letter): the
+    // shaper's own geometry, bit for bit.
+    let mut fonts = library.font_system();
+    let mut scaled = style;
+    scaled.font_size = 13.0;
+    for text in ["\u{661}\u{662}.\u{663}", "TEMP 184.25"] {
+        let plain = engine_shape(&mut fonts, text, &scaled, 1.0);
+        let shaped = engine.shape(text, id, None, 1.0).expect("declared");
+        assert_eq!(layouts(shaped), layouts(&plain), "{text:?}");
+        assert_eq!(shaped.width(), plain.width(), "{text:?}");
+    }
+}
+
+/// Each glyph's pen and advance in `shaped`'s first line, as bits.
+fn layouts(shaped: &ShapedText) -> Vec<[u32; 2]> {
+    shaped.glyph_runs[0]
+        .glyphs
+        .iter()
+        .map(|glyph| [glyph.layout().x.to_bits(), glyph.layout().w.to_bits()])
+        .collect()
+}
+
+/// An ellipsized style's figure takes the digit pitch only while it still
+/// fits its width (ruling amendment): at a width between the shaper's and
+/// the pitch's, the shape keeps the shaper's geometry, whole and inside
+/// the width, and the table's figure on the pitch is too wide there, so it
+/// falls back to that same shape. Unbounded, the figure takes the pitch.
+#[test]
+fn an_ellipsized_figure_on_the_pitch_keeps_inside_its_width() {
+    let library = bundled()
+        .font_data(PLEX)
+        .default_family("IBM Plex Sans")
+        .build();
+    let style = numeric_style("IBM Plex Sans").overflow(crate::TextOverflow::Ellipsis);
+    let table = prove_face(&library, &style);
+    let mut engine = TextEngine::new(&library);
+    let id = engine.style(&style);
+    let mut fonts = library.font_system();
+    let mut scaled = style;
+    scaled.font_size = 13.0;
+    let mut out = [GlyphPlace::default(); 8];
+    // The first run of digits the pitch widens past the shaper's width.
+    let (text, plain, pitched) = (1..=8)
+        .find_map(|n| {
+            let text = &"12345678"[..n];
+            let plain = engine_shape(&mut fonts, text, &scaled, 1.0);
+            table.place(text.as_bytes(), 13.0, &mut out)?;
+            let pitched = snap_places(&mut out[..n]).ceil();
+            (pitched > plain.width()).then_some((text, plain, pitched))
+        })
+        .expect("a figure the pitch widens");
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let limit = plain.width() as u32;
+    assert!(
+        pitched > limit as f32,
+        "the table's figure is too wide: it falls back"
+    );
+    let shaped = engine.shape(text, id, Some(limit), 1.0).expect("declared");
+    assert!(
+        !shaped.fit.truncated,
+        "{text:?} whole at the shaper's width"
+    );
+    assert_eq!(
+        layouts(shaped),
+        layouts(&plain),
+        "{text:?}: the shaper's geometry"
+    );
+    assert!(shaped.width() <= limit as f32, "no overflow");
+    // The shape its width kept off the pitch is not the unbounded shape:
+    // the cache does not serve it for a request with no width, nor the
+    // unbounded shape for the width.
+    let free = engine.shape(text, id, None, 1.0).expect("declared");
+    assert_eq!(free.width(), pitched, "{text:?} unbounded takes the pitch");
+    let again = engine.shape(text, id, Some(limit), 1.0).expect("declared");
+    assert!(again.width() <= limit as f32, "no overflow after");
+}
+
+/// The mirror: a figure the pitch narrows, at a width between the pitch's
+/// and the shaper's, fits whole on the pitch, as the table's figure does
+/// there. The ellipsis search keeps it whole, from the line it shaped
+/// (one shape), and the shape takes the pitch. A pixel narrower, it is
+/// cut. Each width's geometry is one whether a shape with no width was
+/// cached first or not.
+#[test]
+fn an_ellipsized_figure_the_pitch_narrows_draws_whole() {
+    let library = bundled()
+        .font_data(PLEX)
+        .default_family("IBM Plex Sans")
+        .build();
+    let base = numeric_style("IBM Plex Sans").overflow(crate::TextOverflow::Ellipsis);
+    let table = prove_face(&library, &base);
+    let mut fonts = library.font_system();
+    let mut out = [GlyphPlace::default(); 8];
+    // The first size and run of digits the pitch narrows below the
+    // shaper's width by a whole pixel's room.
+    let (style, text, pitched) = (9_u8..=24)
+        .flat_map(|size| (1..=8).map(move |n| (f32::from(size), n)))
+        .find_map(|(size, n)| {
+            let text = &"12345678"[..n];
+            let style = base.font_size(size);
+            let plain = engine_shape(&mut fonts, text, &style, 1.0);
+            table.place(text.as_bytes(), size, &mut out)?;
+            let pitched = snap_places(&mut out[..n]).ceil();
+            (pitched < plain.width()).then_some((style, text, pitched))
+        })
+        .expect("a figure the pitch narrows");
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let limit = pitched as u32;
+    // Each width's layout, in a fresh engine, `widths[0]` shaped first: a
+    // miss shapes once, the first always misses.
+    let shape = |widths: [Option<u32>; 2]| {
+        let mut engine = TextEngine::new(&library);
+        let id = engine.style(&style);
+        let mut first = true;
+        widths.map(|width| {
+            let before = engine.shape_invocations();
+            let shaped = Arc::clone(engine.shape(text, id, width, 1.0).expect("declared"));
+            let made = engine.shape_invocations() - before;
+            assert!(
+                made == 1 || (made == 0 && !first),
+                "{text:?} at {width:?}: {made} shapes"
+            );
+            first = false;
+            let cut = width == Some(limit - 1);
+            assert_eq!(shaped.fit.truncated, cut, "{text:?} at {width:?}: cut");
+            if !cut {
+                assert_eq!(
+                    shaped.width(),
+                    pitched,
+                    "{text:?} at {width:?}: whole on the pitch"
+                );
+            }
+            layouts(&shaped)
+        })
+    };
+    let [bounded, free] = shape([Some(limit), None]);
+    assert_eq!(bounded, free, "{text:?}: whole at {limit} as with no width");
+    assert_eq!(
+        shape([None, Some(limit)]),
+        [free.clone(), free.clone()],
+        "{text:?} at {limit}: in either order"
+    );
+    let [cut, whole] = shape([Some(limit - 1), None]);
+    assert_eq!(whole, free, "{text:?}: with no width after a cut");
+    assert_eq!(
+        shape([None, Some(limit - 1)]),
+        [free, cut],
+        "{text:?} at {}: in either order",
+        limit - 1
+    );
 }
 
 #[test]

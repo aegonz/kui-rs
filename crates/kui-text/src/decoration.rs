@@ -1221,8 +1221,8 @@ mod engine_tests {
     }
 
     /// `text`'s underline cuts drawn from `id`'s landed numeric table at
-    /// `scale`, placed as the table places it (no 1x pitch snap: that is
-    /// the window's), into a list of `room`.
+    /// `scale`, placed as a window places it (on the digit pitch in the
+    /// hinted regime, as the shaper's figure is), into a list of `room`.
     fn numeric_cuts(
         engine: &mut TextEngine,
         text: &str,
@@ -1236,6 +1236,9 @@ mod engine_tests {
         let mut placed = [crate::GlyphPlace::default(); 48];
         let placed = &mut placed[..text.len()];
         table.place(text.as_bytes(), size, placed).expect("placed");
+        if crate::snaps_digit_pitch(scale, size) {
+            crate::snap_places(placed);
+        }
         let line_y = table.baseline(size, size * style.shape.line_height);
         let mut out = vec![[0.0; 2]; room];
         engine
