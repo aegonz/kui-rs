@@ -10,6 +10,7 @@ use kui_core::phase::{
     Action, EventCx, Lease, Lens, LensAt, LensAtMut, Marks, PlaceCx, Rd, State, StateId, lane,
 };
 
+use crate::ValueSource;
 use crate::label::LabelSource;
 
 use super::group::Seg;
@@ -174,142 +175,69 @@ impl<S: State, C: CopyCell<u8>> CountSource for LensAt<S, C> {
 
 /// A source for a 32-bit per-segment bitmask.
 ///
-/// Accepts `()` (all clear), static `u32`, [`Lens`], or [`LensAt`] over a
-/// `u32` cell for [`super::Segmented::blocked`] and
-/// [`super::Segmented::disabled`]. Read in Paint and input handlers only.
-/// Sealed.
-pub trait MaskSource: sealed::Sealed + Copy + PartialEq + Send + 'static {
+/// For [`super::Segmented::blocked`] and [`super::Segmented::disabled`]:
+/// any [`ValueSource<u32>`](crate::ValueSource), so `()` (all clear), a
+/// static `u32`, or a [`Lens`], [`LensAt`] or [`LensAtMut`] over a `u32`
+/// cell. Read in Paint and input handlers only.
+pub trait MaskSource: ValueSource<u32> {
     /// Read the bitmask in `Paint`.
     #[doc(hidden)]
-    fn read_mask(self, rd: &Rd<'_, lane::Paint>) -> u32;
+    #[inline]
+    fn read_mask(self, rd: &Rd<'_, lane::Paint>) -> u32 {
+        self.read_value(rd)
+    }
 
-    /// Untracked read of the bitmask in an input handler or cursor query.
+    /// Untracked read of the bitmask in an input handler or cursor query:
+    /// all clear when its state is gone.
     #[doc(hidden)]
-    fn peek_mask(self, lease: &Lease<'_>) -> u32;
-}
-
-impl MaskSource for () {
-    #[inline]
-    fn read_mask(self, _rd: &Rd<'_, lane::Paint>) -> u32 {
-        0
-    }
-
-    #[inline]
-    fn peek_mask(self, _lease: &Lease<'_>) -> u32 {
-        0
-    }
-}
-
-impl sealed::Sealed for u32 {}
-impl MaskSource for u32 {
-    #[inline]
-    fn read_mask(self, _rd: &Rd<'_, lane::Paint>) -> u32 {
-        self
-    }
-
-    #[inline]
-    fn peek_mask(self, _lease: &Lease<'_>) -> u32 {
-        self
-    }
-}
-
-impl<S: State, C: CopyCell<u32>> MaskSource for Lens<S, C> {
-    #[inline]
-    fn read_mask(self, rd: &Rd<'_, lane::Paint>) -> u32 {
-        rd.field(self).read(rd)
-    }
-
     #[inline]
     fn peek_mask(self, lease: &Lease<'_>) -> u32 {
-        lease
-            .state(self.state())
-            .map_or(0, |s| self.get(s).peek(lease))
+        self.peek_value(lease).unwrap_or(0)
     }
 }
 
-impl<S: State, C: CopyCell<u32>> MaskSource for LensAt<S, C> {
-    #[inline]
-    fn read_mask(self, rd: &Rd<'_, lane::Paint>) -> u32 {
-        rd.field_at(self).read(rd)
-    }
+impl<X: ValueSource<u32>> MaskSource for X {}
 
-    #[inline]
-    fn peek_mask(self, lease: &Lease<'_>) -> u32 {
-        lease
-            .state(self.state())
-            .map_or(0, |s| self.get(s).peek(lease))
-    }
-}
-
-/// A boolean source read in `Paint` (and peeked untracked in input handlers).
+/// A boolean source read in `Paint` and peeked untracked in input handlers.
 ///
-/// Used by [`super::Hint::disabled`], [`crate::Button::staged`],
-/// [`crate::Button::blocked`], [`crate::Toggle::blocked`],
-/// [`crate::ActionPad::blocked`], [`crate::NumField::blocked`], and
-/// [`crate::NumField::stale`]: accepts `()` (`false`), static `bool`, [`Lens`],
-/// or [`LensAt`] over a `bool` cell (`Local`, `Latest`, or `Shared`). Sealed.
-pub trait BoolSource: sealed::Sealed + Copy + PartialEq + Send + 'static {
+/// Any [`ValueSource<bool>`](crate::ValueSource), so `()` (`false`), a
+/// static `bool`, or a [`Lens`], [`LensAt`] or [`LensAtMut`] over a `bool`
+/// cell (`Local`, `Latest` or `Shared`).
+///
+/// Used by [`super::Hint::disabled`], [`crate::Button::blocked`],
+/// [`crate::Toggle::blocked`], [`crate::ActionPad::blocked`],
+/// [`crate::NumField::blocked`], and [`crate::NumField::stale`]. Any value
+/// source of a `bool` is one:
+///
+/// ```
+/// use kui_widgets::{Button, Toggle, ValueSource};
+///
+/// fn toggle_blocked_when<V: ValueSource<bool>>(when: V) -> Toggle<(), V> {
+///     Toggle::new(false, ()).blocked(when)
+/// }
+///
+/// fn button_blocked_when<V: ValueSource<bool>>(when: V) {
+///     let _ = Button::new(()).blocked(when);
+/// }
+/// ```
+pub trait BoolSource: ValueSource<bool> {
     /// Read the boolean in `Paint`.
     #[doc(hidden)]
-    fn read_bool(self, rd: &Rd<'_, lane::Paint>) -> bool;
+    #[inline]
+    fn read_bool(self, rd: &Rd<'_, lane::Paint>) -> bool {
+        self.read_value(rd)
+    }
 
-    /// Untracked read of the boolean for input handling.
+    /// Untracked read of the boolean for input handling: `false` when its
+    /// state is gone.
     #[doc(hidden)]
-    fn peek_bool(self, lease: &Lease<'_>) -> bool;
-}
-
-impl BoolSource for () {
-    #[inline]
-    fn read_bool(self, _rd: &Rd<'_, lane::Paint>) -> bool {
-        false
-    }
-
-    #[inline]
-    fn peek_bool(self, _lease: &Lease<'_>) -> bool {
-        false
-    }
-}
-
-impl sealed::Sealed for bool {}
-impl BoolSource for bool {
-    #[inline]
-    fn read_bool(self, _rd: &Rd<'_, lane::Paint>) -> bool {
-        self
-    }
-
-    #[inline]
-    fn peek_bool(self, _lease: &Lease<'_>) -> bool {
-        self
-    }
-}
-
-impl<S: State, C: CopyCell<bool>> BoolSource for Lens<S, C> {
-    #[inline]
-    fn read_bool(self, rd: &Rd<'_, lane::Paint>) -> bool {
-        rd.field(self).read(rd)
-    }
-
     #[inline]
     fn peek_bool(self, lease: &Lease<'_>) -> bool {
-        lease
-            .state(self.state())
-            .is_some_and(|s| self.get(s).peek(lease))
+        self.peek_value(lease).unwrap_or(false)
     }
 }
 
-impl<S: State, C: CopyCell<bool>> BoolSource for LensAt<S, C> {
-    #[inline]
-    fn read_bool(self, rd: &Rd<'_, lane::Paint>) -> bool {
-        rd.field_at(self).read(rd)
-    }
-
-    #[inline]
-    fn peek_bool(self, lease: &Lease<'_>) -> bool {
-        lease
-            .state(self.state())
-            .is_some_and(|s| self.get(s).peek(lease))
-    }
-}
+impl<X: ValueSource<bool>> BoolSource for X {}
 
 /// What a [`super::Segmented`] runs when a segment is activated (clicked or
 /// selected by keyboard): `()` (no-op), [`Action<S, M, u8>`], or `Option<A>`.

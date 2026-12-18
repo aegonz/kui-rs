@@ -178,6 +178,13 @@ kui_core::state! {
     }
 }
 
+kui_core::state! {
+    /// A second state, which a box can show and the app can remove.
+    struct Aside {
+        on: Local<bool>,
+    }
+}
+
 /// Row `at`'s cell (`#[inline(never)]`, so every lens holds one address).
 #[inline(never)]
 fn picked(page: &Page, at: u32) -> &Local<bool> {
@@ -231,11 +238,16 @@ enum Show {
     /// A box bound through a lens that reads `picked[0]` and writes
     /// `picked[1]`.
     Crossed,
+    /// A box showing [`Aside`]'s `on`, handing each change to the app.
+    Aside,
+    /// As `Of`, mixed while [`Aside`]'s `on` is.
+    AsideMixed,
 }
 
 #[derive(PartialEq)]
 struct View {
     st: StateId<Page>,
+    aside: StateId<Aside>,
     show: Show,
     style: StyleId,
 }
@@ -293,6 +305,12 @@ impl Component for View {
                 let crossed = LensAtMut::new(st, picked, picked_next_mut, 0);
                 ui.add(Checkbox::bind(crossed));
             }
+            Show::Aside => {
+                ui.add(Checkbox::of(Aside::on(self.aside), told));
+            }
+            Show::AsideMixed => {
+                ui.add(Checkbox::of(Page::on(st), told).mixed(Aside::on(self.aside)));
+            }
         });
     }
 }
@@ -337,6 +355,7 @@ struct Window {
     delta: FrameDelta,
     pending: Pending,
     st: StateId<Page>,
+    aside: StateId<Aside>,
     t0: Instant,
     now: Duration,
 }
@@ -369,7 +388,15 @@ impl Window {
             picked: (0..ROWS).map(|_| cx.local(false)).collect(),
             bubbled: cx.local([0; 2]),
         });
-        let inner = themes.root(View { st, show, style });
+        let aside = lease.insert_state(|cx| Aside {
+            on: cx.local(false),
+        });
+        let inner = themes.root(View {
+            st,
+            aside,
+            show,
+            style,
+        });
         let mut phases = unrooted.root(BubbleRoot { inner, st });
         let root = phases.root();
         phases
@@ -382,6 +409,7 @@ impl Window {
             delta: FrameDelta::with_capacity(CAP),
             pending: Pending::default(),
             st,
+            aside,
             t0: Instant::now(),
             now: Duration::ZERO,
         };
@@ -510,6 +538,31 @@ impl Window {
     fn click(&mut self, node: NodeId, dx: f32) -> [u64; 5] {
         let [x0, y0, _, y1] = self.bounds(node);
         self.click_at(Point::new(x0 + dx, 0.5 * (y0 + y1)))
+    }
+
+    /// A click on `node`, handled with no frame after it: a box that shows
+    /// a state that is gone would panic in its next Paint.
+    fn click_unpainted(&mut self, node: NodeId) {
+        let [x0, y0, _, y1] = self.bounds(node);
+        let at = Point::new(x0 + 10.0, 0.5 * (y0 + y1));
+        let stamp = Stamp::at(Instant::now());
+        for input in [
+            Input::Down {
+                button: Pointer::Primary,
+                at,
+                modifiers: Modifiers::NONE,
+                stamp,
+            },
+            Input::Up {
+                button: Pointer::Primary,
+                at,
+                modifiers: Modifiers::NONE,
+                stamp,
+            },
+        ] {
+            self.pending.push(input);
+        }
+        self.phases.dispatch(&mut self.pending, Instant::now());
     }
 
     /// `inputs`, then a frame.
@@ -666,6 +719,48 @@ fn of_changes_nothing_until_the_app_does() {
     });
     assert_eq!(by_app, ONE_PAINT);
     assert!(window.drawn_on(node));
+}
+
+/// A click that reaches a box after the app removed the state it shows,
+/// before the view drops the box, asks for nothing: there is no value to
+/// change from. The same click asked before the removal.
+#[test]
+fn a_box_whose_state_is_gone_asks_for_nothing() {
+    let mut window = Window::new(Show::Aside);
+    let node = window.the_box();
+    let _ = window.click(node, 10.0);
+    let asked = Change {
+        from: false,
+        to: true,
+    };
+    assert_eq!(window.seen(), Some((asked, false)), "the control: it asks");
+    let aside = window.aside;
+    assert!(window.phases.lease().remove_state(aside), "removed");
+    window.click_unpainted(node);
+    assert_eq!(
+        window.read(|page, lease| *page.runs.get(lease)),
+        1,
+        "nothing more asked"
+    );
+}
+
+/// A box whose mixed cell's state is gone is not mixed: a click on a box
+/// that is on asks for off.
+#[test]
+fn a_box_whose_mixed_state_is_gone_is_not_mixed() {
+    let mut window = Window::new(Show::AsideMixed);
+    let node = window.the_box();
+    let _ = window.write(|page, marks| {
+        let _ = page.on.set(marks, true);
+    });
+    let aside = window.aside;
+    assert!(window.phases.lease().remove_state(aside), "removed");
+    window.click_unpainted(node);
+    let asked = Change {
+        from: true,
+        to: false,
+    };
+    assert_eq!(window.seen(), Some((asked, true)), "off, not on");
 }
 
 /// A mixed box shows its dash on the on face whatever its value,

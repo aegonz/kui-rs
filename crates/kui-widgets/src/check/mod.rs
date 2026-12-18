@@ -10,13 +10,12 @@ use kui_records::Paint;
 use kui_text::StyleId;
 
 use crate::button::Interaction;
-use crate::change::{Bind, Change, OnChange, Put};
+use crate::change::{Bind, Change, OnChange, Put, ValueSource};
 use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled};
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
 use crate::icon::{Glyph, IconSize, paint_icon};
 use crate::kinds;
 use crate::look::{WidgetInput, WidgetProps};
-use crate::segmented::BoolSource;
 use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
@@ -107,7 +106,10 @@ impl Checkbox {
     /// that hands each change to `on_change`; until the app writes the
     /// cell, nothing changes.
     #[must_use]
-    pub const fn of<V: BoolSource, C: OnChange<bool>>(value: V, on_change: C) -> Checkbox<V, C> {
+    pub const fn of<V: ValueSource<bool>, C: OnChange<bool>>(
+        value: V,
+        on_change: C,
+    ) -> Checkbox<V, C> {
         Checkbox {
             value,
             on_change,
@@ -123,16 +125,14 @@ impl Checkbox {
     /// own frame. The same as `of(source, Put(lens))`, reading through the
     /// lens itself or, for an element, its read-only `LensAt`.
     #[must_use]
-    pub fn bind<B>(lens: B) -> Checkbox<B::Read, Put<B>>
-    where
-        B: Bind<bool>,
-        B::Read: BoolSource,
-    {
+    pub fn bind<B: Bind<bool>>(lens: B) -> Checkbox<B::Read, Put<B>> {
         Self::of(lens.source(), Put(lens))
     }
 }
 
-impl<V: BoolSource, C: OnChange<bool>, X: BoolSource, Blk: BoolSource> Checkbox<V, C, X, Blk> {
+impl<V: ValueSource<bool>, C: OnChange<bool>, X: ValueSource<bool>, Blk: ValueSource<bool>>
+    Checkbox<V, C, X, Blk>
+{
     /// Also runs `also` with each change, after what the box does already
     /// (for a bound box, after the cell is written).
     #[must_use]
@@ -150,7 +150,7 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource, Blk: BoolSource> Checkbox<
     /// Mixed while `mixed` is true: the dash shows, whatever the value is,
     /// and a click asks for on. The app clears it, or derives it.
     #[must_use]
-    pub fn mixed<Y: BoolSource>(self, mixed: Y) -> Checkbox<V, C, Y, Blk> {
+    pub fn mixed<Y: ValueSource<bool>>(self, mixed: Y) -> Checkbox<V, C, Y, Blk> {
         Checkbox {
             value: self.value,
             on_change: self.on_change,
@@ -169,7 +169,7 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource, Blk: BoolSource> Checkbox<
     /// alone, for a box the app holds back but does not stop. While it is
     /// blocked, hover and press do not show; its focus ring does.
     #[must_use]
-    pub fn blocked<Y: BoolSource>(self, blocked: Y) -> Checkbox<V, C, X, Y> {
+    pub fn blocked<Y: ValueSource<bool>>(self, blocked: Y) -> Checkbox<V, C, X, Y> {
         Checkbox {
             value: self.value,
             on_change: self.on_change,
@@ -195,7 +195,7 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource, Blk: BoolSource> Checkbox<
     }
 }
 
-impl<V: BoolSource, C: OnChange<bool>, X: BoolSource, Blk: BoolSource> Widget
+impl<V: ValueSource<bool>, C: OnChange<bool>, X: ValueSource<bool>, Blk: ValueSource<bool>> Widget
     for Checkbox<V, C, X, Blk>
 {
     type Body = CheckboxBody<V, C, X, Blk>;
@@ -245,7 +245,7 @@ type Holds<V, C, X, Blk> = fn() -> (V, C, X, Blk);
 /// The chrome left of a label: the box's hit square and the gap.
 const LABEL_CHROME: f32 = MIN_HIT + LABEL_GAP;
 
-impl<V: BoolSource, C: OnChange<bool>, X: BoolSource, Blk: BoolSource> Body
+impl<V: ValueSource<bool>, C: OnChange<bool>, X: ValueSource<bool>, Blk: ValueSource<bool>> Body
     for CheckboxBody<V, C, X, Blk>
 {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -267,9 +267,9 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource, Blk: BoolSource> Body
         if !enabled && !cx.is_recheck() {
             self.interaction.release();
         }
-        let mixed = check.mixed.read_bool(rd);
-        let on = mixed || check.value.read_bool(rd);
-        let blocked = check.blocked.read_bool(rd);
+        let mixed = check.mixed.read_value(rd);
+        let on = mixed || check.value.read_value(rd);
+        let blocked = check.blocked.read_value(rd);
         // A recheck draws as Paint would and changes nothing.
         if !cx.is_recheck() {
             self.on = on;
@@ -357,9 +357,12 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource, Blk: BoolSource> Body
             let node = cx.node();
             cx.lease().dirty(node, PAINT_LANE);
         }
-        if out.activate {
-            let from = value.peek_bool(cx.lease());
-            let to = mixed.peek_bool(cx.lease()) || !from;
+        // A box whose value's state is gone asks for nothing; a mixed
+        // cell whose state is gone is not mixed.
+        if out.activate
+            && let Some(from) = value.peek_value(cx.lease())
+        {
+            let to = mixed.peek_value(cx.lease()).unwrap_or(false) || !from;
             on_change.change(cx.lease(), Change { from, to });
         }
         out.handled

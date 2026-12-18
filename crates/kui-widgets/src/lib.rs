@@ -247,7 +247,7 @@ pub use button::{
     Button, ButtonBody, Click, CueTrigger, CueWatch, Interaction, Response, button_state,
 };
 pub use catalog::{Catalog, WIDGETS};
-pub use change::{Bind, Change, OnChange, Put};
+pub use change::{Bind, Change, Commit, OnChange, OnCommit, Put, ReadSource, To, ValueSource};
 pub use chassis::{CUES, Cue, Cues};
 pub use check::{Checkbox, CheckboxBody};
 pub use chip::{
