@@ -460,8 +460,10 @@ fn a_deleted_selection_a_typed_one_and_a_word_delete_join_their_runs() {
     rig.select(2, 4);
     rig.delete(EditDirection::Backward, 2);
     assert_eq!((rig.text(), rig.groups()), ("aef", 1));
-    assert_eq!(&rig.history.arena[..], b"bcd");
+    // The selection's bytes, then the Backspace's, reversed, until the undo.
+    assert_eq!(&rig.history.arena[..], b"cdb");
     let _ = rig.undo().expect("the run");
+    assert_eq!(&rig.history.arena[..], b"bcd");
     assert_eq!(
         (rig.text(), rig.selection()),
         ("abcdef", Selection { anchor: 2, head: 4 })
@@ -490,7 +492,82 @@ fn a_deleted_selection_a_typed_one_and_a_word_delete_join_their_runs() {
     let dir = EditDirection::Backward;
     let _ = rig.edit(Edit::Delete { dir, unit }, Delete);
     assert_eq!((rig.text(), rig.groups()), ("one ", 1));
+    assert_eq!(&rig.history.arena[..], b"owt");
+    let _ = rig.undo().expect("the run");
+    assert_eq!((rig.text(), rig.selection()), ("one two", caret(7)));
     assert_eq!(&rig.history.arena[..], b"two");
+}
+
+/// A deleted selection and the Backspaces and word deletes after it are
+/// one group at any length, over characters of any size: one undo puts
+/// the exact text and selection back, and a redo and an undo again keep
+/// it.
+#[test]
+fn a_mixed_backspace_run_undoes_in_one_step() {
+    let mut rig = Rig::new("ab é\u{1F44D}\u{1F3FD} wörd 日本xyz");
+    let full = rig.text().to_owned();
+    let start = full.find("xyz").expect("the selection");
+    rig.select(start, full.len());
+    rig.delete(EditDirection::Backward, 3);
+    let unit = EditUnit::Word;
+    let dir = EditDirection::Backward;
+    let _ = rig.edit(Edit::Delete { dir, unit }, Delete);
+    rig.delete(EditDirection::Backward, 3);
+    let after = rig.text().to_owned();
+    assert!(after.len() + 12 < full.len(), "{after:?}");
+    assert_eq!(rig.groups(), 1, "{:?}", rig.history);
+    rig.check();
+    let selected = Selection {
+        anchor: start,
+        head: full.len(),
+    };
+    let _ = rig.undo().expect("the run");
+    assert_eq!((rig.text(), rig.selection()), (full.as_str(), selected));
+    let _ = rig.redo().expect("the run again");
+    assert_eq!(rig.text(), after);
+    let _ = rig.undo().expect("the run, again");
+    assert_eq!((rig.text(), rig.selection()), (full.as_str(), selected));
+    rig.check();
+
+    let full = "x".repeat(1 << 20);
+    let mut rig = Rig::new(&full);
+    rig.select(1, full.len() - 1);
+    rig.delete(EditDirection::Backward, 2);
+    assert_eq!((rig.text(), rig.groups()), ("x", 1));
+    let _ = rig.undo().expect("the run");
+    assert_eq!(rig.text(), full);
+}
+
+/// A Backspace after a 1 MiB deleted selection joins its group for what
+/// one after a 1-byte deleted selection does: it moves its own bytes, not
+/// the group's. The least of 5 rounds.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_backspace_costs_the_same_after_any_deleted_selection() {
+    use kui_counters::cpu::CpuReading;
+
+    let backspace = |selected: usize| {
+        (0..5)
+            .map(|_| {
+                let mut rig = Rig::new(&"x".repeat(selected + 2));
+                rig.select(1, selected + 1);
+                rig.delete(EditDirection::Backward, 1);
+                rig.history.arena.reserve(64);
+                let before = CpuReading::start();
+                rig.delete(EditDirection::Backward, 1);
+                let spent = CpuReading::end().since(before).thread_instructions;
+                assert_eq!((rig.text(), rig.groups()), ("x", 1));
+                spent
+            })
+            .min()
+            .expect("a round")
+    };
+    let byte = backspace(1);
+    let large = backspace(1 << 20);
+    assert!(
+        large < byte + byte / 4 + 1_000,
+        "a Backspace after a 1 MiB deleted selection retired {large} instructions; after 1 byte, {byte}"
+    );
 }
 
 /// A reconversion of committed text is one change: the text it began

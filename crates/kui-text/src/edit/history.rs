@@ -6,7 +6,10 @@
 //!   the bytes it inserted, both kept in one byte arena, and the selection
 //!   before and after it. A typing run extends its group's inserted bytes,
 //!   and a Backspace or Forward Delete run its removed bytes, so a run of
-//!   any length is one record, and its undo is one splice.
+//!   any length is one record, and its undo is one splice. A Backspace's
+//!   bytes come before its run's in the text, so it keeps them reversed
+//!   after the run's, a cost of its own bytes whatever the run's length;
+//!   the run's undo puts them in the text's order once.
 //! - **Groups.** A typed insert at the caret joins the typing group before
 //!   it; a delete next to the deletes before it, the same way, joins
 //!   theirs. A paste or a cut is a group of its own. A caret move, a
@@ -131,6 +134,11 @@ struct Entry {
     after: [u32; 2],
     kind: UndoKind,
     stamp: Option<u64>,
+    /// The bytes at the end of the removed ones that a Backspace run added
+    /// out of order: each Backspace's reversed, newest last, so reversed
+    /// as one they read in the text's order, and they go before the rest.
+    /// Zero once the group's undo has [settled](TextHistory::settle) it.
+    reversed: u32,
 }
 
 impl Entry {
@@ -279,6 +287,7 @@ impl TextHistory {
             return None;
         }
         let index = self.entries.len().checked_sub(self.redo + 1)?;
+        self.settle(index);
         let entry = self.entries[index];
         let applied = self.swap(
             buffer,
@@ -492,6 +501,7 @@ impl TextHistory {
                 after,
                 kind,
                 stamp: None,
+                reversed: 0,
             });
             self.open = if joins {
                 opens(kind, copied, before)
@@ -539,16 +549,19 @@ impl TextHistory {
                     && at == top_at
                     && copied.at + copied.removed == top_at =>
             {
-                // Its bytes come before the run's.
-                let run = top.bytes as usize..copied.bytes + copied.removed;
-                self.arena[run].rotate_right(copied.removed);
+                // Its bytes come before the run's: kept reversed after
+                // them, they cost their own length, not the run's.
+                self.arena[copied.bytes..copied.bytes + copied.removed].reverse();
                 top.at = to_u32(copied.at);
                 top.removed = to_u32(top.removed as usize + copied.removed);
+                top.reversed = to_u32(top.reversed as usize + copied.removed);
                 self.open = Some(Joins::Backward);
             }
             (UndoKind::Delete, Joins::Forward | Joins::Either)
                 if copied.inserted == 0 && top.inserted == 0 && at == top_at && copied.at == at =>
             {
+                // A run that took a Backspace is open only to Backspaces.
+                debug_assert_eq!(top.reversed, 0);
                 top.removed = to_u32(top.removed as usize + copied.removed);
                 self.open = Some(Joins::Forward);
             }
@@ -556,6 +569,22 @@ impl TextHistory {
         }
         top.after = after;
         true
+    }
+
+    /// Put the group at `index`'s removed bytes in the text's order, before
+    /// its undo: a Backspace run kept its newer bytes reversed after its
+    /// first ones, so one reversal orders them and one rotation puts them
+    /// first. A cost of the group's length, once, as its undo's splice.
+    fn settle(&mut self, index: usize) {
+        let entry = &mut self.entries[index];
+        let reversed = entry.reversed as usize;
+        if reversed == 0 {
+            return;
+        }
+        entry.reversed = 0;
+        let removed = entry.removed_bytes();
+        self.arena[removed.end - reversed..removed.end].reverse();
+        self.arena[removed].rotate_right(reversed);
     }
 
     /// Drop the undone groups: a new change makes their redo meaningless.
