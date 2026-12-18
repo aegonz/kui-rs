@@ -1328,6 +1328,11 @@ impl<'a> EventCx<'a> {
     /// ends before a dispatch's first input. A tooltip starts its delay for
     /// a true one and waits out a false one.
     ///
+    /// A gone node's `Leave` (a hovered node that unmounted, heard at the
+    /// next check) reads the check that delivers it: true at a check
+    /// inside a dispatch, false at the re-test after a frame, the same
+    /// unmount either way.
+    ///
     /// Read it for those two events only: another event the re-test
     /// delivers (a press's `Cancel`, a focus that falls back) reads false
     /// as well.

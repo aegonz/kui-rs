@@ -20,7 +20,7 @@ use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::{
     AppRoot, Button, Component, LabelBody, Lay, Popup, PopupState, ScrollState, Spacer, TIP_DELAY,
-    Ui, Widget, WidgetProps,
+    TipHost, Ui, Widget, WidgetProps,
 };
 
 #[global_allocator]
@@ -194,6 +194,9 @@ enum Scene {
     /// An outer tip (`outer`, the default delay) around a 40x20 box and an
     /// inner tip (`inner`) of this delay.
     Nested(Duration),
+    /// A plain Root: the page adds the window's [`TipHost`] itself, after
+    /// tip `a`; both leave the view in one walk while `hide`.
+    Plain,
 }
 
 #[derive(PartialEq)]
@@ -218,6 +221,18 @@ impl Page {
             ui.add(Spacer::fixed(Size::new(40.0, 20.0)));
         });
         self.named(name, tip);
+    }
+
+    /// [`Scene::Plain`]'s view: tip `a`, then the window's tooltip host.
+    fn plain(&self, ui: &mut Ui<'_>) {
+        let page = ui.state(self.shift);
+        let hide = *ui.read(&page.hide);
+        ui.column().show(|ui| {
+            if !hide {
+                self.tip(ui, "a");
+                ui.add(TipHost);
+            }
+        });
     }
 
     fn rows(&self, ui: &mut Ui<'_>) {
@@ -351,6 +366,7 @@ impl Component for Page {
             Scene::List(delay) => self.list(ui, delay),
             Scene::Layout { tips, tight } => self.layout(ui, tips, tight),
             Scene::Nested(delay) => self.nested(ui, delay),
+            Scene::Plain => self.plain(ui),
         }
     }
 }
@@ -399,7 +415,10 @@ impl Window {
             names: ByPtr::new(Arc::clone(&names)),
         };
         let mut window = Self {
-            phases: unrooted.root(AppRoot::new(themes, page)),
+            phases: match scene {
+                Scene::Plain => unrooted.root(themes.root(page)),
+                _ => unrooted.root(AppRoot::new(themes, page)),
+            },
             delta: FrameDelta::with_capacity(DELTA),
             pending: Pending::new(),
             names,
@@ -1160,4 +1179,23 @@ fn a_tip_changes_no_rectangle_and_no_baseline() {
             );
         }
     }
+}
+
+/// A hovered tip on a plain Root that unmounts in the same walk as the
+/// window's host hears its gone `Leave` with no host to find, and closes
+/// nothing (a debug build does not stop on the mounted-host check); a host
+/// mounted again shows tips as before.
+#[test]
+fn a_tip_gone_with_its_host_on_a_plain_root_leaves_quietly() {
+    let mut w = Window::new(Scene::Plain);
+    w.move_to("a", 0);
+    w.run(600);
+    assert_eq!(w.shown(), Some("a"), "the page's own host shows it");
+    w.hide(true, 700);
+    w.move_off(800);
+    assert_eq!(w.phases.popups().open, 0, "its tooltip went with it");
+    w.hide(false, 900);
+    w.move_to("a", 1_000);
+    w.run(1_600);
+    assert_eq!(w.shown(), Some("a"), "a host mounted again shows it");
 }

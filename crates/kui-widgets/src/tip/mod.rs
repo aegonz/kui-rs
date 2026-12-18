@@ -251,10 +251,15 @@ fn entered(cx: &mut EventCx<'_>) {
 }
 
 /// A tip heard the pointer leave: its wait ends, and its tooltip closes.
+///
+/// A tip gone in the same walk as its host (a plain Root's view that
+/// unmounts both) hears its gone `Leave` after the host went: nothing is
+/// left to close, so it reads the window value without [`tips`]'s
+/// mounted-host check.
 fn left(cx: &mut EventCx<'_>) {
     let (node, now, by_move) = (cx.node(), cx.now(), cx.hover_by_move());
     let lease = cx.lease();
-    let Some(Tips { host, st }) = tips(lease) else {
+    let Some(Tips { host, st }) = lease.window_state::<Tips>().copied() else {
         return;
     };
     let open = {
