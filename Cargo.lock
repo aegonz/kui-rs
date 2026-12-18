@@ -1377,6 +1377,7 @@ version = "1.0.0-alpha.2"
 dependencies = [
  "kui-app",
  "kui-audio",
+ "kui-chart",
  "kui-core",
  "kui-dashboard",
  "kui-data",
@@ -1449,6 +1450,18 @@ version = "1.0.0-alpha.2"
 dependencies = [
  "kui-frame",
  "serde_json",
+]
+
+[[package]]
+name = "kui-chart"
+version = "1.0.0-alpha.2"
+dependencies = [
+ "kui-core",
+ "kui-counters",
+ "kui-locale",
+ "kui-types",
+ "kui-widgets",
+ "tracing",
 ]
 
 [[package]]

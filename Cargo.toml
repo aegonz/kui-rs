@@ -18,6 +18,7 @@ publish = false
 kui = { path = "crates/kui" }
 kui-app = { path = "crates/kui-app" }
 kui-audio = { path = "crates/kui-audio" }
+kui-chart = { path = "crates/kui-chart" }
 kui-counters = { path = "crates/kui-counters" }
 kui-core = { path = "crates/kui-core" }
 kui-dashboard = { path = "crates/kui-dashboard" }

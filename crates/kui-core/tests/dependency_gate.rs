@@ -50,6 +50,10 @@
 //!   comes only through the widgets); the widgets do not reach it, and
 //!   neither do the core or the host. Its timing frames (`ab`) stay behind
 //!   its `testing` feature, as the widgets' do.
+//! - **The chart** (`kui-chart`): its closure reaches the widgets, the
+//!   core's closure and the locale ([`CHART_ALLOWED`]) and nothing above
+//!   the widgets, no GPU or window crate; the widgets do not reach it, and
+//!   neither do the core or the host.
 //! - **The window proofs** (`kui-proofs`, F-397): an unpublishable
 //!   workspace crate with normal dependencies only (zero dev-dependencies)
 //!   that builds on-screen window proofs (`theme_switch`) against
@@ -187,6 +191,7 @@ const CORE_FORBIDDEN: &[&str] = &[
     "kui-app",
     "kui-audio",
     "kui",
+    "kui-chart",
     "kui-dashboard",
     "kui-proofs",
     "kui-reference",
@@ -232,6 +237,7 @@ const HOST_FORBIDDEN: &[&str] = &[
     "kui-app",
     "kui-audio",
     "kui",
+    "kui-chart",
     "kui-dashboard",
     "kui-proofs",
     "kui-reference",
@@ -287,6 +293,7 @@ const NO_RUNTIME: &[&str] = &[
     "kui-widgets",
     "kui-dashboard",
     "kui-table",
+    "kui-chart",
     "kui-text",
     "kui-time",
     "kui-types",
@@ -310,6 +317,7 @@ const NO_FUTURES: &[&str] = &[
     "kui-widgets",
     "kui-dashboard",
     "kui-table",
+    "kui-chart",
     "kui-text",
     "kui-time",
     "kui-types",
@@ -365,11 +373,12 @@ const DATA_DIRECT: &[&str] = &["kui-core", "kui-sync", "libc"];
 
 /// The facade's direct normal dependencies under all features (including the
 /// default-on `default-theme` and `clock` features and the optional `audio`,
-/// `data`, `table` and `tokio`): exactly these, all KUI crates, since it
+/// `chart`, `data`, `table` and `tokio`): exactly these, all KUI crates, since it
 /// only re-exports them.
 const FACADE_DIRECT: &[&str] = &[
     "kui-app",
     "kui-audio",
+    "kui-chart",
     "kui-core",
     "kui-dashboard",
     "kui-data",
@@ -386,8 +395,8 @@ const FACADE_DIRECT: &[&str] = &[
 ];
 
 /// The facade's direct normal dependencies in its default build: every one
-/// of [`FACADE_DIRECT`] but `kui-tokio`, `kui-audio`, `kui-table` and
-/// `kui-data`, which only the `tokio`, `audio`, `table` and `data` features
+/// of [`FACADE_DIRECT`] but `kui-tokio`, `kui-audio`, `kui-table`, `kui-data`
+/// and `kui-chart`, which only the features of the same names
 /// bring (k-design R8, ruling 5). `kui-time` is here while `clock` is on
 /// by default (MT-8), `kui-icons` while `default-theme` is (F-1070), and
 /// `kui-persist` while `persist` is (design 1.12 §8: the app's own stores,
@@ -451,6 +460,21 @@ const DASHBOARD_ALLOWED: &[&str] = &[
 const TABLE_ALLOWED: &[&str] = &[
     "kui-core",
     "kui-data",
+    "kui-records",
+    "kui-text",
+    "kui-types",
+    "kui-widgets",
+];
+
+/// The KUI crates `kui-chart`'s closure may reach besides what the widgets
+/// reach ([`kui_above_widgets`]): the widgets and the core's closure.
+/// `kui-locale` is named although the widgets reach it too: the chart
+/// names it directly (its exact amounts, figures and civil dates reach an
+/// app as `kui_chart::locale`), so the line holds if the widgets' edge to
+/// it goes.
+const CHART_ALLOWED: &[&str] = &[
+    "kui-core",
+    "kui-locale",
     "kui-records",
     "kui-text",
     "kui-types",
@@ -847,6 +871,25 @@ fn table_offences(graph: &Graph) -> Vec<String> {
     found
 }
 
+/// What the chart's line finds in `graph`: each GPU or window crate, each
+/// crate the core may not reach but the widgets and the chart, each KUI
+/// crate outside [`CHART_ALLOWED`] and the widgets' reach that `kui-chart`
+/// reaches, and the chart itself if the widgets reach it.
+fn chart_offences(graph: &Graph) -> Vec<String> {
+    let names = reached(graph, "kui-chart");
+    let mut found: Vec<String> = names.iter().filter(|n| gpu_or_window(n)).cloned().collect();
+    found.extend(
+        (CORE_FORBIDDEN.iter().copied())
+            .filter(|&c| c != "kui-widgets" && c != "kui-chart" && names.contains(c))
+            .map(str::to_owned),
+    );
+    found.extend(kui_above_widgets(graph, &names, CHART_ALLOWED));
+    if reached(graph, "kui-widgets").contains("kui-chart") {
+        found.push("kui-chart (from kui-widgets)".to_owned());
+    }
+    found
+}
+
 /// kui-table's timing frames (`ab`) build only for its own tests and for
 /// what asks for its `testing` feature (the benches), as kui-widgets' do.
 #[test]
@@ -959,6 +1002,45 @@ fn the_table_reaches_the_widgets_and_nothing_above_them() {
     );
     let found = table_offences(graph);
     assert!(found.is_empty(), "kui-table reaches {found:?}");
+}
+
+/// The chart reaches the widgets, the core's closure and the locale, and
+/// nothing above them: no window, GPU or host crate, no look, no table and
+/// no data worker; neither the widgets nor the core reach it. The
+/// controls: it reaches the widgets, the core and the locale, and planted
+/// edges to the table, the renderer, the data worker (which only
+/// [`CHART_ALLOWED`] refuses) and from the widgets fail its line.
+#[test]
+fn the_chart_reaches_the_widgets_and_nothing_above_them() {
+    let graph = graph();
+    let names = reached(graph, "kui-chart");
+    assert!(
+        names.contains("kui-widgets") && names.contains("kui-core") && names.contains("kui-locale"),
+        "control: {names:?}"
+    );
+    let found = chart_offences(graph);
+    assert!(found.is_empty(), "kui-chart reaches {found:?}");
+    let table = with_edge(graph, "kui-chart", "kui-table");
+    assert!(
+        chart_offences(&table).contains(&"kui-table".to_owned()),
+        "control: a chart-to-table edge fails"
+    );
+    let render = with_edge(graph, "kui-chart", "kui-render");
+    assert!(
+        chart_offences(&render).contains(&"kui-render".to_owned()),
+        "control: a chart-to-renderer edge fails"
+    );
+    let worker = with_edge(graph, "kui-chart", "kui-data");
+    assert_eq!(
+        chart_offences(&worker),
+        ["kui-data"],
+        "control: CHART_ALLOWED alone refuses a chart-to-data-worker edge"
+    );
+    let below = with_edge(graph, "kui-widgets", "kui-chart");
+    assert!(
+        chart_offences(&below).contains(&"kui-chart (from kui-widgets)".to_owned()),
+        "control: a widgets-to-chart edge fails"
+    );
 }
 
 #[test]
@@ -1260,10 +1342,17 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
         with_data, default_plus_data,
         "kui --features data must add kui-data, and nothing else, to its default build"
     );
-    let with_all_optional = tree_for(&["--features", "tokio,audio,table,data"]);
+    let mut default_plus_chart = default_listed.clone();
+    default_plus_chart.insert("kui-chart".to_owned());
+    let with_chart = tree_for(&["--features", "chart"]);
+    assert_eq!(
+        with_chart, default_plus_chart,
+        "kui --features chart must add kui-chart, and nothing else, to its default build"
+    );
+    let with_all_optional = tree_for(&["--features", "tokio,audio,table,data,chart"]);
     assert_eq!(
         with_all_optional, listed,
-        "kui --features tokio,audio,table,data must equal the full FACADE_DIRECT set"
+        "kui --features tokio,audio,table,data,chart must equal the full FACADE_DIRECT set"
     );
     assert!(
         tree(true, &["--features", "tonic"]).contains("tonic")

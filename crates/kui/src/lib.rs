@@ -51,6 +51,9 @@
 //! - With the `data` feature, `kui::data` (kui-data): a worker thread that
 //!   sorts, filters and totals a large row set off the UI thread and hands
 //!   the UI an order and its inverse. Off by default.
+//! - With the `chart` feature, `kui::chart` (kui-chart): business charts'
+//!   exact axis ticks, civil date ticks, locale labels and the data a chart
+//!   reads. Off by default.
 //! - With the `clock` feature (on by default), `kui::time` (kui-time): a
 //!   zone's UTC offset cached between its transitions and a time of day
 //!   written as ASCII into a fixed buffer, for a clock or a time column;
@@ -320,6 +323,8 @@ pub use bootstrap::{App, DEFAULT_CLEAR_SLOT, Setup};
 pub use kui_app as app;
 #[cfg(feature = "audio")]
 pub use kui_audio as audio;
+#[cfg(feature = "chart")]
+pub use kui_chart as chart;
 pub use kui_core as core;
 pub use kui_dashboard as dashboard;
 #[cfg(feature = "data")]

@@ -1,0 +1,37 @@
+[package]
+name = "kui-chart"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Business charts for KUI apps: exact axis ticks, civil date ticks, locale labels and the data a chart reads"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "chart", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Above the widgets, on public API only (kui-core's `tests/dependency_gate.rs`
+# holds the line: `CHART_ALLOWED`).
+[dependencies]
+# Its node kinds' catalog id and kind type.
+kui-core.workspace = true
+# Exact amounts (`Fixed`), the locale's formatting into a `Figure`, civil
+# dates and their forms: named directly, so its types reach an app through
+# `kui_chart::locale`.
+kui-locale.workspace = true
+# The const checks on its node kinds (`kinds!`).
+kui-types.workspace = true
+# A category's name, held inline (`InlineText`).
+kui-widgets.workspace = true
+# The debug-build warning when data grows past the capacity reserved for it.
+tracing.workspace = true
+
+[dev-dependencies]
+# The captured locale fixtures (en_US, de_DE, fr_FR, ...) the label and date
+# tests format with.
+kui-locale = { workspace = true, features = ["testing"] }
+# The allocation test's counting allocator.
+kui-counters.workspace = true

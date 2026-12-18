@@ -46,6 +46,10 @@ table = ["dep:kui-table"]
 # large row set on its own thread and hands the UI an order and its
 # inverse). Off by default, as `table` is.
 data = ["dep:kui-data"]
+# KUI's business charts, as `kui::chart` (kui-chart: exact axis ticks, civil
+# date ticks, locale labels and the data a chart reads). Off by default, as
+# `table` is.
+chart = ["dep:kui-chart"]
 # Reserved, empty until `kui-actions` (MT-27) lands behind it.
 actions = []
 # KUI's audio cue engine, as `kui::audio` (kui-audio: lock-free ring, 32-voice
@@ -68,6 +72,7 @@ persist = ["dep:kui-persist", "kui-app/session"]
 [dependencies]
 kui-app.workspace = true
 kui-audio = { workspace = true, optional = true }
+kui-chart = { workspace = true, optional = true }
 kui-core.workspace = true
 kui-dashboard.workspace = true
 kui-data = { workspace = true, optional = true }
