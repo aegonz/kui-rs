@@ -206,8 +206,8 @@ pub(crate) mod kinds {
         TIP = 44;
         TIP_HOST = 45;
         TOOLTIP = 46;
-        TOAST_HOST = 47;
-        TOAST = 48;
+        TOAST_HOST = 48;
+        TOAST = 49;
     }
 
     /// The panels catalog's kinds ([`CatalogId::PANELS`]): the action pad

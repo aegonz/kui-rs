@@ -37,7 +37,7 @@ const STYLE: StyleId = StyleId::at(0);
 /// The widgets catalog's kinds this test finds nodes by.
 const BUTTON: NodeKind = NodeKind::new(1);
 const GLYPH_KEY: NodeKind = NodeKind::new(39);
-const TOAST: NodeKind = NodeKind::new(48);
+const TOAST: NodeKind = NodeKind::new(49);
 
 fn library() -> Arc<FontLibrary> {
     static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
