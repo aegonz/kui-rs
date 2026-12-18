@@ -265,12 +265,14 @@
 //!    most (T/3 - E at the lowering) / step keep-alives, each renewing the
 //!    window for up to [`FLOOR_SPAN`] (about 38 on the 120 Hz panel from E
 //!    at -1.0 ms; on the call plan with no fixed lead, m in E's place and
-//!    G-hat + T/3 in T/3's), and its hold ends when E reaches the path's
-//!    need or stops stepping. A present deadline's frame woken up to its
-//!    tolerance late for a keep-alive's start is still one while its own
-//!    start is ahead. No count cap: one was tried and dropped (F-1078
-//!    round 2), since E climbs only at floor 0, and a cap split the climb
-//!    and repeated more refreshes in all.
+//!    G-hat + T/3 in T/3's, with G-hat as it stands), and its hold ends
+//!    when E reaches the path's need or stops stepping. On a present
+//!    deadline a solve, its wake or one made while it waits, up to its
+//!    tolerance late for a keep-alive's start, is still one while its own
+//!    start is ahead, led at its room: as shallow as the lead less the
+//!    tolerance, and always above its own lead. No count cap: one was
+//!    tried and dropped (F-1078 round 2), since E climbs only at floor 0,
+//!    and a cap split the climb and repeated more refreshes in all.
 //!
 //!    A recheck's frames are led deep (F-780, option (d)). At a lowest
 //!    read too deep (a false rise the ladder kept), every frame lands with
@@ -4291,7 +4293,8 @@ impl Pacer {
     /// keep-alive's, E at a third of the refresh (on the call plan with no
     /// fixed lead, m at G-hat and a third of the refresh). So a lowering
     /// takes at most (T/3 - E at the lowering) / step keep-alives (on the
-    /// call plan, (G-hat + T/3 - m at the lowering) / step), each renewing the
+    /// call plan, (G-hat + T/3 - m at the lowering) / step, with G-hat as
+    /// it stands), each renewing the
     /// window for up to [`FLOOR_SPAN`]; while E creeps with most misses not
     /// its own, about one refresh in three is repeated meanwhile (about 38
     /// keep-alives on the 120 Hz panel from E at -1.0 ms). The hold ends
@@ -4345,17 +4348,24 @@ impl Pacer {
     /// reached then): led only as deep as its room, it would land as a
     /// plain frame does, yet be read as a keep-alive, by no reserve, and
     /// take the step the next one waits for. The frame stays as planned,
-    /// and the next skip's frame tries again. `slack_ns` is a wake's
-    /// tolerance ([`Self::present_plan_of`]): a frame woken that late for
-    /// its keep-alive's start is still one, led as deep as its room, while
-    /// its own start is still ahead. One woken at or after its own start is
-    /// none: its room is its own lead or less, under the keep-alive's, and
-    /// it stays as planned. (Was, round 2: its own lead more than the slack
-    /// under the keep-alive's, which ended a present deadline's keep-alives
-    /// with E a third of the refresh less the tolerance; both round-2
-    /// council reviews.) With no slack, the start is ahead whenever there is
-    /// room, [`Self::keep_alive_due`] keeping the frame's own lead under
-    /// the keep-alive's.
+    /// and the next skip's frame tries again. `slack_ns` is a present
+    /// deadline's tolerance ([`Self::present_plan_of`]): any solve on one,
+    /// its wake or one made while it waits (on input, a display or rate
+    /// move), up to that late for the keep-alive's start, is still one
+    /// while its own start is still ahead, led at its room: as shallow as
+    /// the lead less the tolerance, and always above its own lead (round-3
+    /// council reviews). Such a shallow one may land as a plain frame does
+    /// and take the step; it is counted deep if it lands deep. One solved
+    /// at or after its own start is none: its room is its own lead or less,
+    /// under the keep-alive's, and it stays as planned. (Was, round 2: its
+    /// own lead more than the slack under the keep-alive's, which ended a
+    /// present deadline's keep-alives with E a third of the refresh less
+    /// the tolerance; both round-2 council reviews.) With no slack, the
+    /// start is ahead whenever there is room, [`Self::keep_alive_due`]
+    /// keeping the frame's own lead under the keep-alive's; but a held plan
+    /// keeps the start its first work estimate set, while the room is taken
+    /// on the decide's, so a frame whose estimate shrank by more than the
+    /// two leads' gap past its start stays as planned (round 2 led it).
     fn keep_alive_led(&self, plan: Plan, now_ns: u64, work_ns: u64, slack_ns: u64) -> Option<Plan> {
         let lead = self.direct_lead_ns()?.min(self.reserve.ceiling_ns()?);
         let room = plan
@@ -11075,7 +11085,8 @@ mod tests {
     /// Whether every fall of E frame to frame, once the key's first warm
     /// plan anchored it (by frame 32), is one
     /// [`RESERVE_STEP_DOWN`](crate::RESERVE_STEP_DOWN), or less where one of
-    /// the reserve's two bounds on a step down cut it short: its floor
+    /// the reserve's bounds on a step down cut it short (on an end-lead key
+    /// a third, minus a refresh, never binds above the floor): its floor
     /// ([`PACED_RESERVE_MIN`](crate::PACED_RESERVE_MIN) less the median of
     /// the newest G-times: -0.9 ms on [`DIRECT_GPU`], other values while the
     /// start's or the entry's G-times are in it; T1 drawn's seed 63, -874.6
@@ -12177,11 +12188,12 @@ mod tests {
     /// keep-alive, led as a direct path needs, lands a refresh deep; it
     /// renews nothing and refutes nothing, and the floor window ages the
     /// newest depth-0 reading out [`FLOOR_SPAN`] after it, raising the
-    /// floor then. Each keep-alive is counted deep. The turn runs at four offsets, 0.29 to
-    /// 0.32 s (was: 0.3 s only); none of them puts a keep-alive's reading on
-    /// the window's edge, where its own reading ages the window out (round
-    /// 2: since the room fix the keep-alives come at half the span), so T16
-    /// pins the count on the reading and T17 the judge's call there.
+    /// floor then. Each keep-alive is counted deep. The turn runs at four
+    /// offsets, 0.29 to 0.32 s (was: 0.3 s only); none of them puts a
+    /// keep-alive's reading on the window's edge, where its own reading ages
+    /// the window out (round 2: since the room fix the keep-alives come at
+    /// half the span), so T16 pins the count on the reading and T17 the
+    /// judge's call there.
     #[test]
     fn a_keep_alive_landing_deep_renews_and_refutes_nothing() {
         for turn in [290, 300, 310, 320] {
@@ -12516,9 +12528,9 @@ mod tests {
     }
 
     /// F-1078 round 3 (T14b, the Opus round-2 review's finding 1). T14 on
-    /// paths whose need is near the keep-alive's lead: 2.6 and 2.7 ms,
-    /// under its 2.78 ms, with 1 ms of work and with 3 ms (a tolerance of
-    /// 1.5 ms). The lowering holds and is confirmed, and each keep-alive is
+    /// paths whose need is near the keep-alive's lead, under its 2.78 ms:
+    /// 2.6 and 2.7 ms with 1 ms of work, and 2.7 ms with 3 ms (a tolerance
+    /// of 1.5 ms). The lowering holds and is confirmed, and each keep-alive is
     /// led at the direct lead less at most the wake's lateness: none is a
     /// frame woken at its own start. In the Sim each takes one keep-alive,
     /// with E low (from -1.0 ms at the move), so none comes in the band
@@ -12595,15 +12607,14 @@ mod tests {
     /// climbs six steps at a time (-0.65, -0.05, 0.55, 1.15 ms from T7's
     /// lowering; try 4 of round 3, on T12's 1.7 ms need, crossed the band
     /// in one climb, 1.15 to 1.75 ms, with no keep-alive in it), so these
-    /// needs leave E under them inside the band. Floor 0 holds to the
-    /// confirmation on each, each keep-alive is led at the direct lead
-    /// less at most the wake's lateness, and keep-alives are led with E in
-    /// the band. Printed: each keep-alive's E (taken at its start) and call
-    /// lead.
+    /// needs leave E under them inside the band. On each: floor 0 holds to
+    /// the confirmation, a keep-alive is led with E in the band, the count
+    /// is within the bound ([`keep_alive_bound`]), and each keep-alive is
+    /// led at the direct lead less at most the wake's lateness. Printed:
+    /// each keep-alive's E (taken at its start) and call lead.
     #[test]
     fn a_present_deadlines_keep_alives_last_to_the_top_of_es_climb() {
         let work = 3 * MS;
-        let mut in_band = 0;
         let cases: [(&str, Need); 3] = [("2.0", need_2000), ("2.3", need_2300), ("2.6", need_2600)];
         for (name, need) in cases {
             let mut sim = direct_entered(0, FULL, need, -1_000 * US as i64);
@@ -12634,10 +12645,11 @@ mod tests {
             let tolerance = i64::try_from((work / 2).max(PACE_MAX_SPIN_NS)).unwrap_or(i64::MAX);
             let band = sim.period as i64 / 3 - tolerance;
             let late = i64::try_from(sim.wake_late).unwrap_or(i64::MAX);
-            in_band += kept
+            let in_band = kept
                 .iter()
                 .filter(|&&(e, _)| e.is_some_and(|e| e >= band))
                 .count();
+            let bound = keep_alive_bound(&sim, e[low].expect("E at the lowering"));
             let case = format!(
                 "need {name} ms: E and call lead at each keep-alive {kept:?} against {direct}, \
                  the band from {band}, present waits {}: {counts:?}",
@@ -12645,6 +12657,11 @@ mod tests {
             );
             println!("{case}");
             assert!(sim.present_waits > 0, "{case}");
+            assert!(in_band >= 1, "a keep-alive in the band: {case}");
+            assert!(
+                counts.keep_alives <= bound,
+                "within the bound {bound}: {case}"
+            );
             assert!(
                 kept.iter().all(|&(_, lead)| lead >= direct - late),
                 "{case}"
@@ -12653,7 +12670,6 @@ mod tests {
             assert_eq!(back_above_0(&sim, low), None, "never above 0: {case}");
             assert_eq!(counts.lowest_confirms, confirms + 1, "confirmed: {case}");
         }
-        assert!(in_band >= 1, "no keep-alive in the band");
     }
 
     /// F-1078 round 2 (T15, both council reviews). A lowering's keep-alive
@@ -12733,7 +12749,11 @@ mod tests {
     /// lowering, the keep-alive disarmed from then (a test's write) and armed
     /// again 1 to 12 refreshes before the window ages out, a step under E:
     /// the keep-alives then led land on the window's edge for some of those
-    /// offsets (T10's own come at half the span and do not reach it).
+    /// offsets (T10's own come at half the span and do not reach it). An
+    /// edge is counted where the keep-alive's own reading raised the floor
+    /// from 0, the reading before it having left 0 (round 3b, the Opus
+    /// review's finding 5); before the re-arm the lowering still waits, at
+    /// floor 0.
     #[test]
     fn a_keep_alive_read_on_the_windows_edge_is_counted_deep() {
         let span = FLOOR_SPAN.as_nanos() as u64;
@@ -12755,6 +12775,15 @@ mod tests {
             let armed_at = newest_0 + span - before * sim.period - first;
             run_to(&mut sim, armed_at, &mut e);
             assert_eq!(sim.pacer.base, Some(0), "at 0, {before} refreshes before");
+            assert!(
+                sim.pacer.lowered_from.is_some(),
+                "lowered, {before} refreshes before"
+            );
+            assert_eq!(
+                sim.pacer.window.floor(),
+                Some(0),
+                "floor 0, {before} refreshes before"
+            );
             sim.pacer.keep_alive_e = sim.pacer.reserve().reserve_ns().map(|now| now - step);
             let mut kept = Vec::new();
             while sim
@@ -12772,13 +12801,15 @@ mod tests {
                 sim.deliver(due);
             }
             // Each keep-alive's reading, found by its glass (one called
-            // last may have none yet; one unjudged is counted nowhere).
-            let read: Vec<(i64, i64)> = kept
+            // last may have none yet; one unjudged is counted nowhere), and
+            // the floor the reading before it left.
+            let read: Vec<(i64, i64, Option<i64>)> = kept
                 .iter()
                 .filter_map(|&id| {
                     let glass = sim.frame_glass.get(id).copied().flatten()?;
                     let at = sim.glasses.iter().position(|&shown| shown == glass)?;
-                    Some((sim.readings[at].late, sim.readings[at].floor))
+                    let left = at.checked_sub(1).map(|prior| sim.readings[prior].floor);
+                    Some((sim.readings[at].late, sim.readings[at].floor, left))
                 })
                 .collect();
             let counts = sim.pacer.counts();
@@ -12786,11 +12817,13 @@ mod tests {
                 "armed {before} refreshes before the edge, keep-alives read (late, floor) \
                  {read:?}: {counts:?}"
             );
-            let deep = read.iter().filter(|&&(late, _)| late > 0).count() as u64;
+            let deep = read.iter().filter(|&&(late, _, _)| late > 0).count() as u64;
             assert_eq!(counts.keep_alive_deep, deep, "{case}");
+            // On the edge: the keep-alive's own reading raised the floor
+            // from 0 to its lateness.
             edges += read
                 .iter()
-                .filter(|&&(late, floor)| late > 0 && late == floor)
+                .filter(|&&(late, floor, left)| late > 0 && late == floor && left == Some(0))
                 .count();
             println!("{case}");
         }
@@ -12803,12 +12836,13 @@ mod tests {
     /// lead 1 ms under the keep-alive's and 3 ms of work (a present
     /// deadline's tolerance, 1.5 ms):
     /// - woken 50 us after its own start, it is none, though its room and
-    ///   the tolerance reach the keep-alive's lead;
+    ///   the tolerance reach the keep-alive's lead, and woken exactly at it,
+    ///   none (round 3b, the Fable review's finding 1: the guard is strict);
     /// - solved 2 ms before its own start, it is one, led at the
     ///   keep-alive's lead (round 2's guard refused it: its own lead was not
     ///   more than the tolerance under the keep-alive's);
-    /// - solved 0.3 ms before, it is one, led at its room, within the
-    ///   tolerance of the keep-alive's lead;
+    /// - solved 0.3 ms before, it is one, led at its room, its own lead and
+    ///   0.3 ms, within the tolerance of the keep-alive's lead;
     /// - with no slack (the plain path), at its own start, none, and 0.3 ms
     ///   before it, none too: its start is ahead, but its room, 0.7 ms
     ///   under the keep-alive's lead, would land it as a plain frame does.
@@ -12849,10 +12883,15 @@ mod tests {
             Some(lead),
             "solved well before it"
         );
-        let short = kept_at(start - 300 * US, slack).expect("solved just before it");
-        assert!(
-            (lead - slack as i64..lead).contains(&short),
-            "led at its room: {short} against {lead}"
+        assert_eq!(
+            kept_at(start, slack),
+            None,
+            "woken exactly at its own start"
+        );
+        assert_eq!(
+            kept_at(start - 300 * US, slack),
+            Some(own + 300 * US as i64),
+            "solved just before it, led at its room"
         );
         assert_eq!(kept_at(start, 0), None, "plainly, at its own start");
         assert_eq!(
