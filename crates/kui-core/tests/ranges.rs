@@ -847,7 +847,7 @@ fn a_chart_s_first_frame_paints_each_series_under_the_range_props_writes() {
     assert_eq!(phases.range_stats().live, 2);
 }
 
-/// A plot box of any finite width records a bounded count: one record a
+/// A plot box of any finite width records a bounded count: one record per
 /// 16 columns of at most 16,384 device pixels (1,025), so a huge box
 /// neither aborts on its room nor wraps the scratch's length.
 #[test]

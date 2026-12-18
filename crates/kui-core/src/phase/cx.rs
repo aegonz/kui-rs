@@ -2041,12 +2041,19 @@ pub struct PaintCx<'a> {
 const SERIES_BOUNDS: [f32; 4] = [-1e30, -1e30, 1e30, 1e30];
 
 /// The widest plot box, in device pixels, a series records columns for:
-/// the largest side of a texture KUI draws into (16,384 on Apple GPUs), so
-/// no target is wider. The series shader starts column 0 at the floor of
-/// the plot row's clip box as its ancestors' clips cut it, so columns past
-/// a target's width are never drawn and a wider box loses nothing; any
-/// finite width gives at most `ceil((16,384 + 1) / 16)` = 1,025 records,
-/// and a width that `as u32` would saturate never reaches the scratch.
+/// the largest side of a texture KUI draws into on Apple GPUs (16,384;
+/// other platforms may report 32,768). Any finite width gives at most
+/// `ceil((16,384 + 1) / 16)` = 1,025 records, and a width that `as u32`
+/// would saturate never reaches the scratch.
+///
+/// The series shader starts column 0 at the floor of the plot row's clip
+/// box as its ancestors' clips cut it. So the cap loses nothing when the
+/// box is at most 16,384 pixels wide, or when an ancestor's viewport (a
+/// Scroll or a Clip) cuts it to at most that. A wider box under no such
+/// ancestor is not cut, since the window root does not clip, and its
+/// columns past the first 16,384 are not drawn: when its left edge is far
+/// off the target, its visible part gets no chunks. Counting only the
+/// visible width is the shader piece's job.
 const SERIES_MAX_PX: f32 = 16_384.0;
 
 impl PaintCx<'_> {
