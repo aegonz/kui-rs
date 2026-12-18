@@ -1,0 +1,867 @@
+//! The bar chart's hover readout and pick, in a window with no display
+//! (`kui_chart::ab::ChartLoad`).
+
+use std::sync::Arc;
+
+use kui_chart::ab::{Board, ChartLoad, Shape, amount, board_cats};
+use kui_chart::{CatLabel, Cats, Hit, Hover, Legend, Pick, Stack};
+use kui_core::cells::Local;
+use kui_core::node::CatalogId;
+use kui_core::phase::{BUILD, MEASURE, Marks, PAINT, PLACE, PROPS};
+use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, LineRec, QuadRec};
+use kui_theme_rubber::THEME;
+
+fn fonts() -> Arc<kui_text::FontLibrary> {
+    Arc::new(kui_text::testing::plex_sans())
+}
+
+/// The plot's and the readout's kind numbers.
+const PLOT: u16 = 1;
+const READOUT: u16 = 4;
+
+/// The chart part of each segment the last frame wrote, by its kind's
+/// number, sorted.
+fn written(load: &ChartLoad) -> Vec<u16> {
+    let nodes = load.phases().nodes();
+    let mut parts: Vec<u16> = (load.delta().segments().iter())
+        .filter_map(|w| {
+            let kind = nodes.node_at(w.id.index())?.kind();
+            (kind.catalog() == CatalogId::CHART).then(|| u16::from(kind.local()))
+        })
+        .collect();
+    parts.sort_unstable();
+    parts
+}
+
+/// Every segment the window holds that draws anything, each as its quads,
+/// its lines and its glyphs' origins and colours, sorted: two windows that
+/// draw the same show the same list whatever their node ids and atlas
+/// slots.
+fn drawn(load: &ChartLoad) -> Vec<String> {
+    drawn_where(load, |_| true)
+}
+
+/// [`drawn`], of the chart nodes of kind number `kind` alone.
+fn drawn_of(load: &ChartLoad, kind: u16) -> Vec<String> {
+    drawn_where(load, |k| k == Some(kind))
+}
+
+/// [`drawn`], of the segments whose node's chart kind number (`None` off
+/// the chart catalog) `keep` keeps.
+fn drawn_where(load: &ChartLoad, keep: impl Fn(Option<u16>) -> bool) -> Vec<String> {
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    load.phases().replay(&mut delta);
+    let nodes = load.phases().nodes();
+    let mut out: Vec<String> = (delta.segments().iter())
+        .filter(|write| {
+            let kind = nodes.node_at(write.id.index()).map(|n| n.kind());
+            keep(kind.and_then(|k| (k.catalog() == CatalogId::CHART).then(|| u16::from(k.local()))))
+        })
+        .filter_map(|write| {
+            let mut quads: Vec<QuadRec> = Vec::new();
+            let mut lines: Vec<LineRec> = Vec::new();
+            let mut glyphs: Vec<([f32; 2], u32)> = Vec::new();
+            for run in delta.runs_of(write) {
+                if let Some(q) = delta.run_records::<QuadRec>(run) {
+                    quads.extend_from_slice(q);
+                }
+                if let Some(l) = delta.run_records::<LineRec>(run) {
+                    lines.extend_from_slice(l);
+                }
+                if let Some(g) = delta.run_records::<GlyphRec>(run) {
+                    glyphs.extend(g.iter().map(|g| (g.origin, g.color().bits())));
+                }
+            }
+            let empty = quads.is_empty() && lines.is_empty() && glyphs.is_empty();
+            (!empty).then(|| format!("{quads:?} {lines:?} {glyphs:?}"))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The first chart's readout as the window holds it.
+fn readout(load: &ChartLoad) -> Vec<String> {
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    load.phases().replay(&mut delta);
+    let nodes = load.phases().nodes();
+    (delta.segments().iter())
+        .filter(|w| {
+            nodes.node_at(w.id.index()).is_some_and(|n| {
+                n.kind().catalog() == CatalogId::CHART && u16::from(n.kind().local()) == READOUT
+            })
+        })
+        .map(|write| {
+            let glyphs: Vec<GlyphRec> = (delta.runs_of(write).iter())
+                .filter_map(|run| delta.run_records::<GlyphRec>(run))
+                .flatten()
+                .copied()
+                .collect();
+            format!("{glyphs:?}")
+        })
+        .collect()
+}
+
+/// Test 11: a hover writes the readout's segment alone; the plot's
+/// records stay as they are.
+#[test]
+fn a_hover_repaints_the_readout_alone() {
+    let mut load = ChartLoad::new(&THEME, fonts(), Shape::bars(12, 8), None);
+    let plot = drawn(&load);
+    assert_eq!(load.band_records(0), 0, "no card before the pointer comes");
+    // The first hover also measures the card, once.
+    load.hover_on(0);
+    for _ in 0..30 {
+        assert_eq!(load.hover_step(), 1);
+        assert_eq!(written(&load), [READOUT], "the readout's segment alone");
+    }
+    assert!(load.band_records(0) > 0, "a card");
+    load.leave();
+    load.frame();
+    assert_eq!(load.band_records(0), 0, "the card goes with the pointer");
+    assert_eq!(drawn(&load), plot, "and the window draws as before");
+}
+
+/// Past 24 categories the axis holds one label in every few: a card over a
+/// label it does not hold, wider than every label it does, still holds it,
+/// measured in that frame's Measure; a hover over a held label measures
+/// nothing.
+#[test]
+fn the_card_holds_a_label_the_axis_does_not() {
+    let (shape, data) = dense();
+    let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
+    load.hover_on(4);
+    let narrow = load.card(0).0.expect("a card");
+    assert_eq!(load.hover_on(6).lane(MEASURE), 0, "a held label");
+    let v = load.hover_on(5);
+    assert_eq!(
+        v.lane(MEASURE),
+        1,
+        "the readout measures the label it shows"
+    );
+    let [x0, _, x1, _] = load.card(0).0.expect("a card");
+    assert!(x1 - x0 > narrow[2] - narrow[0], "the card widens for it");
+    for [x, _] in readout_glyphs(&load) {
+        assert!((x0..x1).contains(&x), "a glyph at {x} outside {x0}..{x1}");
+    }
+}
+
+/// 30 categories, `C0` to `C29` but for the fifth, far wider; two stacks.
+/// The axis holds the even ones' labels.
+fn dense() -> (Shape, Cats) {
+    let n = 30;
+    let names: Vec<CatLabel> = (0..n)
+        .map(|i| {
+            if i == 5 {
+                CatLabel::text("A far wider category, 5")
+            } else {
+                CatLabel::text(&format!("C{i}"))
+            }
+        })
+        .collect();
+    let stacks: Vec<CatLabel> = ["A", "B"].map(CatLabel::text).to_vec();
+    let minor: Vec<i64> = (0..n * 2).map(|i| 100 + i as i64).collect();
+    let mut data = Cats::with_capacity(n, 2);
+    data.set_from(&names, &stacks, &minor, 2);
+    (Shape::bars(n, 2), data)
+}
+
+/// The card over a label the axis does not hold is as wide as that label
+/// needs, whatever was hovered before: it draws as a fresh mount draws it,
+/// after a wider label, over a narrower one the axis does not hold and over
+/// one it does.
+#[test]
+fn a_dense_hover_history_draws_as_a_fresh_mount() {
+    let (shape, data) = dense();
+    for (before, at) in [(5, 7), (5, 4)] {
+        let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
+        load.hover_on(before);
+        load.hover_on(at);
+        let mut fresh = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
+        fresh.hover_on(at);
+        assert_eq!(drawn(&load), drawn(&fresh), "{before}, then {at}");
+    }
+}
+
+/// A chart never hovered measures no card, at its mount or a locale
+/// switch; the first hover measures it, in that frame, and the next runs
+/// no Measure.
+#[test]
+fn a_chart_never_hovered_measures_no_card() {
+    let mut load = ChartLoad::new(&THEME, fonts(), Shape::board(2), None);
+    assert!(!load.readout_measured(0) && !load.readout_measured(1));
+    load.locale_step();
+    assert!(!load.readout_measured(0) && !load.readout_measured(1));
+    let v = load.hover_on(3);
+    assert_eq!(v.lane(MEASURE), 1, "the first chart's readout");
+    assert!(load.readout_measured(0) && !load.readout_measured(1));
+    assert!(load.band_records(0) > 0, "and its card shows");
+    assert_eq!(load.hover_step(), 1);
+}
+
+/// A chart the pointer has left measures nothing at a locale switch or a
+/// new category list; it measures in the frame the pointer comes back, and
+/// the card holds the new label.
+#[test]
+fn a_chart_left_measures_nothing_until_the_pointer_comes_back() {
+    let mut load = ChartLoad::new(&THEME, fonts(), Shape::bars(12, 8), None);
+    load.hover_on(3);
+    load.leave();
+    load.frame();
+    let measured = load.readout_measures(0);
+    assert_eq!(measured, 1, "the first hover's");
+    load.locale_step();
+    assert_eq!(load.readout_measures(0), measured, "a locale switch");
+    let board = board_cats(12, 8);
+    let names: Vec<CatLabel> = (0..12)
+        .map(|c| {
+            if c == 3 {
+                CatLabel::text("A month with a far longer name")
+            } else {
+                board.cats()[c]
+            }
+        })
+        .collect();
+    let minor: Vec<i64> = (0..12).flat_map(|c| board.row(c).to_vec()).collect();
+    let mut renamed = Cats::with_capacity(12, 8);
+    renamed.set_from(&names, board.stacks(), &minor, 2);
+    put(&mut load, renamed);
+    load.frame();
+    assert_eq!(load.readout_measures(0), measured, "a new category list");
+    let v = load.hover_on(3);
+    assert_eq!(v.lane(MEASURE), 1, "the readout's, in the frame it shows");
+    assert_eq!(load.readout_measures(0), measured + 1);
+    let [x0, _, x1, _] = load.card(0).0.expect("a card");
+    for [x, _] in readout_glyphs(&load) {
+        assert!((x0..x1).contains(&x), "a glyph at {x} outside {x0}..{x1}");
+    }
+}
+
+/// After a hover and a leave, a locale switch runs as on charts never
+/// hovered: the same nodes in each lane, and the same records.
+#[test]
+fn a_locale_switch_after_a_hover_runs_as_on_charts_never_hovered() {
+    let mut never = ChartLoad::new(&THEME, fonts(), Shape::board(4), None);
+    let mut left = ChartLoad::new(&THEME, fonts(), Shape::board(4), None);
+    left.hover_on(3);
+    left.leave();
+    left.frame();
+    for step in 0..4 {
+        let loc = Arc::clone(&never.locales()[(step + 1) % 2]);
+        never.pin(Arc::clone(&loc));
+        left.pin(loc);
+        let (a, b) = (never.frame(), left.frame());
+        let lanes = [
+            ("Build", BUILD),
+            ("Measure", MEASURE),
+            ("Place", PLACE),
+            ("Props", PROPS),
+            ("Paint", PAINT),
+        ];
+        for (name, lane) in lanes {
+            assert_eq!(a.lane(lane), b.lane(lane), "{step}: {name}");
+        }
+        assert_eq!(drawn(&left), drawn(&never), "{step}");
+    }
+    assert_eq!(left.readout_measures(0), 1, "the hover's alone");
+}
+
+/// Test 12: a pointer that moves inside one bar writes no cell, so it asks
+/// for no frame and no node runs.
+#[test]
+fn a_move_inside_one_bar_writes_no_cell() {
+    let mut load = ChartLoad::new(&THEME, fonts(), Shape::bars(12, 8), None);
+    let v = load.hover_on(3);
+    assert_eq!(v.lane(PAINT), 1, "the first move shows the card");
+    // The move itself writes nothing, so it asks for no frame.
+    let [x, y] = load.over(3);
+    load.move_to([x + 1.0, y]);
+    assert_eq!(load.idle_step(), 0, "a move inside one bar wants no frame");
+    load.frame();
+    for _ in 0..6 {
+        assert_eq!(load.still_step(3), 0);
+    }
+}
+
+/// Test 13: the card stays inside the plot at every category, flipping
+/// before its slot at the plot's far end, on upright and horizontal charts,
+/// tall and empty categories and a narrow plot.
+#[test]
+fn the_card_stays_inside_the_plot() {
+    let mut empty_first = board_cats(12, 8);
+    for k in 0..8 {
+        empty_first.set_one(0, k, 0);
+    }
+    let shapes = [
+        (Shape::bars(12, 8), board_cats(12, 8)),
+        (Shape::bars(12, 8), empty_first),
+        (
+            Shape {
+                horizontal: true,
+                ..Shape::bars(12, 8)
+            },
+            board_cats(12, 8),
+        ),
+        (
+            // A narrow plot: a card wider than half of it.
+            Shape {
+                size: (260, 240),
+                ..Shape::bars(6, 8)
+            },
+            board_cats(6, 8),
+        ),
+    ];
+    for (shape, data) in shapes {
+        let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
+        for cat in 0..shape.cats {
+            load.hover_on(cat);
+            let (card, [w, h]) = load.card(0);
+            let [x0, y0, x1, y1] = card.unwrap_or_else(|| panic!("{shape:?} {cat}: no card"));
+            let fits = |a: f32, b: f32, room: f32| a >= 0.0 && (b <= room || a == 0.0);
+            assert!(
+                fits(x0, x1, w) && fits(y0, y1, h),
+                "{shape:?} {cat}: {card:?} in {w}x{h}"
+            );
+            if !shape.horizontal && x1 - x0 < w / 2.0 {
+                let slot = w / shape.cats as f32;
+                let (start, end) = (cat as f32 * slot, (cat + 1) as f32 * slot);
+                // Beside its slot: past its end, or before its start.
+                assert!(x0 >= end - 1.0 || x1 <= start + 1.0, "{cat}: {card:?}");
+            }
+        }
+        // The last category's card flips before its slot.
+        if !shape.horizontal && shape.size.0 > 300 {
+            let (card, [w, _]) = load.card(0);
+            let [_, _, x1, _] = card.expect("a card");
+            assert!(x1 <= w - w / shape.cats as f32, "flipped: {card:?}");
+        }
+    }
+}
+
+/// Test 14b: four charts and a pointer off their plots hold nothing in the
+/// band, and a card leaves nothing behind.
+#[test]
+fn readouts_off_the_plots_hold_nothing_in_the_band() {
+    let mut load = ChartLoad::new(&THEME, fonts(), Shape::board(4), None);
+    for chart in 0..4 {
+        assert_eq!(load.band_records(chart), 0, "{chart}");
+    }
+    for _ in 0..8 {
+        assert_eq!(load.away_step(), 0);
+    }
+    load.hover_on(5);
+    assert!(load.band_records(0) > 0, "a card");
+    load.move_to(load.off(1));
+    load.frame();
+    for chart in 0..4 {
+        assert_eq!(load.band_records(chart), 0, "{chart}: none left");
+    }
+}
+
+/// Test 14c: a wheel over the plot clears the hover, and the page still
+/// scrolls. (Read in the hover cell as the wheel lands: a frame after the
+/// scroll may hover what then lies under the pointer.)
+#[test]
+fn a_wheel_clears_the_hover_and_the_page_still_scrolls() {
+    let shape = Shape {
+        scroll: true,
+        shared: true,
+        size: (640, 240),
+        ..Shape::board(2)
+    };
+    let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+    load.hover_on(3);
+    assert!(load.band_records(0) > 0, "a card");
+    assert!(load.shared_hover().at.is_some());
+    load.wheel();
+    assert_eq!(load.shared_hover().at, None, "the wheel clears it");
+    load.frame();
+    assert!(load.scrolled() > 0.0, "and the page scrolls");
+}
+
+/// Test 14d: data that shrinks under a still pointer hides the readout
+/// until the pointer moves; no index goes past the data.
+#[test]
+fn a_readout_hides_when_the_data_shrinks_under_it() {
+    let mut load = ChartLoad::new(&THEME, fonts(), Shape::bars(12, 8), None);
+    load.hover_on(11);
+    assert!(load.band_records(0) > 0, "a card");
+    put(&mut load, board_cats(6, 8));
+    load.frame();
+    assert_eq!(load.band_records(0), 0, "no category 11");
+    assert_eq!(load.card(0).0, None);
+    // Fewer stacks under the same categories: hidden as well.
+    let mut load = ChartLoad::new(&THEME, fonts(), Shape::bars(12, 8), None);
+    load.hover_on(4);
+    put(&mut load, board_cats(12, 3));
+    load.frame();
+    assert_eq!(load.band_records(0), 0, "another stack count");
+    load.hover_on(5);
+    assert!(load.band_records(0) > 0, "back at the next move");
+}
+
+/// `data` written whole into the first chart's cell.
+fn put(load: &mut ChartLoad, data: Cats) {
+    load.write(0, move |c| {
+        let changed = *c != data;
+        *c = data;
+        changed
+    });
+}
+
+/// Test 14e: a value that changes under a still pointer changes the card
+/// in that frame.
+#[test]
+fn a_value_change_under_a_still_pointer_shows_in_the_card() {
+    let mut load = ChartLoad::new(&THEME, fonts(), Shape::bars(12, 8), None);
+    load.hover_on(3);
+    let (before, records) = (readout(&load), load.band_records(0));
+    // $233.00 to $356.45, and the total to $2,119.45: as many glyphs.
+    load.write(0, |c| c.set_one(3, 2, amount(3, 2) + 12_345));
+    let v = load.frame();
+    assert_eq!((v.lane(MEASURE), v.lane(PLACE)), (0, 0), "no layout");
+    assert!(written(&load).contains(&READOUT), "the card repaints");
+    assert_eq!(load.band_records(0), records, "the same card");
+    assert_ne!(readout(&load), before, "with the new amount");
+}
+
+/// The card is as wide as its longest category label: every glyph it draws
+/// stands inside it.
+#[test]
+fn the_card_holds_its_longest_label() {
+    // Short names and small amounts: the label sets the card's width.
+    let names: Vec<CatLabel> = (1..=12)
+        .map(|i| CatLabel::text(&format!("A long category name {i}")))
+        .collect();
+    let stacks: Vec<CatLabel> = ["A", "B", "C", "D", "E", "F", "G", "H"]
+        .map(CatLabel::text)
+        .to_vec();
+    let minor: Vec<i64> = (0..12 * 8).map(|i| 100 + i).collect();
+    let mut data = Cats::with_capacity(12, 8);
+    data.set_from(&names, &stacks, &minor, 2);
+    let shape = Shape::bars(12, 8);
+    let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
+    for cat in 0..12 {
+        load.hover_on(cat);
+        let [x0, _, x1, _] = load.card(0).0.expect("a card");
+        for [x, _] in readout_glyphs(&load) {
+            assert!(
+                (x0..x1).contains(&x),
+                "{cat}: a glyph at {x} outside {x0}..{x1}"
+            );
+        }
+    }
+}
+
+/// The first chart's readout's glyph origins, in its plot.
+fn readout_glyphs(load: &ChartLoad) -> Vec<[f32; 2]> {
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    load.phases().replay(&mut delta);
+    let nodes = load.phases().nodes();
+    let mut out = Vec::new();
+    for write in delta.segments() {
+        let readout = nodes.node_at(write.id.index()).is_some_and(|n| {
+            n.kind().catalog() == CatalogId::CHART && u16::from(n.kind().local()) == READOUT
+        });
+        if !readout {
+            continue;
+        }
+        for run in delta.runs_of(write) {
+            if let Some(glyphs) = delta.run_records::<GlyphRec>(run) {
+                out.extend(glyphs.iter().map(|g| g.origin));
+            }
+        }
+        break;
+    }
+    out
+}
+
+/// Test 14f: a click on a bar runs the pick with that bar, not the one the
+/// pointer last hovered; a click between bars runs nothing.
+#[test]
+fn a_click_picks_the_bar_under_it() {
+    let shape = Shape {
+        pick: true,
+        ..Shape::bars(12, 8)
+    };
+    let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+    load.hover_on(2);
+    load.click(load.over(5));
+    load.frame();
+    assert_eq!(load.picked(), Some(Pick { cat: 5, stack: 0 }));
+    // Above every bar of category 7: no bar, no pick.
+    let [x, _] = load.over(7);
+    let top = load.plot()[1] + 1.0;
+    load.click([x, top]);
+    load.frame();
+    assert_eq!(load.picked(), Some(Pick { cat: 5, stack: 0 }), "kept");
+}
+
+/// Test 22: an idle chart, the pointer gone, wants no frame for 2 s.
+#[test]
+fn an_idle_chart_wants_no_frame() {
+    let mut load = ChartLoad::new(&THEME, fonts(), Shape::bars(12, 8), None);
+    assert_eq!(load.idle_step(), 0);
+    load.hover_on(3);
+    load.hover_step();
+    load.frame();
+    assert_eq!(load.idle_step(), 0, "a card that stays still wants none");
+    load.leave();
+    load.frame();
+    assert_eq!(load.idle_step(), 0);
+}
+
+/// Test 20 with the pointer: after hovers, a wheel, data changes and
+/// resizes, a hovered chart draws what a fresh mount hovered at the same
+/// category draws.
+#[test]
+fn a_hovered_history_draws_as_a_fresh_mount() {
+    let shape = Shape::bars(12, 8);
+    let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+    load.hover_on(0);
+    for _ in 0..5 {
+        load.hover_step();
+    }
+    load.wheel();
+    load.frame();
+    load.write(0, |c| c.set_one(4, 1, 99_000));
+    load.frame();
+    load.phases_mut().set_viewport(900, 300, 1.0);
+    load.frame();
+    load.phases_mut().set_viewport(640, 240, 1.0);
+    load.frame();
+    load.hover_on(4);
+    let mut data = board_cats(12, 8);
+    data.set_one(4, 1, 99_000);
+    let mut fresh = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
+    fresh.hover_on(4);
+    assert_eq!(drawn(&load), drawn(&fresh));
+}
+
+/// Charts that share the app's hover cell show one hover, and an app may
+/// set it; charts that share its hidden cell hide the same stacks, and a
+/// rebind keeps them.
+#[test]
+fn shared_cells_show_one_hover_and_hide_the_same_stacks() {
+    let shape = Shape {
+        shared: true,
+        legend: Some(Legend::toggles()),
+        ..Shape::board(2)
+    };
+    let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+    load.hover_on(3);
+    assert!(
+        load.band_records(0) > 0 && load.band_records(1) > 0,
+        "both cards"
+    );
+    // The app shows category 7 from elsewhere.
+    let board = load.board();
+    load.phases_mut()
+        .lease()
+        .update(board, |b: &mut Board, marks: &mut Marks| {
+            set(
+                &mut b.hover,
+                marks,
+                Hover::of(Hit {
+                    index: 7,
+                    series: None,
+                }),
+            );
+        });
+    load.frame();
+    let first = load.card(0).0.expect("a card");
+    let second = load.card(1).0.expect("a card");
+    assert_eq!(first[0], second[0], "the same category in both");
+    // A press in the first legend hides the stack in both charts.
+    let toggles = load.toggles();
+    assert_eq!(toggles.len(), 16);
+    load.click(toggles[2]);
+    load.frame();
+    let plots = written(&load).iter().filter(|&&kind| kind == PLOT).count();
+    assert_eq!(plots, 2, "both plots repaint");
+    let hidden = drawn_of(&load, PLOT);
+    // The first chart named over another cell of the same data keeps it.
+    load.pick(1);
+    load.frame();
+    assert_eq!(
+        drawn_of(&load, PLOT),
+        hidden,
+        "a rebind keeps the app's cell"
+    );
+}
+
+/// A shared hover shows on a chart of another size: the second chart's
+/// amounts are 100 times the first's, so its value axis is wider and its
+/// plot narrower. The chart whose plot made the hover still hides it when
+/// that plot changes under a still pointer.
+#[test]
+fn a_shared_hover_shows_on_charts_of_another_size() {
+    let shape = Shape {
+        shared: true,
+        ..Shape::board(2)
+    };
+    let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+    load.write(1, |c| {
+        let mut changed = false;
+        for cat in 0..12 {
+            for k in 0..8 {
+                changed |= c.set_one(cat, k, 100 * amount(cat, k));
+            }
+        }
+        changed
+    });
+    load.frame();
+    let (first, second) = (load.card(0).1, load.card(1).1);
+    assert!(first[0] > second[0], "plots {first:?} and {second:?}");
+    load.hover_on(3);
+    let (card, [w, _]) = load.card(1);
+    let [x0, _, x1, _] = card.expect("the second chart shows the hover");
+    let slot = w / 12.0;
+    assert!(
+        x0 >= 4.0 * slot - 1.0 || x1 <= 3.0 * slot + 1.0,
+        "beside category 3's slot: {card:?}, {w} wide"
+    );
+    assert!(load.band_records(1) > 0);
+    // A resize under the still pointer.
+    load.phases_mut().set_viewport(700, 480, 1.0);
+    load.frame();
+    assert_eq!(load.card(0).0, None, "stale on the chart that made it");
+    assert_eq!(load.band_records(0), 0);
+}
+
+/// A move up one stacked bar, across each of its segments and past its
+/// top, repaints nothing: the card lists every stack either way. The cell
+/// keeps the stack under the pointer, for the app.
+#[test]
+fn a_move_up_one_bar_repaints_nothing() {
+    for shared in [false, true] {
+        let shape = Shape {
+            shared,
+            ..Shape::bars(12, 8)
+        };
+        let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+        load.hover_on(3);
+        let [x, bottom] = load.over(3);
+        let top = load.plot()[1] + 2.0;
+        let mut under = Vec::new();
+        let steps = ((bottom - top) / 4.0) as u16;
+        for y in (0..=steps).map(|i| bottom - 4.0 * f32::from(i)) {
+            load.move_to([x, y]);
+            let v = load.frame();
+            assert_eq!(v.lane(MEASURE), 0, "{shared}, {y}: no measure");
+            assert_eq!(v.lane(PAINT), 0, "{shared}, {y}: no repaint");
+            assert_eq!(load.delta().segments().len(), 0, "{shared}, {y}");
+            if shared {
+                under.push(load.shared_hover().at.and_then(|h| h.series));
+            }
+        }
+        if shared {
+            under.dedup();
+            let want: Vec<Option<u32>> = (0..8).map(Some).chain([None]).collect();
+            assert_eq!(under, want, "the cell follows the segment");
+        }
+    }
+}
+
+/// The swatch of a card over one stack shown, with over and under, takes
+/// its bar's colour, over the target and under it: on one stack, and on
+/// eight with seven hidden.
+#[test]
+fn a_one_stack_over_under_card_shows_the_bar_s_colour() {
+    let one = Shape {
+        target: Some(1),
+        over_under: true,
+        ..Shape::bars(12, 1)
+    };
+    // Wide enough for the eight toggles in the legend's one row.
+    let eight = Shape {
+        legend: Some(Legend::toggles()),
+        size: (960, 240),
+        ..Shape { stacks: 8, ..one }
+    };
+    for shape in [one, eight] {
+        let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+        if shape.stacks == 8 {
+            for k in 1..8 {
+                load.click(load.toggles()[k]);
+                load.frame();
+            }
+            assert_eq!(bars_in(&load, 0).len(), 1, "one stack shown");
+        }
+        // Category 2's target under its first stack, category 5's over it.
+        load.write(1, |t| {
+            t.set_one(2, 0, amount(2, 0) - 5_000) | t.set_one(5, 0, amount(5, 0) + 5_000)
+        });
+        load.frame();
+        let mut inks = Vec::new();
+        for cat in [2, 5] {
+            load.hover_on(cat);
+            let bars = bars_in(&load, cat);
+            assert_eq!(bars.len(), 1, "{}: one bar", shape.stacks);
+            let swatches: Vec<QuadRec> = (shapes_of(&load, READOUT).0)
+                .into_iter()
+                .filter(swatch)
+                .collect();
+            assert_eq!(swatches.len(), 1, "{}: one line", shape.stacks);
+            assert_eq!(
+                swatches[0].fill(),
+                bars[0].fill(),
+                "{}: {cat}",
+                shape.stacks
+            );
+            inks.push(bars[0].fill());
+        }
+        assert_ne!(inks[0], inks[1], "{}: over and under", shape.stacks);
+    }
+}
+
+/// Past eight shown stacks the card shows how many more, then the rule
+/// and the total of every shown stack.
+#[test]
+fn more_than_eight_stacks_show_how_many_more() {
+    let shape = Shape::bars(12, 10);
+    let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+    load.hover_on(2);
+    load.hover_on(3);
+    let mut fresh = ChartLoad::new(&THEME, fonts(), shape, None);
+    fresh.hover_on(3);
+    assert_eq!(drawn(&load), drawn(&fresh), "as a fresh mount");
+    let (quads, lines) = shapes_of(&load, READOUT);
+    assert_eq!(quads.iter().filter(|q| swatch(q)).count(), 8, "8 lines");
+    assert_eq!(lines.len(), 1, "the rule");
+    let rule = lines[0].ab[1];
+    let glyphs = readout_glyphs(&load);
+    let rows = |above: bool| {
+        let mut ys: Vec<f32> = (glyphs.iter())
+            .filter(|g| (g[1] < rule) == above)
+            .map(|g| g[1])
+            .collect();
+        ys.sort_by(f32::total_cmp);
+        ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        ys
+    };
+    assert_eq!(rows(false).len(), 1, "the total alone under the rule");
+    let last = *rows(true).last().expect("rows above the rule");
+    let more = (glyphs.iter())
+        .filter(|g| g[1] < rule && (g[1] - last).abs() < 0.5)
+        .count();
+    assert_eq!(more, 2, "`+2` just above the rule");
+}
+
+/// A stack the legend hides leaves the card, which then lists the shown
+/// stacks in their bars' colours, as a fresh mount does; a click picks the
+/// bar where it now sits, and on a grouped chart the hidden stack's empty
+/// slot picks nothing.
+#[test]
+fn a_hidden_stack_leaves_the_card_and_the_pick() {
+    let shape = Shape {
+        pick: true,
+        legend: Some(Legend::toggles()),
+        ..Shape::bars(12, 8)
+    };
+    let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+    load.hover_on(3);
+    load.click(load.toggles()[2]);
+    load.frame();
+    load.hover_on(3);
+    let mut fresh = ChartLoad::new(&THEME, fonts(), shape, None);
+    fresh.click(fresh.toggles()[2]);
+    fresh.frame();
+    fresh.hover_on(3);
+    assert_eq!(drawn(&load), drawn(&fresh), "as a fresh mount");
+    let bars = bars_in(&load, 3);
+    assert_eq!(bars.len(), 7);
+    let swatches: Vec<_> = (shapes_of(&load, READOUT).0.iter())
+        .filter(|q| swatch(q))
+        .map(QuadRec::fill)
+        .collect();
+    let inks: Vec<_> = bars.iter().map(QuadRec::fill).collect();
+    assert_eq!(swatches, inks, "7 lines, in the shown bars' colours");
+    // The third bar up is stack 3's now.
+    let [px, py, _, _] = load.plot();
+    let [x0, y0, x1, y1] = bars[2].rect;
+    load.click([px + (x0 + x1) / 2.0, py + (y0 + y1) / 2.0]);
+    load.frame();
+    assert_eq!(load.picked(), Some(Pick { cat: 3, stack: 3 }));
+    // Grouped, the hidden stack keeps its slot, empty.
+    let grouped = Shape {
+        stack: Stack::Grouped,
+        ..shape
+    };
+    let mut load = ChartLoad::new(&THEME, fonts(), grouped, None);
+    load.click(load.toggles()[2]);
+    load.frame();
+    let [px, py, _, _] = load.plot();
+    let bars = bars_in(&load, 3);
+    assert_eq!(bars.len(), 7);
+    // Between stack 1's bar and stack 3's, at stack 1's mid-height: stack
+    // 2's taller bar would stand there.
+    let [_, y0, x1, y1] = bars[1].rect;
+    let x = f32::midpoint(x1, bars[2].rect[0]);
+    load.click([px + x, py + f32::midpoint(y0, y1)]);
+    load.frame();
+    assert_eq!(load.picked(), None, "an empty slot picks nothing");
+}
+
+/// The first chart's node of kind number `kind`: its quads and its lines,
+/// in its plot.
+fn shapes_of(load: &ChartLoad, kind: u16) -> (Vec<QuadRec>, Vec<LineRec>) {
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    load.phases().replay(&mut delta);
+    let nodes = load.phases().nodes();
+    let (mut quads, mut lines) = (Vec::new(), Vec::new());
+    for write in delta.segments() {
+        let of_kind = nodes.node_at(write.id.index()).is_some_and(|n| {
+            n.kind().catalog() == CatalogId::CHART && u16::from(n.kind().local()) == kind
+        });
+        if !of_kind {
+            continue;
+        }
+        for run in delta.runs_of(write) {
+            if let Some(q) = delta.run_records::<QuadRec>(run) {
+                quads.extend_from_slice(q);
+            }
+            if let Some(l) = delta.run_records::<LineRec>(run) {
+                lines.extend_from_slice(l);
+            }
+        }
+        break;
+    }
+    (quads, lines)
+}
+
+/// The first chart's bars in category `cat`'s slot, in its plot, in the
+/// order they are drawn (each stack's in turn). The plot is no segment root,
+/// so its records stand in the window: its background, drawn first over the
+/// whole plot, is checked against [`ChartLoad::plot`].
+fn bars_in(load: &ChartLoad, cat: usize) -> Vec<QuadRec> {
+    let [px, py, w, h] = load.plot();
+    let quads = shapes_of(load, PLOT).0;
+    let background = [px, py, px + w, py + h];
+    assert!(
+        (quads[0].rect.iter().zip(background)).all(|(a, b)| (a - b).abs() < 0.5),
+        "the plot's background first: {:?}, the plot {background:?}",
+        quads[0].rect
+    );
+    let slot = w / load.shape().cats as f32;
+    let within = cat as f32 * slot..(cat + 1) as f32 * slot;
+    (quads.into_iter().skip(1))
+        .map(|mut q| {
+            let [x0, y0, x1, y1] = q.rect;
+            q.rect = [x0 - px, y0 - py, x1 - px, y1 - py];
+            q
+        })
+        .filter(|q| within.contains(&f32::midpoint(q.rect[0], q.rect[2])))
+        .collect()
+}
+
+/// Whether `quad` is a card line's swatch: 8 points square.
+fn swatch(quad: &QuadRec) -> bool {
+    let [x0, y0, x1, y1] = quad.rect;
+    ((x1 - x0) - 8.0).abs() < 0.01 && ((y1 - y0) - 8.0).abs() < 0.01
+}
+
+/// Writes `v` to `cell`.
+fn set<T: PartialEq>(cell: &mut Local<T>, marks: &mut Marks, v: T) {
+    let _ = cell.set(marks, v);
+}

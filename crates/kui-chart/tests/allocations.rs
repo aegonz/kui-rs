@@ -13,6 +13,7 @@ use kui_chart::labels::{self, Unit};
 use kui_chart::locale::{CivilDate, Currency, Fixed, Locale, Weekday};
 use kui_chart::ticks::{LevelWidths, dates, nice, target_for};
 use kui_chart::{CatLabel, Cats, Month, Slices};
+use kui_core::phase::{MEASURE, PAINT};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_locale::testing::fixture;
 
@@ -196,14 +197,8 @@ fn a_year_of_days_value_change_allocates_nothing() {
 
 /// A chart of a year of days, one bar a day.
 fn year_of_days() -> ChartLoad {
-    let from = CivilDate::new(2025, 7, 1).unwrap().days();
-    let days: Vec<CatLabel> = (0..365)
-        .map(|i| CatLabel::Day(CivilDate::from_days(from + i).unwrap()))
-        .collect();
-    let minor: Vec<i64> = (0..365).map(|i| 70_000 + 3_000 * (i % 11)).collect();
-    let mut data = Cats::with_capacity(365, 1);
-    data.set_from(&days, &[CatLabel::text("Spent")], &minor, 2);
     let theme = &kui_theme_rubber::THEME;
+    let data = kui_chart::ab::year_of_days();
     ChartLoad::with_data(theme, fonts(), Shape::bars(365, 1), None, &data)
 }
 
@@ -305,3 +300,63 @@ fn a_rebind_under_a_legend_costs_one_mount() {
 /// measured: the frame's and the legend's entries and their names, mounted
 /// afresh).
 const REBIND_LEGEND_ALLOCS: u64 = 12;
+
+/// Test 14: a first hover sweep across every category allocates nothing
+/// once the stacks' names have been drawn (one card shows them all); a
+/// pointer that stays inside a bar, a click and a pick allocate nothing
+/// either.
+#[test]
+fn a_first_hover_sweep_allocates_nothing_once_the_names_are_warm() {
+    let theme = &kui_theme_rubber::THEME;
+    let shape = Shape {
+        pick: true,
+        ..Shape::bars(12, 8)
+    };
+    let mut load = ChartLoad::new(theme, fonts(), shape, None);
+    // One card: the eight names, once.
+    load.hover_on(0);
+    let n = allocs(|| {
+        // Across the 12 categories and back: each label and amount new.
+        for _ in 0..22 {
+            load.hover_step();
+        }
+    });
+    assert_eq!(n, 0, "a first sweep");
+    // The sweep ends where it began, over category 0.
+    let n = allocs(|| {
+        for _ in 0..10 {
+            load.still_step(0);
+        }
+    });
+    assert_eq!(n, 0, "a pointer inside one bar");
+    let at = load.over(6);
+    load.click(at);
+    load.frame();
+    let n = allocs(|| {
+        for cat in [3, 7] {
+            load.click(load.over(cat));
+            load.frame();
+        }
+    });
+    assert_eq!(n, 0, "a click and its pick");
+}
+
+/// A year of days: the category axis holds one label in every few, so a
+/// card over a day it does not hold shapes that label once, as a name is.
+/// A second sweep across the year and back allocates nothing.
+#[test]
+fn a_year_of_days_second_hover_sweep_allocates_nothing() {
+    let mut load = year_of_days();
+    // Across the 365 days and back to the second. Over a day the axis does not
+    // hold, the readout's Measure runs too, and measures that label.
+    let sweep = |load: &mut ChartLoad| {
+        for cat in (0..365).chain((1..364).rev()) {
+            let v = load.hover_on(cat);
+            assert_eq!(v.lane(PAINT), 1, "{cat}: the readout's Paint alone");
+            assert!(v.lane(MEASURE) <= 1, "{cat}: the readout's Measure at most");
+        }
+    };
+    sweep(&mut load);
+    let n = allocs(|| sweep(&mut load));
+    assert_eq!(n, 0, "a second sweep");
+}

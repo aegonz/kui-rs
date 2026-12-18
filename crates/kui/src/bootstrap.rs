@@ -84,6 +84,19 @@ pub struct App {
     session: Option<SessionOptions>,
 }
 
+/// The catalogs every window registers: the chart catalog with the
+/// `chart` feature.
+fn default_catalogs() -> Vec<&'static Catalog> {
+    #[cfg(feature = "chart")]
+    {
+        vec![&kui_chart::CATALOG]
+    }
+    #[cfg(not(feature = "chart"))]
+    {
+        Vec::new()
+    }
+}
+
 impl App {
     /// A window on `theme`: its background, clear colour, palette and
     /// text. Its title, size, size limits, resizability, menu bar,
@@ -116,17 +129,19 @@ impl App {
             styles: Vec::new(),
             config,
             clear_slot: Some(DEFAULT_CLEAR_SLOT),
-            catalogs: Vec::new(),
+            catalogs: default_catalogs(),
             session: cfg!(feature = "persist").then(SessionOptions::default),
         }
     }
 
     /// Register `catalog`: its parts and kinds, so its widgets draw under
-    /// the theme. Catalog 0 ([`kui_widgets::WIDGETS`]) is always registered;
+    /// the theme. Catalog 0 ([`kui_widgets::WIDGETS`]) is always registered,
+    /// and with the `chart` feature the chart catalog (`kui::chart::CATALOG`);
     /// register the panels catalog ([`kui_widgets::panels::CATALOG`])
-    /// to draw its parts, and an app's own catalogs the same way. The list
-    /// is frozen when the window installs its theme: a part of a catalog
-    /// not registered stops a debug build when drawn.
+    /// to draw its parts, and an app's own catalogs the same way. A catalog
+    /// already registered is not added again. The list is frozen when the
+    /// window installs its theme: a part of a catalog not registered stops
+    /// a debug build when drawn.
     ///
     /// # Panics
     ///
@@ -134,7 +149,9 @@ impl App {
     /// the theme's feel lacks a required part of a registered catalog
     /// ([`Theme::install_with`]).
     pub fn catalog(mut self, catalog: &'static Catalog) -> Self {
-        self.catalogs.push(catalog);
+        if !self.catalogs.iter().any(|c| std::ptr::eq(*c, catalog)) {
+            self.catalogs.push(catalog);
+        }
         self
     }
 

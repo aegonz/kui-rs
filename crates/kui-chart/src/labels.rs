@@ -79,6 +79,26 @@ pub fn value(v: Fixed, ticks: &NiceTicks, unit: Unit, loc: &Locale) -> Figure {
     fmt.figure(loc)
 }
 
+/// `v` as `loc` writes `unit`, exactly, for a readout: at its own decimals,
+/// money at the currency's minor digits at least, a percentage at two
+/// fewer, and a compact unit as the whole grouped number.
+#[must_use]
+pub fn exact(v: Fixed, unit: Unit, loc: &Locale) -> Figure {
+    let d = v.scale;
+    let fmt = match unit {
+        Unit::Number | Unit::Compact => Fmt::number(v).decimals(d, d),
+        Unit::Money(currency) => {
+            let n = d.max(loc.currency_digits(currency));
+            Fmt::money(v, currency).decimals(n, n)
+        }
+        Unit::Percent => {
+            let n = d.saturating_sub(2);
+            Fmt::percent(v).decimals(n, n)
+        }
+    };
+    fmt.figure(loc)
+}
+
 /// The decimals a compact tick needs to show the step exactly in the
 /// tick's own thousands: `d + 3k` less the step's trailing zeros, where `k`
 /// counts the thousands as the locale's compact form does. Just `d` where
@@ -413,6 +433,120 @@ pub fn draw(
             Piece::Text(text) => cx.text_str_unbounded([x, y], text, style, align, paint),
         }
         x += laid.widths[i];
+    }
+}
+
+/// The most texts [`Advances`] holds the widths of.
+pub const MAX_TEXTS: usize = 8;
+
+/// The longest text [`Advances`] holds a width for, in bytes: an affix.
+const TEXT_MAX: usize = 24;
+
+/// What a Paint lays a figure out with, measured once in a Measure.
+///
+/// It holds the advance of each character of the numeric alphabet, and the
+/// widths of the few texts a unit's figures carry in a locale (a currency
+/// sign, a grouping mark). [`Self::lay`] then lays any figure out with no
+/// measuring: a hover readout's values, which change with every category,
+/// are placed by sums.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Advances {
+    num: [f32; kui_text::ALPHABET.len()],
+    texts: [([u8; TEXT_MAX], u8, f32); MAX_TEXTS],
+    count: u8,
+    height: f32,
+}
+
+impl Advances {
+    /// Nothing measured: every piece is 0 wide.
+    pub const NONE: Self = Self {
+        num: [0.0; kui_text::ALPHABET.len()],
+        texts: [([0; TEXT_MAX], 0, 0.0); MAX_TEXTS],
+        count: 0,
+        height: 0.0,
+    };
+
+    /// Measures, in `style`, each character of the numeric alphabet and the
+    /// text pieces of `samples` (the first [`MAX_TEXTS`] distinct ones).
+    pub fn measure<'a>(
+        cx: &mut MeasureCx<'_>,
+        style: StyleId,
+        samples: impl IntoIterator<Item = &'a Split>,
+    ) -> Self {
+        let mut out = Self::NONE;
+        for (adv, &b) in out.num.iter_mut().zip(&kui_text::ALPHABET) {
+            let size = match NumBuf::from_ascii(&[b]) {
+                Some(buf) => cx.numeric(Num::from_buf(buf), style).size,
+                None => {
+                    cx.text(std::str::from_utf8(&[b]).unwrap_or_default(), style)
+                        .size
+                }
+            };
+            *adv = size.width;
+            out.height = out.height.max(size.height);
+        }
+        for split in samples {
+            for piece in split.iter() {
+                let Piece::Text(text) = piece else {
+                    continue;
+                };
+                if usize::from(out.count) == MAX_TEXTS
+                    || text.len() > TEXT_MAX
+                    || out.text(text).is_some()
+                {
+                    continue;
+                }
+                let size = cx.text(text, style).size;
+                let mut bytes = [0; TEXT_MAX];
+                bytes[..text.len()].copy_from_slice(text.as_bytes());
+                out.texts[usize::from(out.count)] = (bytes, text.len() as u8, size.width);
+                out.count += 1;
+                out.height = out.height.max(size.height);
+            }
+        }
+        out
+    }
+
+    /// The width of `text` if it was measured.
+    fn text(&self, text: &str) -> Option<f32> {
+        self.texts[..usize::from(self.count)]
+            .iter()
+            .find(|(bytes, len, _)| &bytes[..usize::from(*len)] == text.as_bytes())
+            .map(|&(_, _, width)| width)
+    }
+
+    /// The tallest piece's height.
+    #[must_use]
+    pub const fn height(&self) -> f32 {
+        self.height
+    }
+
+    /// `split` laid out by sums of the measured advances. A text that was
+    /// not measured counts a zero's advance a character.
+    #[must_use]
+    pub fn lay(&self, split: &Split) -> Laid {
+        let zero = self.num[0];
+        let mut laid = Laid {
+            height: self.height,
+            ..Laid::default()
+        };
+        for (i, piece) in split.iter().enumerate() {
+            let width = match piece {
+                Piece::Num(bytes) => bytes
+                    .iter()
+                    .map(|b| {
+                        let at = kui_text::ALPHABET.iter().position(|a| a == b);
+                        at.map_or(zero, |at| self.num[at])
+                    })
+                    .sum(),
+                Piece::Text(text) => self
+                    .text(text)
+                    .unwrap_or_else(|| zero * text.chars().count() as f32),
+            };
+            laid.widths[i] = width;
+            laid.width += width;
+        }
+        laid
     }
 }
 

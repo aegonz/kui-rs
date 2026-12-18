@@ -17,6 +17,11 @@
 //! repaints the plot; a scheme or palette switch runs nothing (every
 //! colour is a palette slot); a locale change re-measures and repaints
 //! each axis once.
+//!
+//! **Hover.** The plot takes the pointer and writes what is under it to
+//! the hover cell ([`Hover`]) only when that changes; the readout, an
+//! overlay root over the plot, draws the hovered category's card from the
+//! cell, and nothing while it is empty ([`crate::hover`]).
 
 use std::any::Any;
 use std::cell::Cell as StdCell;
@@ -26,21 +31,26 @@ use kui_core::cells::Local;
 use kui_core::layout::{Constraints, Size};
 use kui_core::node::MountSpec;
 use kui_core::numeric::Num;
+use kui_core::phase::lane::Lane;
 use kui_core::phase::{
-    Action, Body, BuildCx, InitCx, Lens, Marks, MeasureCx, Memo, PlaceCx, Rd, State, StateCx,
+    Body, BuildCx, InitCx, Lease, Lens, Marks, MeasureCx, Memo, PlaceCx, Rd, State, StateCx,
     StateId, lane,
 };
 use kui_locale::Fixed;
 use kui_text::StyleId;
-use kui_widgets::{Component, InlineText, Label, Text, Themed, Toggle, Ui, Widget, WidgetProps};
+use kui_widgets::{
+    Component, InlineText, Label, OnToggle, Text, Themed, Toggle, Ui, Widget, WidgetProps,
+};
 
 use crate::axis::{AxisX, AxisY, MAX_X_LABELS};
 use crate::data::shown;
+use crate::hover::{Hover, OnPick};
 use crate::kinds;
 use crate::labels::Unit;
 use crate::legend::{ENTRY_GAP, LEGEND_GAP, Legend, MAX_ENTRIES, Names, SWATCH_GAP, Swatch};
 use crate::locale::Currency;
 use crate::plot::{Cap, Plot};
+use crate::readout::Readout;
 use crate::ticks::{MAX_TARGET, MIN_TARGET, NiceTicks, PX_PER_INTERVAL, nice};
 use crate::{CatLabel, Cats};
 
@@ -142,7 +152,13 @@ impl Default for ValueAxis {
 /// single-line numeric one (`.single_line().numeric()`), and the names'
 /// single line with `TextOverflow::Visible`: so neither is cut to a width,
 /// and a live resize shapes no text. The default is style 0 for both.
-pub struct BarChart<S> {
+///
+/// **Hover.** A pointer over a category shows its readout: the category,
+/// each shown stack's exact amount, and their total when stacked, in a
+/// card beside the bars ([`Self::readout`]). A click on a bar runs
+/// [`Self::on_pick`]'s action with it. Neither moves a bar or lays
+/// anything out.
+pub struct BarChart<S, P = ()> {
     data: Lens<S, Local<Cats>>,
     target: Option<Lens<S, Local<Cats>>>,
     stack: Stack,
@@ -152,17 +168,21 @@ pub struct BarChart<S> {
     legend: Option<Legend>,
     figures: StyleId,
     text: StyleId,
+    readout: bool,
+    pick: P,
+    hover: Option<Lens<S, Local<Hover>>>,
+    hidden: Option<Lens<S, Local<Hidden>>>,
 }
 
-impl<S> Clone for BarChart<S> {
+impl<S, P: Copy> Clone for BarChart<S, P> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S> Copy for BarChart<S> {}
+impl<S, P: Copy> Copy for BarChart<S, P> {}
 
-impl<S> PartialEq for BarChart<S> {
+impl<S, P: PartialEq> PartialEq for BarChart<S, P> {
     fn eq(&self, other: &Self) -> bool {
         self.data == other.data
             && self.target == other.target
@@ -173,11 +193,16 @@ impl<S> PartialEq for BarChart<S> {
             && self.legend == other.legend
             && self.figures == other.figures
             && self.text == other.text
+            && self.readout == other.readout
+            && self.pick == other.pick
+            && self.hover == other.hover
+            && self.hidden == other.hidden
     }
 }
 
 impl<S: State> BarChart<S> {
-    /// A stacked bar chart of `data`, its values plain numbers.
+    /// A stacked bar chart of `data`, its values plain numbers, with a
+    /// readout and no pick.
     #[must_use]
     pub const fn new(data: Lens<S, Local<Cats>>) -> Self {
         Self {
@@ -190,9 +215,15 @@ impl<S: State> BarChart<S> {
             legend: None,
             figures: StyleId::at(0),
             text: StyleId::at(0),
+            readout: true,
+            pick: (),
+            hover: None,
+            hidden: None,
         }
     }
+}
 
+impl<S: State, P: OnPick> BarChart<S, P> {
     /// Stacked (the default) or grouped bars.
     #[must_use]
     pub const fn stack(mut self, stack: Stack) -> Self {
@@ -251,40 +282,96 @@ impl<S: State> BarChart<S> {
         self.text = text;
         self
     }
+
+    /// Show the hovered category's readout (the default), or not. A chart
+    /// with no readout and no pick takes no pointer.
+    #[must_use]
+    pub const fn readout(mut self, on: bool) -> Self {
+        self.readout = on;
+        self
+    }
+
+    /// Run `pick` when a bar is clicked: an `Action` whose argument is the
+    /// bar's [`Pick`](crate::Pick) (to filter a table by the category, say).
+    /// A click between bars runs nothing.
+    #[must_use]
+    pub fn on_pick<Q: OnPick>(self, pick: Q) -> BarChart<S, Q> {
+        BarChart {
+            data: self.data,
+            target: self.target,
+            stack: self.stack,
+            axis: self.axis,
+            horizontal: self.horizontal,
+            over_under: self.over_under,
+            legend: self.legend,
+            figures: self.figures,
+            text: self.text,
+            readout: self.readout,
+            pick,
+            hover: self.hover,
+            hidden: self.hidden,
+        }
+    }
+
+    /// Keep the hover in the app's cell instead of the chart's own: the app
+    /// reads what the pointer is over, and may set it ([`Hover::of`]).
+    /// Charts that share one cell show one hover.
+    #[must_use]
+    pub const fn hover(mut self, cell: Lens<S, Local<Hover>>) -> Self {
+        self.hover = Some(cell);
+        self
+    }
+
+    /// Keep the stacks the legend hides in the app's cell instead of the
+    /// chart's own, so they outlive the chart: a chart named over another
+    /// data cell keeps them, and charts that share one cell hide the same
+    /// stacks. The rule over another stack list holds ([`Hidden`]).
+    #[must_use]
+    pub const fn hidden(mut self, cell: Lens<S, Local<Hidden>>) -> Self {
+        self.hidden = Some(cell);
+        self
+    }
 }
 
-impl<S: State> Component for BarChart<S> {
+impl<S: State, P: OnPick> Component for BarChart<S, P> {
     fn view(&self, ui: &mut Ui<'_>) {
         // The frame owns the state its memos read the data through: keyed
-        // by the data's cell and the target's, a chart named over another
-        // cell mounts anew.
+        // by the data's cell, the target's and the hidden stacks', a chart
+        // named over another cell mounts anew.
         let state = self.data.state().erased();
         let data = ui.field(self.data).src();
         let target = self.target.map(|t| (ui.field(t).src(), t.state().erased()));
-        let key = cell_key(data, state, target);
+        let hidden = self.hidden.map(|h| (ui.field(h).src(), h.state().erased()));
+        let hover = self.hover.map(|h| (ui.field(h).src(), h.state().erased()));
+        let key = cell_key(data, state, target, [hidden, hover]);
         ui.keyed(key, |ui| {
             ui.add(Frame { chart: *self });
         });
     }
 }
 
-/// The frame's key for the data cell `src` in state `state` and the
-/// target's cell, if any.
+/// A cell and its state, erased.
+type CellAt = (u32, kui_core::phase::ErasedStateId);
+
+/// The frame's key for the data cell `src` in state `state`, the target's
+/// cell, and the app's hidden stacks' and hover cells, if any.
 fn cell_key(
     src: u32,
     state: kui_core::phase::ErasedStateId,
-    target: Option<(u32, kui_core::phase::ErasedStateId)>,
+    target: Option<CellAt>,
+    app: [Option<CellAt>; 2],
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
     src.hash(&mut h);
     state.hash(&mut h);
     target.hash(&mut h);
+    app.hash(&mut h);
     h.finish()
 }
 
 /// A lens, erased to the state type its memos cannot name.
-pub(crate) struct DataLens(Box<dyn Any + Send>);
+pub(crate) struct ErasedLens(Box<dyn Any + Send>);
 
 /// The ticks of every count an axis can ask for, from [`MIN_TARGET`] to
 /// [`MAX_TARGET`] intervals: an axis's length picks one, so a resize
@@ -362,13 +449,20 @@ impl StackNames {
 
 kui_core::state! {
     /// What a chart owns: its data's and target's lenses, the stacks its
-    /// legend hides, and the memos its axes and legend read.
+    /// legend hides (or the app's cell for them), its hover, and the memos
+    /// its axes and legend read.
     pub(crate) struct ChartState {
-        data: Local<DataLens>,
-        target: Local<Option<DataLens>>,
+        data: Local<ErasedLens>,
+        target: Local<Option<ErasedLens>>,
         hidden: Local<Hidden>,
+        app_hidden: Local<Option<ErasedLens>>,
+        hover: Local<Hover>,
+        app_hover: Local<Option<ErasedLens>>,
+        held: Memo<bool>,
+        shown: Memo<Hover>,
         ticks: [Memo<TickSet>; 2],
         cats: Memo<CatAxis>,
+        unheld: Memo<Option<CatLabel>>,
         stacks: Memo<StackNames>,
         cap: Memo<Cap>,
     }
@@ -376,17 +470,19 @@ kui_core::state! {
 
 impl ChartState {
     /// The state of a chart over `data`, its target `target`.
-    fn new<S: State>(
-        cx: &mut StateCx<'_, Self>,
-        data: Lens<S, Local<Cats>>,
-        target: Option<Lens<S, Local<Cats>>>,
-    ) -> Self {
+    fn new<S: State, P: OnPick>(cx: &mut StateCx<'_, Self>, chart: &BarChart<S, P>) -> Self {
         Self {
-            data: cx.local(DataLens(Box::new(data))),
-            target: cx.local(target.map(|t| DataLens(Box::new(t)))),
+            data: cx.local(ErasedLens(Box::new(chart.data))),
+            target: cx.local(chart.target.map(|t| ErasedLens(Box::new(t)))),
             hidden: cx.local(Hidden::default()),
+            app_hidden: cx.local(chart.hidden.map(|h| ErasedLens(Box::new(h)))),
+            hover: cx.local(Hover::NONE),
+            app_hover: cx.local(chart.hover.map(|h| ErasedLens(Box::new(h)))),
+            held: cx.memo(held_of::<S>),
+            shown: cx.memo(shown_of::<S>),
             ticks: [cx.memo(ticks_of::<S, false>), cx.memo(ticks_of::<S, true>)],
             cats: cx.memo(cats_of::<S>),
+            unheld: cx.memo(unheld_of::<S>),
             stacks: cx.memo(stacks_of::<S>),
             cap: cx.memo(cap_of::<S>),
         }
@@ -402,29 +498,85 @@ impl ChartState {
         &self.cats
     }
 
-    /// The stacks the legend hides.
-    pub(crate) const fn hidden_cell(&self) -> &Local<Hidden> {
-        &self.hidden
+    /// The memo of the hovered category's label when the category axis
+    /// does not hold it ([`CatAxis::held`]), else `None`.
+    pub(crate) const fn unheld_label(&self) -> &Memo<Option<CatLabel>> {
+        &self.unheld
+    }
+
+    /// The stacks' label memo.
+    pub(crate) const fn stack_names(&self) -> &Memo<StackNames> {
+        &self.stacks
+    }
+
+    /// The chart's own hover cell.
+    pub(crate) const fn hover_cell(&self) -> &Local<Hover> {
+        &self.hover
+    }
+
+    /// The chart's own hover cell, to write.
+    pub(crate) const fn hover_mut(&mut self) -> &mut Local<Hover> {
+        &mut self.hover
+    }
+
+    /// The memo of whether a hover is held now (in the app's cell, or the
+    /// chart's own): it changes only as the pointer comes and goes, so the
+    /// readout's Measure, which reads it first, runs at neither a sweep nor
+    /// a locale switch with no hover.
+    pub(crate) const fn hover_held(&self) -> &Memo<bool> {
+        &self.held
+    }
+
+    /// The memo of the hover the readout draws ([`Hover::shown`]): a move
+    /// from one segment of a bar to the next changes nothing here.
+    pub(crate) const fn hover_shown(&self) -> &Memo<Hover> {
+        &self.shown
     }
 }
 
-/// The stacks a legend hides, for one stack list: bit `k` hides stack
-/// `k`. Over another list (a name, their order, or how many there are,
-/// among the first [`MAX_ENTRIES`]) every stack shows: the bits name
-/// positions, which mean nothing there. Data that returns to the stamped
-/// list hides the same stacks again; a press over another list starts
-/// afresh.
+/// The stacks chart `st` hides, read in `rd`'s lane from the app's cell
+/// when it has one ([`BarChart::hidden`]), else from its own.
+pub(crate) fn hidden_of<'f, S: State, L: Lane>(
+    rd: &Rd<'f, L>,
+    st: StateId<ChartState>,
+) -> &'f Hidden {
+    let state = rd.state(st);
+    match rd.local(&state.app_hidden) {
+        Some(erased) => {
+            let lens = erased
+                .0
+                .downcast_ref::<Lens<S, Local<Hidden>>>()
+                .expect("a chart reads the hidden cell it was made with");
+            rd.local(rd.field(*lens))
+        }
+        None => rd.local(&state.hidden),
+    }
+}
+
+/// The stacks a legend hides, for one stack list: bit `k` hides stack `k`,
+/// for the first [`MAX_ENTRIES`] stacks.
+///
+/// Over another list (a name, their order, or how many there are, among
+/// the first [`MAX_ENTRIES`]) every stack shows: the bits name positions,
+/// which mean nothing there. Data that returns to the list a stack was
+/// hidden over hides the same stacks again; a press over another list
+/// starts afresh. A chart keeps its own; an app that wants them to outlive
+/// the chart hands it a cell ([`BarChart::hidden`]).
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-pub(crate) struct Hidden {
+pub struct Hidden {
     mask: u16,
     /// The stamp of the list the mask was set over ([`list_of`]).
     list: u64,
 }
 
 impl Hidden {
-    /// The stacks hidden over `stacks`: none once the list has changed.
-    /// Stamps the list only while a stack is hidden.
-    pub(crate) fn over(self, stacks: &[CatLabel]) -> u16 {
+    /// None hidden.
+    pub const NONE: Self = Self { mask: 0, list: 0 };
+
+    /// The stacks hidden over `stacks`, bit `k` for stack `k`: none once
+    /// the list has changed.
+    #[must_use]
+    pub fn over(self, stacks: &[CatLabel]) -> u16 {
         if self.mask == 0 || self.list != list_of(stacks) {
             0
         } else {
@@ -442,11 +594,11 @@ pub(crate) fn list_of(stacks: &[CatLabel]) -> u64 {
     h.finish()
 }
 
-/// Hides stack `k` of the list stamped `list`, or shows it again: a legend
-/// entry's action. Over a list other than the mask's, it starts afresh.
-fn flip_hidden(st: &mut ChartState, marks: &mut Marks, (k, list): (u8, u64)) {
+/// Hides stack `k` of the list stamped `list` in `cell`, or shows it
+/// again. Over a list other than the mask's, it starts afresh.
+fn flip_hidden(cell: &mut Local<Hidden>, marks: &mut Marks, (k, list): (u8, u64)) {
     if usize::from(k) < MAX_ENTRIES {
-        st.hidden.edit_if(marks, |h| {
+        cell.edit_if(marks, |h| {
             let mask = if h.list == list { h.mask } else { 0 };
             *h = Hidden {
                 mask: mask ^ (1 << k),
@@ -457,8 +609,49 @@ fn flip_hidden(st: &mut ChartState, marks: &mut Marks, (k, list): (u8, u64)) {
     }
 }
 
+/// A legend entry's action: hide stack `k` of the list stamped `list`, or
+/// show it again, in the chart's own cell or the app's.
+pub(crate) struct Flip<S> {
+    st: StateId<ChartState>,
+    app: Option<Lens<S, Local<Hidden>>>,
+    k: u8,
+    list: u64,
+}
+
+impl<S> Clone for Flip<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for Flip<S> {}
+
+impl<S> PartialEq for Flip<S> {
+    fn eq(&self, other: &Self) -> bool {
+        self.st == other.st && self.app == other.app && self.k == other.k && self.list == other.list
+    }
+}
+
+impl<S: State> OnToggle for Flip<S> {
+    fn toggle(&self, lease: &mut Lease<'_>) {
+        let at = (self.k, self.list);
+        match self.app {
+            Some(lens) => {
+                let _ = lease.update(lens.state(), move |s: &mut S, marks: &mut Marks| {
+                    flip_hidden(lens.get_mut(s), marks, at);
+                });
+            }
+            None => {
+                let _ = lease.update(self.st, move |s: &mut ChartState, marks: &mut Marks| {
+                    flip_hidden(&mut s.hidden, marks, at);
+                });
+            }
+        }
+    }
+}
+
 /// `lens`, read through its erased form.
-fn read<'f, S: State>(rd: &Rd<'f, lane::Memo>, erased: &'f DataLens) -> &'f Cats {
+fn read<'f, S: State>(rd: &Rd<'f, lane::Memo>, erased: &'f ErasedLens) -> &'f Cats {
     let lens = erased
         .0
         .downcast_ref::<Lens<S, Local<Cats>>>()
@@ -494,7 +687,7 @@ fn ticks_of<S: State, const STACKED: bool>(
 ) -> TickSet {
     let state = rd.state(st);
     let data = data_of::<S>(rd, st);
-    let hidden = rd.local(&state.hidden).over(data.stacks());
+    let hidden = hidden_of::<S, _>(rd, st).over(data.stacks());
     let mut extent = data.extent_shown(STACKED, hidden);
     if let Some(target) = rd.local(&state.target) {
         let target = read::<S>(rd, target);
@@ -506,6 +699,49 @@ fn ticks_of<S: State, const STACKED: bool>(
     TickSet(std::array::from_fn(|i| {
         nice(lo, hi, MIN_TARGET + i as u8, true)
     }))
+}
+
+/// Chart `st`'s hover, from the app's cell when it has one
+/// ([`BarChart::hover`]), else from its own.
+fn hover_in<S: State>(rd: &Rd<'_, lane::Memo>, st: StateId<ChartState>) -> Hover {
+    let state = rd.state(st);
+    match rd.local(&state.app_hover) {
+        Some(erased) => {
+            let lens = erased
+                .0
+                .downcast_ref::<Lens<S, Local<Hover>>>()
+                .expect("a chart reads the hover cell it was made with");
+            *rd.local(rd.field(*lens))
+        }
+        None => *rd.local(state.hover_cell()),
+    }
+}
+
+/// Whether chart `st` holds a hover now.
+fn held_of<S: State>(rd: &Rd<'_, lane::Memo>, st: StateId<ChartState>) -> bool {
+    hover_in::<S>(rd, st).at.is_some()
+}
+
+/// The hover chart `st`'s readout draws ([`Hover::shown`]).
+fn shown_of<S: State>(rd: &Rd<'_, lane::Memo>, st: StateId<ChartState>) -> Hover {
+    hover_in::<S>(rd, st).shown()
+}
+
+/// The hovered category's label when [`cats_of`] does not hold it. It
+/// reads the hover only past [`MAX_X_LABELS`] categories, where some go
+/// unheld, and changes only when that label does: the readout's Measure
+/// measures it in the frame that shows it.
+fn unheld_of<S: State>(rd: &Rd<'_, lane::Memo>, st: StateId<ChartState>) -> Option<CatLabel> {
+    let cats = data_of::<S>(rd, st).cats();
+    if cats.len() <= MAX_X_LABELS {
+        return None;
+    }
+    let cat = hover_in::<S>(rd, st).at?.index as usize;
+    let least = cats.len().div_ceil(MAX_X_LABELS);
+    if cat.is_multiple_of(least) {
+        return None;
+    }
+    cats.get(cat).copied()
 }
 
 /// The category labels the axis can show.
@@ -561,26 +797,26 @@ pub(crate) const X_GAP: f32 = 4.0;
 /// The size a chart takes where its constraints leave it free, in points.
 pub const DEFAULT_SIZE: Size = Size::new(480.0, 240.0);
 
-/// The chart's frame: owns its state and lays out its axes, plot and
-/// legend.
-struct Frame<S> {
-    chart: BarChart<S>,
+/// The chart's frame: owns its state and lays out its axes, plot, legend
+/// and readout.
+struct Frame<S, P> {
+    chart: BarChart<S, P>,
 }
 
-impl<S> PartialEq for Frame<S> {
+impl<S, P: PartialEq> PartialEq for Frame<S, P> {
     fn eq(&self, other: &Self) -> bool {
         self.chart == other.chart
     }
 }
 
-impl<S: State> Widget for Frame<S> {
-    type Body = FrameBody<S>;
+impl<S: State, P: OnPick> Widget for Frame<S, P> {
+    type Body = FrameBody<S, P>;
 
     fn spec(&self) -> MountSpec {
         MountSpec::new(kinds::CHART).init()
     }
 
-    fn make() -> FrameBody<S> {
+    fn make() -> FrameBody<S, P> {
         FrameBody {
             st: None,
             names: Names::default(),
@@ -591,19 +827,20 @@ impl<S: State> Widget for Frame<S> {
 }
 
 /// Where the frame put its parts, from its Measure for its Place: the
-/// value axis, the plot, the category axis and the legend, in that order.
+/// value axis, the plot, the category axis, the legend if any and the
+/// readout if any, in that order.
 #[derive(Clone, Copy, Default, Debug)]
 struct Layout {
-    at: [[f32; 2]; 4],
+    at: [[f32; 2]; 5],
 }
 
 /// The frame's body.
-struct FrameBody<S> {
+struct FrameBody<S, P> {
     st: Option<StateId<ChartState>>,
     /// The legend's names.
     names: Names,
     layout: StdCell<Layout>,
-    _data: PhantomData<fn(&S)>,
+    _data: PhantomData<fn(&S, &P)>,
 }
 
 /// The half label above and below the plot, for the end ticks' labels:
@@ -612,13 +849,13 @@ pub(crate) fn pad(cx: &mut MeasureCx<'_>, figures: StyleId) -> f32 {
     (cx.numeric(Num::int(0), figures).size.height / 2.0).ceil()
 }
 
-impl<S: State> FrameBody<S> {
+impl<S: State, P: OnPick> FrameBody<S, P> {
     /// The legend's row of entries, one a stack.
     fn legend(
         &mut self,
         ui: &mut Ui<'_>,
         rd: &Rd<'_, lane::Build>,
-        chart: &BarChart<S>,
+        chart: &BarChart<S, P>,
         legend: Legend,
     ) {
         let Some(st) = self.st else {
@@ -627,7 +864,7 @@ impl<S: State> FrameBody<S> {
         let state = rd.state(st);
         let names = *rd.memo(&state.stacks);
         let list = list_of(names.labels());
-        let hidden = rd.local(&state.hidden).over(names.labels());
+        let hidden = hidden_of::<S, _>(rd, st).over(names.labels());
         let loc = rd.locale();
         let over_under = chart.over_under && chart.target.is_some();
         let text = chart.text;
@@ -645,7 +882,12 @@ impl<S: State> FrameBody<S> {
                     ui.row().gap(SWATCH_GAP).center().show(|ui| {
                         ui.add(swatch);
                         if legend.is_toggles() {
-                            let flip = Action::with(st, (k as u8, list), flip_hidden);
+                            let flip = Flip {
+                                st,
+                                app: chart.hidden,
+                                k: k as u8,
+                                list,
+                            };
                             ui.add(Toggle::labeled(on, name, text, flip));
                         } else {
                             ui.add(Label::text(name, text));
@@ -677,20 +919,20 @@ impl<S: State> FrameBody<S> {
     }
 }
 
-impl<S: State> Body for FrameBody<S> {
+impl<S: State, P: OnPick> Body for FrameBody<S, P> {
     fn init(&mut self, cx: &mut InitCx<'_>) {
-        let Some(frame) = cx.props::<Themed<Frame<S>>>() else {
+        let Some(frame) = cx.props::<Themed<Frame<S, P>>>() else {
             return;
         };
-        let (data, target) = (frame.chart.data, frame.chart.target);
-        self.st = cx.state(|s| ChartState::new(s, data, target));
+        let chart = frame.chart;
+        self.st = cx.state(|s| ChartState::new(s, &chart));
     }
 
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let Some(st) = self.st else {
             return;
         };
-        let frame = rd.widget::<Frame<S>>();
+        let frame = rd.widget::<Frame<S, P>>();
         let chart = frame.chart;
         let cap = *rd.memo(&rd.state(st).cap);
         let mut ui = Ui::new(cx.kids(), rd, frame.look);
@@ -709,6 +951,9 @@ impl<S: State> Body for FrameBody<S> {
             horizontal: chart.horizontal,
             over_under: chart.over_under,
             cap,
+            hover: chart.hover,
+            pick: chart.pick,
+            pointer: chart.readout || P::RUNS || chart.hover.is_some(),
         });
         ui.add(AxisX {
             st,
@@ -718,10 +963,22 @@ impl<S: State> Body for FrameBody<S> {
         if let Some(legend) = chart.legend {
             self.legend(&mut ui, rd, &chart, legend);
         }
+        if chart.readout {
+            ui.add(Readout {
+                data: chart.data,
+                st,
+                over_under: chart.target.filter(|_| chart.over_under),
+                stack: chart.stack,
+                unit: chart.axis.unit,
+                horizontal: chart.horizontal,
+                figures: chart.figures,
+                text: chart.text,
+            });
+        }
     }
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let chart = rd.widget::<Frame<S>>().chart;
+        let chart = rd.widget::<Frame<S, P>>().chart;
         let c = cx.constraints();
         let free = |max: f32, min: f32, default: f32| {
             if max.is_finite() {
@@ -743,7 +1000,12 @@ impl<S: State> Body for FrameBody<S> {
         let Some(cats) = cx.next_sibling(plot) else {
             return size;
         };
-        let legend = cx.next_sibling(cats);
+        let mut next = cx.next_sibling(cats);
+        let legend = if chart.legend.is_some() { next } else { None };
+        if legend.is_some() {
+            next = legend.and_then(|l| cx.next_sibling(l));
+        }
+        let readout = if chart.readout { next } else { None };
         let (band, legend_w) = Self::measure_legend(cx, legend, size);
         let height = size.height - band;
         let legend_at = [
@@ -769,7 +1031,10 @@ impl<S: State> Body for FrameBody<S> {
             let plot_w = (size.width - cats_w).max(0.0);
             let _ = cx.measure(plot, Constraints::tight(Size::new(plot_w, plot_h)));
             let _ = cx.measure(values, Constraints::tight(Size::new(plot_w, values_h)));
-            [[cats_w, plot_h], [cats_w, 0.0], [0.0, 0.0], legend_at]
+            (
+                [[cats_w, plot_h], [cats_w, 0.0], [0.0, 0.0]],
+                Size::new(plot_w, plot_h),
+            )
         } else {
             let pad = pad(cx, chart.figures);
             let x_h = (cx.text("0", chart.text).size.height + X_GAP).ceil();
@@ -792,8 +1057,24 @@ impl<S: State> Body for FrameBody<S> {
             let plot_w = (size.width - axis_w).max(0.0);
             let _ = cx.measure(plot, Constraints::tight(Size::new(plot_w, plot_h)));
             let _ = cx.measure(cats, Constraints::tight(Size::new(plot_w, x_h)));
-            [[0.0, 0.0], [axis_w, pad], [axis_w, pad + plot_h], legend_at]
+            (
+                [[0.0, 0.0], [axis_w, pad], [axis_w, pad + plot_h]],
+                Size::new(plot_w, plot_h),
+            )
         };
+        let (three, plot_size) = at;
+        let mut at = [[0.0; 2]; 5];
+        at[..3].copy_from_slice(&three);
+        let mut n = 3;
+        if legend.is_some() {
+            at[n] = legend_at;
+            n += 1;
+        }
+        // The readout lies over the plot, as big.
+        if let Some(readout) = readout {
+            let _ = cx.measure(readout, Constraints::tight(plot_size));
+            at[n] = three[1];
+        }
         self.layout.set(Layout { at });
         size
     }

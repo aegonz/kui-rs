@@ -451,8 +451,8 @@ fn horizontal_category_labels_clear_one_another() {
 }
 
 /// A width-only resize of a horizontal chart never runs its category axis
-/// (its constraints do not follow the width): the plot and the value axis
-/// repaint, and one node above the chart that writes nothing.
+/// (its constraints do not follow the width): the plot, the value axis and
+/// the readout repaint, and one node above the chart that writes nothing.
 #[test]
 fn a_width_only_resize_of_a_horizontal_chart_runs_no_category_axis() {
     let shape = Shape {
@@ -465,8 +465,8 @@ fn a_width_only_resize_of_a_horizontal_chart_runs_no_category_axis() {
         let visits = load.frame();
         assert_eq!(
             visits.lane(PAINT),
-            3,
-            "at {width}: the plot, the value axis and a node above them"
+            4,
+            "at {width}: the plot, the value axis, the readout and a node above them"
         );
         let wrote = written(&load);
         assert!(

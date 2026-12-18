@@ -312,13 +312,24 @@ const FX_BURST_64: &str = "fx/burst_64";
 /// Frame-thread instructions per frame in the release build the check
 /// measures. `render/band_menu_40` holds design 1.4 M2: at most 200,000
 /// (`render/band_tick`'s 140,614 and room for about ten draws); it read
-/// 166,222 (2026-12-16), 16.9 % under. A change that must cross a budget
-/// raises it here in the same PR (the A/B check notes, "The rules").
-pub const CEILINGS: &[Ceiling] = &[Ceiling {
-    workload: BAND_MENU_40,
-    bar: 200_000.0,
-    source: "design 1.4 M2",
-}];
+/// 166,222 (2026-12-16), 16.9 % under. `chart/hover_bars` holds charts
+/// design 1.14 §9.2, ruled again from its first reading: at most 100,000 a
+/// hover frame, the reading (about 76,100, 2026-12-18) with a quarter added,
+/// rounded up to 5,000 (the design registered 150,000 before any reading).
+/// A change that must cross a budget raises it here in the same PR (the A/B
+/// check notes, "The rules").
+pub const CEILINGS: &[Ceiling] = &[
+    Ceiling {
+        workload: BAND_MENU_40,
+        bar: 200_000.0,
+        source: "design 1.4 M2",
+    },
+    Ceiling {
+        workload: super::chart::HOVER,
+        bar: 100_000.0,
+        source: "charts design 1.14 §9.2",
+    },
+];
 
 /// `kui-render-bench ab`.
 pub const TOOL: Tool = Tool {
@@ -941,6 +952,11 @@ mod tests {
         "chart/resize_drag",
         "chart/scheme_switch",
         "chart/locale_switch",
+        "chart/hover_bars",
+        "chart/hover_days_365",
+        "chart/hover_still",
+        "chart/readout_hidden",
+        "chart/idle",
         "render/rrect_tick",
         "render/lines_tick",
         "render/quads_145k_churn",
@@ -1004,7 +1020,12 @@ mod tests {
             bar: 200_000.0,
             source: "design 1.4 M2",
         };
-        assert_eq!(CEILINGS, &[band_menu]);
+        let hover_bars = Ceiling {
+            workload: "chart/hover_bars",
+            bar: 100_000.0,
+            source: "charts design 1.14 §9.2",
+        };
+        assert_eq!(CEILINGS, &[band_menu, hover_bars]);
     }
 
     /// Every workload, in report order.

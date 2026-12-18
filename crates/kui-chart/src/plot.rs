@@ -11,29 +11,37 @@
 //! colour (above its target or not); one showing more draws its stacks in
 //! the series ramp without those two colours, and lays the over colour,
 //! soft, on the part of each bar past its target.
+//!
+//! **The pointer.** The plot takes it when the chart has a readout, a pick
+//! or the app's hover cell. A move tests what is under it against the bars
+//! its last Paint drew and writes the hover cell, which skips an equal
+//! value ([`crate::hover`]); a leave and a wheel clear it (the wheel goes on
+//! to scroll the page); a click on a bar runs the chart's pick.
 
 use std::cell::Cell as StdCell;
 use std::cmp::Ordering;
 use std::marker::PhantomData;
 
 use kui_core::cells::Local;
+use kui_core::input::{Button, Event, Handled, Point};
 use kui_core::layout::Size;
-use kui_core::node::{MountSpec, RecordReserve, SegmentSpec};
+use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
 use kui_core::paint::{Dash, Stroke};
-use kui_core::phase::{Body, Lens, MeasureCx, PaintCx, Rd, State, StateId, lane};
+use kui_core::phase::{Body, EventCx, Lens, MeasureCx, PaintCx, Rd, State, StateId, lane};
 use kui_locale::Fixed;
-use kui_records::KindId;
-use kui_widgets::{Widget, WidgetProps};
+use kui_records::{KindId, Paint};
+use kui_widgets::{Look, Widget, WidgetInput, WidgetProps};
 
-use crate::bars::{Bar, Bars, Map, each_bar, each_target};
-use crate::chart::{ChartState, Stack};
+use crate::bars::{Bar, Bars, Map, each_bar, each_target, hit};
+use crate::chart::{ChartState, Stack, hidden_of};
 use crate::data::shown;
+use crate::hover::{Hit, Hover, OnPick, Pick, Stamp};
 use crate::roles::{Role, SOFT_ALPHA, paint, series_paint, with_alpha};
 use crate::ticks::MAX_TARGET;
 use crate::{Cats, kinds};
 
 /// The plot's node.
-pub(crate) struct Plot<S> {
+pub(crate) struct Plot<S, P> {
     pub(crate) data: Lens<S, Local<Cats>>,
     pub(crate) target: Option<Lens<S, Local<Cats>>>,
     pub(crate) st: StateId<ChartState>,
@@ -42,6 +50,12 @@ pub(crate) struct Plot<S> {
     pub(crate) over_under: bool,
     /// The most bars and categories it may draw (the data's capacity).
     pub(crate) cap: Cap,
+    /// The app's hover cell, else the chart's own.
+    pub(crate) hover: Option<Lens<S, Local<Hover>>>,
+    /// What a click on a bar runs.
+    pub(crate) pick: P,
+    /// Whether it takes the pointer.
+    pub(crate) pointer: bool,
 }
 
 /// The most a plot may draw, for its record reserve.
@@ -53,7 +67,7 @@ pub(crate) struct Cap {
     pub(crate) cats: u32,
 }
 
-impl<S> PartialEq for Plot<S> {
+impl<S, P: PartialEq> PartialEq for Plot<S, P> {
     fn eq(&self, other: &Self) -> bool {
         self.data == other.data
             && self.target == other.target
@@ -62,6 +76,9 @@ impl<S> PartialEq for Plot<S> {
             && self.horizontal == other.horizontal
             && self.over_under == other.over_under
             && self.cap == other.cap
+            && self.hover == other.hover
+            && self.pick == other.pick
+            && self.pointer == other.pointer
     }
 }
 
@@ -72,8 +89,8 @@ const LINES: u32 = MAX_TARGET as u32 + 2;
 /// A target line's width, in points.
 pub const TARGET_WIDTH: f32 = 1.5;
 
-impl<S: State> Widget for Plot<S> {
-    type Body = PlotBody<S>;
+impl<S: State, P: OnPick> Widget for Plot<S, P> {
+    type Body = PlotBody<S, P>;
 
     fn spec(&self) -> MountSpec {
         let targets = if self.target.is_some() {
@@ -83,7 +100,13 @@ impl<S: State> Widget for Plot<S> {
         };
         // With over and under, a bar may lay its over part on top.
         let overlays = if self.over_under { self.cap.bars } else { 0 };
+        let flags = if self.pointer {
+            NodeFlags::POINTER
+        } else {
+            NodeFlags::NONE
+        };
         MountSpec {
+            flags,
             reserve: RecordReserve::NONE
                 .records(
                     KindId::Quad,
@@ -97,19 +120,31 @@ impl<S: State> Widget for Plot<S> {
         }
     }
 
-    fn make() -> PlotBody<S> {
+    fn make() -> PlotBody<S, P> {
         PlotBody {
             px: StdCell::new(1.0),
+            drawn: None,
             _data: PhantomData,
         }
     }
 }
 
 /// The plot's body.
-pub(crate) struct PlotBody<S> {
+pub(crate) struct PlotBody<S, P> {
     /// Device pixels a point, from its Measure.
     px: StdCell<f32>,
-    _data: PhantomData<fn(&S)>,
+    /// How its last Paint laid the bars out, for the hit test.
+    drawn: Option<Drawn>,
+    _data: PhantomData<fn(&S, &P)>,
+}
+
+/// How a Paint laid the bars out.
+#[derive(Clone, Copy, Debug)]
+struct Drawn {
+    map: Option<Map>,
+    how: Bars,
+    cross: f32,
+    px: f32,
 }
 
 /// Tick `i` of `count`'s position along an axis `length` long: evenly
@@ -132,6 +167,57 @@ fn cmp_fixed(a: Fixed, b: Fixed) -> Ordering {
     at(a).cmp(&at(b))
 }
 
+/// Over and under: the target a chart's bars are compared with, and
+/// whether one stack shows (then each bar takes the over or the under
+/// colour).
+#[derive(Clone, Copy)]
+pub(crate) struct OverUnder<'a> {
+    target: &'a Cats,
+    one: bool,
+}
+
+impl<'a> OverUnder<'a> {
+    /// Over and under against `target`, on data of `stacks` stacks with
+    /// those `hidden` hides.
+    pub(crate) fn new(target: &'a Cats, stacks: usize, hidden: u16) -> Self {
+        let one = (0..stacks).filter(|&k| shown(k, hidden)).count() == 1;
+        Self { target, one }
+    }
+
+    /// Category `cat`'s target: the target's first stack.
+    fn goal(&self, cat: usize) -> Option<Fixed> {
+        self.target.value(cat, 0)
+    }
+}
+
+/// The colour of bar `(cat, stack)` of `data`. With over and under
+/// (`over_under`) and one stack shown, the over colour above its
+/// category's target and the under colour at or below it; else its stack's
+/// colour, in the ramp over and under picks. The plot draws each bar in
+/// it, and the readout each line's swatch.
+pub(crate) fn bar_ink(
+    look: Look,
+    data: &Cats,
+    (cat, stack): (usize, usize),
+    over_under: Option<OverUnder<'_>>,
+) -> Paint {
+    let Some(ou) = over_under else {
+        return series_paint(look, stack as u8, false);
+    };
+    match ou.goal(cat) {
+        Some(goal) if ou.one => {
+            let v = data.value(cat, stack).unwrap_or(goal);
+            let role = if cmp_fixed(v, goal) == Ordering::Greater {
+                Role::Over
+            } else {
+                Role::Under
+            };
+            paint(look, role)
+        }
+        _ => series_paint(look, stack as u8, true),
+    }
+}
+
 /// The part of `rect` past the target line at `at` (above it, or right of
 /// it on a horizontal chart), if any.
 fn past(rect: [f32; 4], at: f32, horizontal: bool) -> Option<[f32; 4]> {
@@ -143,7 +229,98 @@ fn past(rect: [f32; 4], at: f32, horizontal: bool) -> Option<[f32; 4]> {
     }
 }
 
-impl<S: State> Body for PlotBody<S> {
+impl<S: State, P: OnPick> PlotBody<S, P> {
+    /// What is under `at` in `plot`, as its last Paint drew it, with the
+    /// stamp of the plot as it is.
+    fn hover_at(&self, cx: &mut EventCx<'_>, plot: &Plot<S, P>, at: Point) -> Hover {
+        let size = cx.size();
+        let Some(drawn) = self.drawn else {
+            return Hover::NONE;
+        };
+        let lease = &*cx.lease();
+        let Some(data) = lease.state(plot.data.state()) else {
+            return Hover::NONE;
+        };
+        let data = plot.data.get(data).get(lease);
+        let under = hit(
+            data,
+            drawn.how,
+            drawn.map.as_ref(),
+            drawn.cross,
+            drawn.px,
+            [at.x, at.y],
+        );
+        let at = under.map(|(cat, stack)| Hit {
+            index: u32::try_from(cat).unwrap_or(u32::MAX),
+            series: stack.map(|s| u32::try_from(s).unwrap_or(u32::MAX)),
+        });
+        let stamp = Stamp::of(
+            plot.st.erased(),
+            size,
+            data.cats().len(),
+            data.stacks().len(),
+        );
+        Hover::pointer(at, stamp)
+    }
+}
+
+/// Writes `hover` to `plot`'s hover cell (the app's, or the chart's own):
+/// an equal value marks nothing.
+fn write_hover<S: State, P>(cx: &mut EventCx<'_>, plot: &Plot<S, P>, hover: Hover) {
+    match plot.hover {
+        Some(cell) => {
+            let _ = cx.update(cell.state(), move |s: &mut S, marks| {
+                cell.get_mut(s).set(marks, hover)
+            });
+        }
+        None => {
+            let _ = cx.update(plot.st, move |s: &mut ChartState, marks| {
+                s.hover_mut().set(marks, hover)
+            });
+        }
+    }
+}
+
+impl<S: State, P: OnPick> Body for PlotBody<S, P> {
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        let Some(plot) = cx.widget::<Plot<S, P>>() else {
+            return Handled::No;
+        };
+        let plot = &plot.widget;
+        match *event {
+            Event::Move { at } => {
+                let hover = self.hover_at(cx, plot, at);
+                write_hover(cx, plot, hover);
+                Handled::No
+            }
+            // A wheel clears it and goes on, so the page still scrolls.
+            Event::Leave | Event::Wheel { .. } => {
+                write_hover(cx, plot, Hover::NONE);
+                Handled::No
+            }
+            Event::Click {
+                button: Button::Primary,
+                at,
+                ..
+            } if P::RUNS => {
+                // The bar under the click itself, not the last hover's.
+                let hover = self.hover_at(cx, plot, at);
+                write_hover(cx, plot, hover);
+                match hover.at {
+                    Some(Hit {
+                        index,
+                        series: Some(stack),
+                    }) => {
+                        plot.pick.pick(cx.lease(), Pick { cat: index, stack });
+                        Handled::Yes
+                    }
+                    _ => Handled::No,
+                }
+            }
+            _ => Handled::No,
+        }
+    }
+
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         self.px.set(cx.scale());
         let c = cx.constraints();
@@ -151,11 +328,12 @@ impl<S: State> Body for PlotBody<S> {
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        self.drawn = None;
         let size = cx.size();
         if size.width <= 0.0 || size.height <= 0.0 {
             return;
         }
-        let plot = rd.widget::<Plot<S>>();
+        let plot = rd.widget::<Plot<S, P>>();
         let look = plot.look;
         let horizontal = plot.horizontal;
         let st = rd.state(plot.st);
@@ -168,7 +346,7 @@ impl<S: State> Body for PlotBody<S> {
             .memo(st.tick_sets(plot.stack))
             .for_axis(along, horizontal);
         let data = rd.local(rd.field(plot.data));
-        let hidden = rd.local(st.hidden_cell()).over(data.stacks());
+        let hidden = hidden_of::<S, _>(rd, plot.st).over(data.stacks());
         let target = plot.target.map(|t| rd.local(rd.field(t)));
         let px = self.px.get();
 
@@ -178,6 +356,17 @@ impl<S: State> Body for PlotBody<S> {
         );
         let map = Map::new(&ticks, data.scale(), along, px)
             .map(|m| if horizontal { m.rightward() } else { m });
+        let how = Bars {
+            stacked: plot.stack == Stack::Stacked,
+            hidden,
+            horizontal,
+        };
+        self.drawn = Some(Drawn {
+            map,
+            how,
+            cross,
+            px,
+        });
         let zero = map.as_ref().map(|m| m.at(0));
         let line = |cx: &mut PaintCx<'_>, at: f32, ink| {
             if horizontal {
@@ -198,47 +387,30 @@ impl<S: State> Body for PlotBody<S> {
         let Some(map) = map else {
             return;
         };
-        let how = Bars {
-            stacked: plot.stack == Stack::Stacked,
-            hidden,
-            horizontal,
-        };
-        let over_under = plot.over_under && target.is_some();
-        if !over_under {
+        let over_under = (target.filter(|_| plot.over_under))
+            .map(|target| OverUnder::new(target, data.stacks().len(), hidden));
+        match over_under {
             // Each bar in its stack's colour: nothing to compare it with.
-            each_bar(data, how, &map, cross, px, |Bar { rect, stack, .. }| {
+            // `bar_ink`'s plain case, called straight: a bar costs no
+            // more than its stack's colour.
+            None => each_bar(data, how, &map, cross, px, |Bar { rect, stack, .. }| {
                 cx.fill_rect(rect, series_paint(look, stack as u8, false));
-            });
-        }
-        let one = (0..data.stacks().len())
-            .filter(|&k| shown(k, hidden))
-            .count()
-            == 1;
-        let over = with_alpha(paint(look, Role::Over), SOFT_ALPHA);
-        let over_under_bars = |Bar { rect, cat, stack }: Bar| {
-            let goal = target.and_then(|t| t.value(cat, 0));
-            let ink = match goal {
-                Some(goal) if one => {
-                    let v = data.value(cat, stack).unwrap_or(goal);
-                    if cmp_fixed(v, goal) == Ordering::Greater {
-                        paint(look, Role::Over)
-                    } else {
-                        paint(look, Role::Under)
+            }),
+            Some(ou) => {
+                let over = with_alpha(paint(look, Role::Over), SOFT_ALPHA);
+                each_bar(data, how, &map, cross, px, |Bar { rect, cat, stack }| {
+                    cx.fill_rect(rect, bar_ink(look, data, (cat, stack), Some(ou)));
+                    // With more than one stack, the part past the target
+                    // in the over colour, soft.
+                    if !ou.one
+                        && let Some(goal) = ou.goal(cat)
+                        && let Some(at) = map.at_of(goal, data.scale())
+                        && let Some(part) = past(rect, at, horizontal)
+                    {
+                        cx.fill_rect(part, over);
                     }
-                }
-                _ => series_paint(look, stack as u8, true),
-            };
-            cx.fill_rect(rect, ink);
-            if !one
-                && let Some(goal) = goal
-                && let Some(at) = map.at_of(goal, data.scale())
-                && let Some(part) = past(rect, at, horizontal)
-            {
-                cx.fill_rect(part, over);
+                });
             }
-        };
-        if over_under {
-            each_bar(data, how, &map, cross, px, over_under_bars);
         }
         if let Some(target) = target {
             let stroke = Stroke::new(TARGET_WIDTH).dash(Dash::DASHED).unsnapped();

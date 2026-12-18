@@ -129,7 +129,8 @@ fn a_change_of_the_ticks_repaints_the_value_axis() {
         parts.contains(&1) && parts.contains(&3),
         "the plot and the value axis: {parts:?}"
     );
-    assert!(v.lane(PAINT) <= 3, "{v:?}");
+    // And the readout over the plot, when the plot's size changes.
+    assert!(v.lane(PAINT) <= 4, "{v:?}");
 }
 
 /// Test 10c: the value axis's width after the data fell from about
@@ -507,12 +508,13 @@ fn a_width_only_drag_runs_no_value_axis() {
     for _ in 0..20 {
         assert_eq!(
             load.resize_step(),
-            5,
-            "two plots, two category axes and a node above them"
+            7,
+            "two plots, two category axes, two readouts and a node above them"
         );
         let parts = written_parts(&load);
         assert!(!parts.contains(&3), "no value axis wrote: {parts:?}");
-        // The one more Paint is a node above the charts: it writes nothing.
+        // The one more Paint is a node above the charts: it writes nothing,
+        // and the readouts, with no pointer, draw nothing.
         let nodes = load.phases().nodes();
         let others = (load.delta().segments().iter())
             .filter_map(|w| nodes.node_at(w.id.index()))

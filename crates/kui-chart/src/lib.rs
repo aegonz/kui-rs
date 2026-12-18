@@ -22,7 +22,10 @@
 //!   value axis and a category axis, upright or across, with target lines
 //!   and a legend that hides stacks), in palette colours by meaning
 //!   ([`roles`]), with every value label drawn from the numeric table
-//!   ([`labels::Split`]), so a chart shapes no value text.
+//!   ([`labels::Split`]), so a chart shapes no value text. A pointer over
+//!   a category shows its readout, and a click on a bar runs the app's
+//!   pick ([`hover`]); neither lays anything out. A window that draws
+//!   charts registers [`CATALOG`] (the `kui` facade does).
 //!
 //! Nothing here allocates once a container's capacity is reserved and a
 //! locale is made. The crate sits above the widgets on their public API
@@ -38,17 +41,22 @@ mod axis;
 pub mod bars;
 mod chart;
 mod data;
+pub mod hover;
 mod kinds;
 pub mod labels;
 mod legend;
+mod parts;
 mod plot;
+mod readout;
 pub mod roles;
 pub mod ticks;
 
 pub use axis::{MAX_X_LABELS, X_LABEL_GAP};
-pub use chart::{BarChart, DEFAULT_SIZE, Stack, ValueAxis};
+pub use chart::{BarChart, DEFAULT_SIZE, Hidden, Stack, ValueAxis};
 pub use data::{CatLabel, Cats, LABEL_MAX, Month, Slices};
+pub use hover::{Hit, Hover, OnPick, Pick};
 pub use legend::{Legend, MAX_ENTRIES, SWATCH};
+pub use parts::{CATALOG, READOUT};
 pub use plot::TARGET_WIDTH;
 pub use roles::{Role, paint, series_paint};
 

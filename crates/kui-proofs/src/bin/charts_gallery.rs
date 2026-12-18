@@ -184,7 +184,7 @@ fn main() -> ExitCode {
         ..WindowOptions::default()
     };
     let opened = run(options, |cx: &mut SetupCx<'_>| {
-        let themes = THEME.install(cx.lease());
+        let themes = THEME.install_with(cx.lease(), &[&kui_chart::CATALOG]);
         let (months, cats) = (months(), cats());
         let txs = sample(400, months.len(), cats.len(), 0x2545_f491_4f6c_dd1d);
         let by_month = fresh(&txs, &months, &cats, 2);

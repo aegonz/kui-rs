@@ -22,6 +22,8 @@
 //! plot's far edge it grows back, so no bar draws past the plot.
 //! [`each_target`] gives each category's target line across its group.
 
+use std::ops::Range;
+
 use kui_locale::{Fixed, MAX_SCALE};
 
 use crate::Cats;
@@ -191,7 +193,20 @@ fn rect(a: f32, b: f32, c0: f32, c1: f32, horizontal: bool) -> [f32; 4] {
 /// Categories are `cross / categories` apart, their bars [`BAR_SHARE`] of
 /// that, centred. Every edge is on whole device pixels at `px` pixels a
 /// point, and each bar at least a pixel across and inside the plot.
-pub fn each_bar(data: &Cats, how: Bars, map: &Map, cross: f32, px: f32, mut bar: impl FnMut(Bar)) {
+pub fn each_bar(data: &Cats, how: Bars, map: &Map, cross: f32, px: f32, bar: impl FnMut(Bar)) {
+    each_bar_in(data, how, map, (cross, px), 0..data.cats().len(), bar);
+}
+
+/// [`each_bar`]'s bars of the categories in `range` alone (those the data
+/// has), in a plot `cross` points across at `px` pixels a point.
+pub fn each_bar_in(
+    data: &Cats,
+    how: Bars,
+    map: &Map,
+    (cross, px): (f32, f32),
+    range: Range<usize>,
+    mut bar: impl FnMut(Bar),
+) {
     let cats = data.cats().len();
     let stacks = data.stacks().len();
     if cats == 0 || stacks == 0 || cross <= 0.0 {
@@ -204,7 +219,7 @@ pub fn each_bar(data: &Cats, how: Bars, map: &Map, cross: f32, px: f32, mut bar:
             bar(Bar { rect, cat, stack });
         }
     };
-    for cat in 0..cats {
+    for cat in range.start..range.end.min(cats) {
         let (start, end) = group(cat, cats, cross);
         let row = data.row(cat);
         if how.stacked {
@@ -244,6 +259,39 @@ pub fn each_bar(data: &Cats, how: Bars, map: &Map, cross: f32, px: f32, mut bar:
             }
         }
     }
+}
+
+/// The category under `at` and the bar under it, if any.
+///
+/// `at` is a point in a plot laid out as [`each_bar`] lays it out; the
+/// category is the one whose slot (its whole pitch, gap included) holds
+/// it, and the bar the last drawn there (where dense bars overlap).
+/// `None` past the categories. Without a map (no ticks), no bar.
+#[must_use]
+pub fn hit(
+    data: &Cats,
+    how: Bars,
+    map: Option<&Map>,
+    cross: f32,
+    px: f32,
+    at: [f32; 2],
+) -> Option<(usize, Option<usize>)> {
+    let cats = data.cats().len();
+    let along = if how.horizontal { at[1] } else { at[0] };
+    if cats == 0 || cross <= 0.0 || !(0.0..cross).contains(&along) {
+        return None;
+    }
+    let cat = ((along / (cross / cats as f32)) as usize).min(cats - 1);
+    let mut under = None;
+    if let Some(map) = map {
+        each_bar_in(data, how, map, (cross, px), cat..cat + 1, |bar| {
+            let [x0, y0, x1, y1] = bar.rect;
+            if (x0..x1).contains(&at[0]) && (y0..y1).contains(&at[1]) {
+                under = Some(bar.stack);
+            }
+        });
+    }
+    Some((cat, under))
 }
 
 /// Gives each category's target line, `line(cat, a, b)`.

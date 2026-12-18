@@ -5,7 +5,10 @@
 //! The entries are ordinary widgets (a [`Toggle`](kui_widgets::Toggle) or
 //! a [`Label`](kui_widgets::Label) each), so a toggling entry takes the
 //! keyboard's Tab rule as every control does. Which stacks are hidden is
-//! view state, held in the chart's own state, not undoable and not kept:
+//! view state ([`Hidden`](crate::Hidden)), held in the chart's own state,
+//! not undoable and not kept, unless the app hands the chart a cell for it
+//! ([`BarChart::hidden`](crate::BarChart::hidden)), which outlives the
+//! chart and which charts may share. In the chart's own state:
 //! - a chart named over another cell (a rebind) shows every stack again;
 //! - new data written into the same cell keeps the toggles while its
 //!   stack list is the same; a write that changes the list (a name, their
