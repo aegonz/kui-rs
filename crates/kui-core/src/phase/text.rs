@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kui_text::{
-    ALPHABET, DeclaredStyles, FontLibrary, GlyphKey, GlyphPlace, GlyphRasterizer, NumericFace,
+    DeclaredStyles, FontLibrary, GlyphKey, GlyphPlace, GlyphRasterizer, NUMERIC_CODES, NumericFace,
     NumericStatus, PrewarmReport, RasterImage, ShapeHandle, ShapedText, StyleId, TextDecoration,
     TextEngine, TextOverflow, TextShaping, TextStyle,
 };
@@ -647,6 +647,11 @@ impl WindowText {
     #[cold]
     #[inline(never)]
     fn numeric_frame_start(&mut self, tree: &mut super::Tree, late_prewarm: bool) {
+        // A table that lands may be one a mark's proof replaced, with a
+        // character more: each style's ink envelope is measured again.
+        if self.engine.numeric_landed_count() != self.seen_landed_count {
+            self.numeric_ink.clear();
+        }
         self.seen_landed_count = self.engine.numeric_landed_count();
         if late_prewarm {
             self.seen_declared_gen = self.engine.numeric_declared_gen();
@@ -930,7 +935,7 @@ fn measure_numeric_ink_envelope(
     let mut img = RasterImage::new();
     let mut placed = [GlyphPlace::default(); 1];
     let mut envelope: Option<[i32; 4]> = None;
-    for byte in ALPHABET {
+    for byte in NUMERIC_CODES {
         if !table.accepts(byte) {
             continue;
         }
@@ -1641,5 +1646,55 @@ mod tests {
         let probe = phases.body::<PaintTextProbe>(child).unwrap();
         assert_eq!(probe.saw_scale, 2.0);
         assert_eq!(probe.saw_stops, 3);
+    }
+
+    /// A table that lands may be one a mark's proof replaced, with a
+    /// character more: the frame that drains it drops each style's ink
+    /// envelope, so the next figure measures it over the new table. A frame
+    /// with no landing keeps it.
+    #[test]
+    fn a_mark_landing_drops_the_ink_envelopes() {
+        const NNBSP: u8 = 0x81;
+        let fonts = Arc::new(kui_text::testing::plex_sans());
+        let mut declared = DeclaredStyles::new();
+        // A single-line numeric style: the one a table serves.
+        let numeric = TextStyle::default().font_size(13.0).numeric().max_lines(1);
+        let style = declared.declare(&numeric);
+        let cfg = Config::default().with_text(TextConfig::new(Arc::clone(&fonts), declared));
+        let mut phases = Phases::new(cfg, || {}, ());
+        let wt = phases.text.as_deref_mut().expect("a text window");
+        let tree = &mut phases.tree;
+        kui_text::testing::wait_for_numeric_worker(
+            &fonts,
+            || {
+                wt.engine.drain_numeric();
+                wt.engine.numeric(style).map(|_| ())
+            },
+            "the style's table did not land",
+        );
+        wt.begin_frame(tree);
+        let planted = NumericInkEntry {
+            style,
+            scale_bits: 1.0_f32.to_bits(),
+            envelope: Some([0; 4]),
+        };
+        wt.numeric_ink.push(planted);
+        wt.begin_frame(tree);
+        assert_eq!(wt.numeric_ink.len(), 1, "a frame with no landing keeps it");
+        assert_eq!(
+            wt.engine.numeric_mark(style, NNBSP),
+            Some(kui_text::MarkStatus::Pending)
+        );
+        kui_text::testing::wait_for_numeric_worker(
+            &fonts,
+            || {
+                wt.engine.drain_numeric();
+                (wt.engine.numeric_mark(style, NNBSP) != Some(kui_text::MarkStatus::Pending))
+                    .then_some(())
+            },
+            "the mark's proof did not land",
+        );
+        wt.begin_frame(tree);
+        assert!(wt.numeric_ink.is_empty(), "the landing drops it");
     }
 }

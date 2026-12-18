@@ -38,7 +38,10 @@ use crate::glyph_key::NO_FACE;
 use crate::library::{FamilyStatus, FontLibrary, family_status};
 use crate::match_ledger::FontMatchLedger;
 use crate::numeric::table::NumericTables;
-use crate::numeric::{ALPHABET, ALPHABET_LEN, GlyphPlace, NumericFace, NumericKey, alphabet_index};
+use crate::numeric::{
+    ALPHABET_LEN, CODES_LEN, GlyphPlace, MarkStatus, NUMERIC_CODES, NumericFace, NumericKey,
+    alphabet_index,
+};
 use crate::prewarm::{FontSpec, PREWARM_SAMPLE, TemplateKey, template_glyphs_of};
 use crate::raster::{DrawnWeight, FaceKey, RasterFont};
 use crate::shape_cache::{CutsFor, ShapeCache, ShapeHandle, Slot};
@@ -65,7 +68,7 @@ const SCRATCH_MAX_TEXT: usize = 512;
 
 /// The numeric styles' underline extents an engine keeps, one per style,
 /// size, scale and line ([`NumericCuts`]); the one past them starts the
-/// list again. Each is under a kilobyte.
+/// list again. Each is about 1.2 KB ([`NumericCuts`]).
 const NUMERIC_CUTS_CAPACITY: usize = 64;
 
 /// The subpixel bins a glyph's x is rastered at ([`GlyphKey::x_bin`]).
@@ -86,9 +89,11 @@ struct NumericCuts {
     style: StyleId,
     /// The size's, scale's and line's bits.
     held: [u32; 3],
-    /// Per alphabet character and x bin.
-    extents: [[HeldCut; X_BINS]; ALPHABET_LEN],
+    /// Per code ([`NUMERIC_CODES`]) and x bin.
+    extents: [[HeldCut; X_BINS]; CODES_LEN],
 }
+
+const _: () = assert!(size_of::<NumericCuts>() <= 1_280, "about 1.2 KB a key");
 
 /// What a numeric figure's glyph cuts from its underline, as
 /// [`NumericCuts`] keeps it.
@@ -118,7 +123,7 @@ fn new_numeric_cuts(list: &mut Vec<NumericCuts>, style: StyleId, held: [u32; 3])
     list.push(NumericCuts {
         style,
         held,
-        extents: [[HeldCut::Unasked; X_BINS]; ALPHABET_LEN],
+        extents: [[HeldCut::Unasked; X_BINS]; CODES_LEN],
     });
     list.len() - 1
 }
@@ -156,7 +161,7 @@ fn scale_numeric_outlines(
     );
     let mut placed = [GlyphPlace::default()];
     // One face, size and weight: the characters share one scaler.
-    let keys = ALPHABET.into_iter().filter_map(|byte| {
+    let keys = NUMERIC_CODES.into_iter().filter_map(|byte| {
         table.place(&[byte], SIZE, &mut placed)?;
         Some(table.locate(&placed[0], SIZE, 1.0, 0.0).0)
     });
@@ -609,12 +614,42 @@ impl TextEngine {
 
     /// Whether the library's numeric worker has published a new table since
     /// this engine last drained, while this engine still has an unlanded
-    /// declared numeric key. Zero atomic loads once all declared keys have
-    /// landed (or when none was declared).
+    /// declared numeric key or a mark it asked for undecided
+    /// ([`Self::numeric_mark`]). Zero atomic loads once all declared keys
+    /// have landed and every mark asked for is decided (or when none was
+    /// declared).
     #[inline]
     #[must_use]
     pub fn numeric_pending(&self) -> bool {
         self.numeric.pending()
+    }
+
+    /// What `id`'s numeric table knows of `code`
+    /// ([`NUMERIC_CODES`](crate::NUMERIC_CODES)): accepted, rejected, or
+    /// pending. A mark ([`NUMERIC_MARKS`](crate::NUMERIC_MARKS)) is proved
+    /// for a face on its first use: the first engine of the library to ask
+    /// for it starts its proof on the numeric worker, and the table that
+    /// decides it lands as a new table does ([`Self::drain_numeric`]),
+    /// accepted or not. A table not landed yet is pending too. A byte that
+    /// is no code is rejected. `None` for a style with no table
+    /// ([`NumericStatus::Unavailable`]) or an id past the table.
+    ///
+    /// Cold: ask only for a figure the table did not place
+    /// ([`NumericFace::place`]).
+    pub fn numeric_mark(&mut self, id: StyleId, code: u8) -> Option<MarkStatus> {
+        self.owner.check();
+        let key = self.resolved(id)?.numeric?;
+        let Some(index) = alphabet_index(code) else {
+            return Some(MarkStatus::Rejected);
+        };
+        if index < ALPHABET_LEN {
+            return Some(
+                self.numeric
+                    .get(key)
+                    .map_or(MarkStatus::Pending, |table| table.mark(code)),
+            );
+        }
+        Some(self.numeric.request_mark(key, index))
     }
 
     /// Count of [`Self::drain_numeric`] calls that landed at least one new
@@ -647,12 +682,14 @@ impl TextEngine {
     }
 
     /// Take the numeric tables proved since the last call. Call it at frame
-    /// start: zero atomic loads once every declared numeric key has landed,
-    /// and one load + compare while a declared table is still pending. Returns
-    /// whether a table landed.
+    /// start: zero atomic loads once every declared numeric key has landed
+    /// and every mark asked for is decided, and one load + compare while a
+    /// declared table or a mark is still pending. Returns whether a table
+    /// landed.
     ///
     /// The frame start a table lands on also scales its accepted
-    /// characters' outlines (19 at most), once per table, when an
+    /// characters' outlines (25 at most), once per table and again when a
+    /// mark's proof replaces it, when an
     /// underlined style draws from it ([`Self::numeric_underline_cuts`]),
     /// all through one scaler: about 4.0 µs for IBM Plex Sans's 19 on a
     /// rasterizer that scaled nothing before (12 allocations, once: its

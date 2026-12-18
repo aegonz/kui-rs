@@ -10,10 +10,12 @@ use cosmic_text::CacheKeyFlags;
 use cosmic_text::fallback::FontFallbackIter;
 use read_fonts::types::F2Dot14;
 
-use super::probe::{PROBE_STRINGS, for_each_string};
-use super::table::{NumericKey, prove_with, wait_for_worker};
+use super::probe::{MARK_STRINGS, PAIR_STRINGS, PROBE_STRINGS, TRIPLES, for_each_string};
+use super::table::{NumericKey, prove_mark, prove_walked, prove_with, wait_for_worker};
 use super::walk::{HARFRUST_DEFAULT_FEATURES, WalkFeatures, WalkReport, walk};
-use super::{ALL, ALPHABET, ALPHABET_LEN, FailClosed, GlyphPlace, NumericFace, alphabet_bits};
+use super::{
+    ALL, ALPHABET, ALPHABET_LEN, FailClosed, GlyphPlace, MarkStatus, NumericFace, alphabet_bits,
+};
 use crate::glyph_key::NO_FACE;
 use crate::library::tests::{PLEX, TUFFY, bundled};
 use crate::prewarm::{FontSpec, PREWARM_SAMPLE};
@@ -26,6 +28,13 @@ use crate::{FontLibrary, ShapedText, TextBuffer, TextEngine, TextStyle};
 pub(crate) mod otf;
 
 use otf::Face;
+
+/// The code of U+00A0.
+const NBSP: u8 = 0x80;
+/// The code of U+202F.
+const NNBSP: u8 = 0x81;
+/// The code of U+2212.
+const MINUS: u8 = 0x83;
 
 fn bits(text: &[u8]) -> u32 {
     alphabet_bits(text)
@@ -88,6 +97,17 @@ fn wait_for_table(
 /// and `SIGSTOP` fences. Dedicated worker-path tests use [`prove_via_worker`]
 /// and [`wait_for_table`].
 fn prove_face(library: &FontLibrary, style: &TextStyle) -> NumericFace {
+    prove_face_and_marks(library, style, &[], &|_| false)
+}
+
+/// [`prove_face`], then each of `marks` in order (stage 2), `plant`
+/// failing the marks' strings it returns `true` for.
+fn prove_face_and_marks(
+    library: &FontLibrary,
+    style: &TextStyle,
+    marks: &[u8],
+    plant: &dyn Fn(&[u8]) -> bool,
+) -> NumericFace {
     let mut fonts = library.font_system();
     let spec = FontSpec::of(style);
     let spec_style = spec.text_style();
@@ -105,7 +125,11 @@ fn prove_face(library: &FontLibrary, style: &TextStyle) -> NumericFace {
     .map(|font| FaceKey::drawn(&font, fonts.db(), attrs.weight))
     .expect("style resolves to a face");
     let key = NumericKey::of(&fonts, face, spec.style);
-    let raw = prove_with(&mut fonts, face, spec, false, &|_| false);
+    let (mut raw, glyphs) = prove_walked(&mut fonts, face, spec, false, &|_| false);
+    for code in marks {
+        let mark = super::alphabet_index(*code).expect("a mark's code");
+        raw = prove_mark(&mut fonts, (face, spec), &raw, mark, glyphs[mark], plant);
+    }
     let (faces, tag) = library.face_table();
     let index = faces.index_of(face.id).unwrap_or(NO_FACE);
     let table = raw.with_flags(key.flags).placed(tag, index);
@@ -404,6 +428,238 @@ fn a_mark_classed_glyph_is_rejected() {
     );
     let table = prove_face(&library_of(Face::E), &numeric_style(Face::E.family()));
     assert_eq!(table.accepted, ALL & !bits(b"7"));
+}
+
+/// A face whose `ccmp` binds `1` before `/`: `/` (glyph 31) mapped, and
+/// the `1` swapped for the alternate colon in that context only.
+fn slash_context_face() -> Vec<u8> {
+    let mut font = otf::Font::new("Kui Numeric Slash");
+    let slash = otf::GLYPHS;
+    font.advances.push(400);
+    font.classes.push(1);
+    font.cmap.push((u16::from(b'/'), slash));
+    let mut gsub = otf::Layout::default();
+    let nested = gsub.lookup(
+        1,
+        0,
+        otf::single_subst(&[(otf::glyph(b'1'), otf::COLON_ALT)]),
+    );
+    let input: [&[u16]; 2] = [&[otf::glyph(b'1')], &[slash]];
+    let lookup = gsub.lookup(5, 0, otf::context3(&input, &[(0, nested)]));
+    gsub.feature(*b"ccmp", &[lookup]);
+    font.gsub = Some(gsub);
+    font.build()
+}
+
+/// The marks walk after the alphabet, each in one pass of its own: a face
+/// without U+00A0 or U+202F draws both with its space's glyph, as
+/// harfrust's normalizer does, and a mark a context binds to a digit is
+/// left out, never the digit.
+#[test]
+fn marks_walk_after_the_alphabet() {
+    let report = walked(Face::A, &WalkFeatures::numeric());
+    assert_eq!(
+        (report.mapped, report.safe),
+        (ALL, ALL),
+        "the alphabet as before"
+    );
+    assert_eq!(
+        report.marks,
+        bits(&[NBSP, NNBSP]),
+        "both spaces through the space's glyph; the face maps no other mark"
+    );
+    for code in [NBSP, NNBSP] {
+        assert_eq!(report.glyphs[index(code)], otf::glyph(b' '), "{code:#x}");
+    }
+    // Control: harfrust draws both in the face, with the space's glyph.
+    let library = library_of(Face::A);
+    let style = numeric_style(Face::A.family());
+    let space = glyphs(&library, &style, "1 2")[1].0;
+    for spaced in ["1\u{a0}2", "1\u{202f}2"] {
+        assert_eq!(glyphs(&library, &style, spaced)[1].0, space, "{spaced:?}");
+    }
+
+    let data = slash_context_face();
+    let report = walk(&data, 0, &[], &WalkFeatures::numeric());
+    assert_eq!(
+        report.safe, ALL,
+        "the `1` stays: the walk's alphabet is stage 1's"
+    );
+    assert_eq!(report.marks & bits(b"/"), 0, "`/` goes with its context");
+    assert_eq!(report.marks, bits(&[NBSP, NNBSP]));
+    // Control: the context is live in the shaper.
+    let library = bundled()
+        .font_data(data)
+        .default_family("Kui Numeric Slash")
+        .build();
+    let style = numeric_style("Kui Numeric Slash");
+    assert_eq!(glyphs(&library, &style, "1/")[0].0, otf::COLON_ALT);
+    assert_eq!(glyphs(&library, &style, "1")[0].0, otf::glyph(b'1'));
+}
+
+/// Test 29: stage 1 proves the alphabet alone (7,239 strings); a mark is
+/// proved on its first use, in 1,181 strings beside the whole alphabet and
+/// 122 more beside each mark accepted before; its table replaces the
+/// face's and lands in the engine that asked, and in another of the
+/// library once it asks (one drain); a failing mark string rejects the
+/// mark alone, and the rejection lands too. Face A has neither U+00A0 nor
+/// U+202F: both draw with the space's glyph, U+202F at half its advance,
+/// as the engine's own shape.
+#[test]
+fn marks_proved_on_first_use() {
+    use MarkStatus::{Accepted, Pending, Rejected};
+    let library = library_of(Face::A);
+    let style = numeric_style(Face::A.family());
+    let mut declared = crate::DeclaredStyles::new();
+    let id = declared.declare(&style);
+    let (mut asker, _) = TextEngine::prepared(&library, &declared);
+    let (mut other, _) = TextEngine::prepared(&library, &declared);
+    let table = wait_for_table(&library, &mut asker, id);
+    wait_for_table(&library, &mut other, id);
+    assert_eq!(table.accepted, ALL);
+    let proof = table.proof();
+    assert_eq!(
+        (proof.strings, proof.mark_strings),
+        (PROBE_STRINGS, 0),
+        "stage 1 alone"
+    );
+    // The walk proved the two spaces; the face lacks the other marks.
+    assert_eq!((table.mark(NBSP), table.mark(NNBSP)), (Pending, Pending));
+    assert_eq!((table.mark(b'/'), table.mark(0x83)), (Rejected, Rejected));
+    assert_eq!(asker.numeric_mark(id, b'1'), Some(Accepted));
+    assert_eq!(
+        asker.numeric_mark(id, b'/'),
+        Some(Rejected),
+        "decided by stage 1"
+    );
+    assert_eq!(asker.numeric_mark(id, b'a'), Some(Rejected), "no code");
+    assert!(
+        !asker.numeric_pending(),
+        "nothing asked yet: no load a frame"
+    );
+
+    let landed = asker.numeric_landed_count();
+    let prove = |engine: &mut TextEngine, code: u8| {
+        assert_eq!(
+            engine.numeric_mark(id, code),
+            Some(Pending),
+            "{code:#x} asked"
+        );
+        wait_for_worker(
+            &library,
+            || {
+                // A frame's check sees the mark's table land: an asked
+                // mark keeps it looking.
+                if engine.numeric_pending() {
+                    frame_start_check(engine);
+                }
+                (engine.numeric_mark(id, code) != Some(Pending))
+                    .then(|| *engine.numeric(id).unwrap())
+            },
+            "no mark's table landed",
+        )
+    };
+    let table = prove(&mut asker, NBSP);
+    assert_eq!(table.mark(NBSP), Accepted);
+    assert!(
+        asker.numeric_landed_count() > landed,
+        "a replaced table lands as a new one"
+    );
+    assert_eq!(table.proof().mark_strings, MARK_STRINGS);
+    assert_eq!(table.accepted & ALL, ALL, "the alphabet unchanged");
+    let table = prove(&mut asker, NNBSP);
+    assert_eq!(table.mark(NNBSP), Accepted);
+    assert_eq!(table.proof().mark_strings, 2 * MARK_STRINGS + PAIR_STRINGS);
+    assert!(!asker.numeric_pending(), "both decided: no load a frame");
+    // U+202F as the engine shapes it: the space's glyph at half its advance.
+    let mut out = [GlyphPlace::default(); 3];
+    table
+        .place(&[b'1', NNBSP, b'2'], 13.0, &mut out)
+        .expect("accepted");
+    let shaped = glyphs(&library, &style, "1\u{202f}2");
+    let placed: Vec<(u16, u32)> = out.iter().map(|g| (g.glyph, g.w.to_bits())).collect();
+    let theirs: Vec<(u16, u32)> = shaped.iter().map(|(g, w)| (*g, w.to_bits())).collect();
+    assert_eq!(placed, theirs);
+    let space = glyphs(&library, &style, " ")[0];
+    assert_eq!((out[1].glyph, out[1].w), (space.0, space.1 / 2.0));
+
+    // The engine that did not ask, holding stage 1's copy, takes the
+    // marks' table in one drain once it asks.
+    assert_eq!(
+        other.numeric(id).map(|table| table.mark(NBSP)),
+        Some(Pending)
+    );
+    assert_eq!(other.numeric_mark(id, NBSP), Some(Pending));
+    assert!(other.drain_numeric(), "one drain");
+    assert_eq!(other.numeric_mark(id, NBSP), Some(Accepted));
+    assert_eq!(
+        other.numeric_mark(id, NNBSP),
+        Some(Accepted),
+        "asked by the other"
+    );
+    assert!(!other.numeric_pending());
+
+    // A failing string rejects the mark alone, and the rejection lands.
+    let library = library_of(Face::A);
+    library
+        .numeric_store()
+        .plant(Some(|codes| codes == [b'1', NBSP]));
+    let (mut asker, _) = TextEngine::prepared(&library, &declared);
+    let (mut other, _) = TextEngine::prepared(&library, &declared);
+    wait_for_table(&library, &mut asker, id);
+    wait_for_table(&library, &mut other, id);
+    let prove = |engine: &mut TextEngine, code: u8| {
+        assert_eq!(engine.numeric_mark(id, code), Some(Pending));
+        wait_for_worker(
+            &library,
+            || {
+                if engine.numeric_pending() {
+                    frame_start_check(engine);
+                }
+                (engine.numeric_mark(id, code) != Some(Pending))
+                    .then(|| *engine.numeric(id).unwrap())
+            },
+            "no mark's rejection landed",
+        )
+    };
+    let table = prove(&mut asker, NBSP);
+    assert_eq!((table.mark(NBSP), table.accepted), (Rejected, ALL));
+    assert_eq!(table.proof().mark_strings, MARK_STRINGS);
+    assert_eq!(table.proof().walker_misses, 1, "the one planted string");
+    assert!(!asker.numeric_pending(), "a rejection ends the wait");
+    assert_eq!(other.numeric_mark(id, NBSP), Some(Pending));
+    assert!(other.drain_numeric());
+    assert_eq!(other.numeric_mark(id, NBSP), Some(Rejected));
+    assert!(!other.numeric_pending());
+}
+
+/// The marks on the bundled IBM Plex Sans, proved directly: the two spaces
+/// are accepted, through the face's own glyphs or the space fallback, and
+/// a first mark beside the whole alphabet shapes 1,181 strings; a third
+/// mark, the minus sign, shapes its own beside each space and the three
+/// marks in each order.
+#[test]
+fn plex_proves_its_marks() {
+    let library = bundled()
+        .font_data(PLEX)
+        .default_family("IBM Plex Sans")
+        .build();
+    let style = numeric_style("IBM Plex Sans");
+    let table = prove_face_and_marks(&library, &style, &[NBSP, NNBSP], &|_| false);
+    assert_eq!(table.accepted & ALL, ALL);
+    assert_eq!(
+        (table.mark(NBSP), table.mark(NNBSP)),
+        (MarkStatus::Accepted, MarkStatus::Accepted)
+    );
+    assert_eq!(table.proof().mark_strings, 2 * MARK_STRINGS + PAIR_STRINGS);
+    assert_eq!(table.proof().walker_misses, 0);
+    let table = prove_face_and_marks(&library, &style, &[NBSP, NNBSP, MINUS], &|_| false);
+    assert_eq!(table.mark(MINUS), MarkStatus::Accepted);
+    assert_eq!(
+        table.proof().mark_strings,
+        3 * MARK_STRINGS + 3 * PAIR_STRINGS + u32::try_from(TRIPLES.len()).unwrap()
+    );
+    assert_eq!(table.proof().walker_misses, 0);
 }
 
 #[test]

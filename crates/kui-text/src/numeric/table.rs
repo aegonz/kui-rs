@@ -7,8 +7,15 @@
 //! the first declaration, at utility QoS: the proof is work done ahead of
 //! need, and no frame waits on it). The worker proves each face once, for
 //! every engine of the library, and publishes the table on the store's
-//! board: it appends the table under the board's lock, then raises the
-//! board's count of published tables.
+//! board: it puts the table under the board's lock, then raises the
+//! board's count of publications.
+//!
+//! A mark ([`NUMERIC_MARKS`](super::NUMERIC_MARKS)) is proved for a face
+//! when an engine first asks for it ([`NumericTables::request_mark`]), on
+//! the same worker, after the face's own proof (the jobs run in order).
+//! Its table then replaces the face's table on the board: a publication
+//! like a new table's, which marks the mark decided, accepted or not, so
+//! no engine waits on a rejected mark.
 //!
 //! Once that count moves, an engine may be measuring a frame that must not
 //! allocate, and the worker, at utility QoS, may be held off the CPU for
@@ -22,11 +29,12 @@
 //! showed.
 //!
 //! An engine checks that count at frame start ([`NumericTables::pending`]):
-//! one atomic load and a compare when nothing landed. Only when the count
-//! moved does it try the lock, never waiting on it, and copy the new
-//! tables ([`NumericTables::drain`]). Until a face's table lands, its numerics
-//! take the normal shaper. Reading a table is a scan of the engine's own
-//! few tables: no lock, no atomic and no allocation.
+//! one atomic load and a compare when nothing landed, and none once every
+//! declared table and every mark it asked for is in. Only when the count
+//! moved does it try the lock, never waiting on it, and copy the tables
+//! newer than its own ([`NumericTables::drain`]). Until a face's table
+//! lands, its numerics take the normal shaper. Reading a table is a scan
+//! of the engine's own few tables: no lock, no atomic and no allocation.
 //!
 //! The engine's files may hold no lock, atomic or clock
 //! (`engine_api_gate`), so all three live here.
@@ -41,7 +49,7 @@ use std::time::Instant;
 use cosmic_text::{CacheKeyFlags, FontSystem as CosmicFontSystem};
 
 use super::walk::{WalkFeatures, walk};
-use super::{NumericFace, ProofCost, ProofDigest, probe};
+use super::{ALPHABET_LEN, CODES_LEN, MarkStatus, NumericFace, ProofCost, ProofDigest, probe};
 use crate::color_glyph::ColorClass;
 use crate::face_table::FaceTable;
 use crate::glyph_key::NO_FACE;
@@ -86,27 +94,40 @@ impl NumericKey {
 }
 
 /// One proof to run: a face, and the declared spec that resolved to it,
-/// to shape the probe in.
+/// to shape the probe in; and the code index of the mark to prove, for a
+/// mark's proof (stage 2).
 #[derive(Clone, Copy, Debug)]
 struct Job {
     face: FaceKey,
     spec: FontSpec,
+    mark: Option<u8>,
 }
+
+/// A table on the board: its face, the table, and the publication that put
+/// it there.
+type Published = (FaceKey, Arc<NumericFace>, usize);
 
 /// One engine's registered numeric-landing wake callback.
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// A test's planted failure: the marks' probe strings it returns `true`
+/// for fail.
+#[cfg(test)]
+type Plant = fn(&[u8]) -> bool;
 
 /// The tables proved for one library, shared by the worker and every
 /// engine built from the library.
 #[derive(Default)]
 struct Board {
-    /// The length of `tables`, raised after each push: an engine whose
-    /// count is behind takes the lock.
+    /// The count of publications, raised after each under the lock: an
+    /// engine whose count is behind takes the lock.
     published: AtomicUsize,
-    /// Every table proved, in the order they landed; never shrinks.
-    tables: parking_lot::Mutex<Vec<(FaceKey, Arc<NumericFace>)>>,
-    /// The faces handed to the worker, so each is proved once.
-    requested: parking_lot::Mutex<Vec<FaceKey>>,
+    /// Every face's latest table, in the order the faces landed; never
+    /// shrinks. A mark's proof replaces its face's entry.
+    tables: parking_lot::Mutex<Vec<Published>>,
+    /// The faces handed to the worker, each with the marks asked for it,
+    /// so each face and each mark is proved once.
+    requested: parking_lot::Mutex<Vec<(FaceKey, u32)>>,
     /// Per-engine wakers notified (outside all locks) whenever a table lands
     /// so an idle window wakes to drain it. Removed on [`NumericTables::drop`].
     wakers: parking_lot::Mutex<Vec<(u64, WakeCallback)>>,
@@ -115,6 +136,9 @@ struct Board {
     /// Tests hold the worker here before it publishes.
     #[cfg(any(test, feature = "testing"))]
     hold: parking_lot::Mutex<Option<Arc<std::sync::Barrier>>>,
+    /// Tests fail the marks' probe strings this returns `true` for.
+    #[cfg(test)]
+    plant: parking_lot::Mutex<Option<Plant>>,
     /// Whether the worker has begun proving at least one job (F-419: lets
     /// worker-path tests count their deadline from proof start rather than
     /// `QOS_CLASS_UTILITY` queue wait).
@@ -169,8 +193,12 @@ impl Board {
             let registered = self.wakers.lock();
             wakers.extend(registered.iter().map(|(_, wake)| Arc::clone(wake)));
             let mut tables = self.tables.lock();
-            tables.push((face, table));
-            self.published.store(tables.len(), Ordering::Release);
+            let publication = self.published.load(Ordering::Relaxed) + 1;
+            match tables.iter_mut().find(|(known, ..)| *known == face) {
+                Some(entry) => *entry = (face, table, publication),
+                None => tables.push((face, table, publication)),
+            }
+            self.published.store(publication, Ordering::Release);
         }
         #[cfg(test)]
         self.shown_at.store(
@@ -268,22 +296,61 @@ impl NumericStore {
         else {
             return false;
         };
-        let already_requested = {
-            let mut requested = self.board.requested.lock();
-            if requested.contains(&face) {
-                true
-            } else {
-                requested.push(face);
-                false
-            }
-        };
-        if !already_requested {
-            if worker.send.send(Job { face, spec }).is_err() {
-                return false;
-            }
-            worker.thread.unpark();
+        // Sent under the lock (the channel never blocks): a mark's job for
+        // this face, which another engine may send once the face is on the
+        // list, reaches the worker after the face's own.
+        let mut requested = self.board.requested.lock();
+        if requested.iter().any(|(known, _)| *known == face) {
+            return true;
         }
+        let job = Job {
+            face,
+            spec,
+            mark: None,
+        };
+        if worker.send.send(job).is_err() {
+            return false;
+        }
+        worker.thread.unpark();
+        requested.push((face, 0));
         true
+    }
+
+    /// Hand the mark at code index `mark` of `face`, which [`Self::request`]
+    /// handed on before, to the worker unless it already has it. Returns
+    /// `false` if the worker is gone.
+    fn request_mark(&self, face: FaceKey, spec: FontSpec, mark: usize) -> bool {
+        let Some(Some(worker)) = self.worker.get() else {
+            return false;
+        };
+        // Under the lock, as the face's job: a mark is marked asked only
+        // once its job is on its way.
+        let mut requested = self.board.requested.lock();
+        let Some((_, marks)) = requested.iter_mut().find(|(known, _)| *known == face) else {
+            return false;
+        };
+        if *marks & (1 << mark) != 0 {
+            return true;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let job = Job {
+            face,
+            spec,
+            mark: Some(mark as u8),
+        };
+        if worker.send.send(job).is_err() {
+            return false;
+        }
+        worker.thread.unpark();
+        *marks |= 1 << mark;
+        true
+    }
+
+    /// Fail the marks' probe strings `plant` returns `true` for, on the
+    /// worker (`None`: fail none).
+    #[cfg(test)]
+    pub(crate) fn plant(&self, plant: Option<fn(&[u8]) -> bool>) {
+        *self.board.plant.lock() = plant;
     }
 
     /// Hold the worker before its next publication until `barrier` is
@@ -383,6 +450,9 @@ fn spawn_worker(board: &Arc<Board>, db: fontdb::Database, locale: &str) -> Optio
             // The wake list each publication fills and empties, kept from one
             // to the next.
             let mut wakers = Vec::new();
+            // Each face proved, its latest table and the walk's glyphs:
+            // a mark's proof starts from them.
+            let mut proved: Vec<(FaceKey, NumericFace, [u16; CODES_LEN])> = Vec::new();
             loop {
                 match receive.try_recv() {
                     Ok(job) => {
@@ -390,7 +460,38 @@ fn spawn_worker(board: &Arc<Board>, db: fontdb::Database, locale: &str) -> Optio
                         worker_board.count_after_shown();
                         #[cfg(any(test, feature = "counters"))]
                         worker_board.prove_started.store(true, Ordering::Release);
-                        let table = prove(&mut fonts, job, utility_qos);
+                        let table = match job.mark {
+                            None => {
+                                let (table, glyphs) = prove(&mut fonts, job, utility_qos);
+                                proved.push((job.face, table, glyphs));
+                                table
+                            }
+                            Some(mark) => {
+                                let Some((_, table, glyphs)) =
+                                    proved.iter_mut().find(|(face, ..)| *face == job.face)
+                                else {
+                                    continue;
+                                };
+                                if table.mark(super::NUMERIC_CODES[usize::from(mark)])
+                                    != MarkStatus::Pending
+                                {
+                                    continue;
+                                }
+                                #[cfg(test)]
+                                let plant = (*worker_board.plant.lock()).unwrap_or(|_| false);
+                                #[cfg(not(test))]
+                                let plant = |_: &[u8]| false;
+                                *table = prove_mark(
+                                    &mut fonts,
+                                    (job.face, job.spec),
+                                    table,
+                                    usize::from(mark),
+                                    glyphs[usize::from(mark)],
+                                    &plant,
+                                );
+                                *table
+                            }
+                        };
                         worker_board.publish(job.face, Arc::new(table), &mut wakers);
                     }
                     // Nothing queued: park until a request or the store's drop
@@ -428,13 +529,60 @@ fn spawn_worker(board: &Arc<Board>, db: fontdb::Database, locale: &str) -> Optio
 }
 
 /// Prove `job`'s face: the static walk, then the probe, then the accepted
-/// set ([`probe::accept`]).
-fn prove(fonts: &mut CosmicFontSystem, job: Job, utility_qos: bool) -> NumericFace {
-    prove_with(fonts, job.face, job.spec, utility_qos, &|_| false)
+/// set ([`probe::accept`]); with the walk's glyphs, which its marks' proofs
+/// check.
+fn prove(
+    fonts: &mut CosmicFontSystem,
+    job: Job,
+    utility_qos: bool,
+) -> (NumericFace, [u16; CODES_LEN]) {
+    prove_walked(fonts, job.face, job.spec, utility_qos, &|_| false)
+}
+
+/// The style a face's probe shapes in: `spec`'s, numeric, single-line, at
+/// the face's units per em.
+fn probe_style(spec: FontSpec, units_per_em: u16) -> TextStyle {
+    let mut style: TextStyle = spec.text_style();
+    style.shape.shaping = TextShaping::Numeric;
+    // The styles a table serves are single-line (`key_for`).
+    style.shape.max_lines = 1;
+    style.font_size = f32::from(units_per_em);
+    style
+}
+
+/// Prove the mark at code index `mark` of `face`, as `spec` draws it, for
+/// `table`, the face's latest table, whose walk gave the mark the glyph
+/// `predicted` ([`probe::accept_mark`]). `plant` fails the strings it
+/// returns `true` for.
+pub(crate) fn prove_mark(
+    fonts: &mut CosmicFontSystem,
+    (face, spec): (FaceKey, FontSpec),
+    table: &NumericFace,
+    mark: usize,
+    predicted: u16,
+    plant: &dyn Fn(&[u8]) -> bool,
+) -> NumericFace {
+    debug_assert!((ALPHABET_LEN..CODES_LEN).contains(&mark));
+    let key = NumericKey {
+        face,
+        flags: CacheKeyFlags::empty(),
+    };
+    let started = Instant::now();
+    let font = fonts.get_font(face.id, fontdb::Weight(spec.weight.to_numeric()));
+    let Some(font) = font else {
+        let proof = table.proof();
+        return table.with_mark(mark, None, proof);
+    };
+    let style = probe_style(spec, font.metrics().units_per_em);
+    let proved = probe::accept_mark(fonts, key, &style, table, mark, predicted, plant);
+    let mut cost = proved.cost();
+    cost.marks += started.elapsed();
+    proved.with_cost(cost)
 }
 
 /// [`prove`], with `plant` failing the probe strings it returns `true`
 /// for (the planted-failure test).
+#[cfg(test)]
 pub(crate) fn prove_with(
     fonts: &mut CosmicFontSystem,
     face: FaceKey,
@@ -442,6 +590,18 @@ pub(crate) fn prove_with(
     utility_qos: bool,
     plant: &dyn Fn(&[u8]) -> bool,
 ) -> NumericFace {
+    prove_walked(fonts, face, spec, utility_qos, plant).0
+}
+
+/// [`prove`], with `plant` failing the probe strings it returns `true`
+/// for (the planted-failure tests), and the walk's glyphs.
+pub(crate) fn prove_walked(
+    fonts: &mut CosmicFontSystem,
+    face: FaceKey,
+    spec: FontSpec,
+    utility_qos: bool,
+    plant: &dyn Fn(&[u8]) -> bool,
+) -> (NumericFace, [u16; CODES_LEN]) {
     let key = NumericKey {
         face,
         flags: CacheKeyFlags::empty(),
@@ -452,23 +612,20 @@ pub(crate) fn prove_with(
     // weight too would build its font twice.
     let font = fonts.get_font(face.id, fontdb::Weight(spec.weight.to_numeric()));
     let index = fonts.db().face(face.id).map(|info| info.index);
+    let no_glyphs = [0; CODES_LEN];
     let (Some(font), Some(index)) = (font, index) else {
-        return NumericFace::rejecting(
-            key,
-            ProofDigest {
-                fail_closed: Some(super::FailClosed::NoFace),
-                ..ProofDigest::default()
-            },
-        );
+        let proof = ProofDigest {
+            fail_closed: Some(super::FailClosed::NoFace),
+            ..ProofDigest::default()
+        };
+        return (NumericFace::rejecting(key, proof), no_glyphs);
     };
     if ColorClass::of(&font.as_swash()) != ColorClass::None {
-        return NumericFace::rejecting(
-            key,
-            ProofDigest {
-                fail_closed: Some(super::FailClosed::ColorFace),
-                ..ProofDigest::default()
-            },
-        );
+        let proof = ProofDigest {
+            fail_closed: Some(super::FailClosed::ColorFace),
+            ..ProofDigest::default()
+        };
+        return (NumericFace::rejecting(key, proof), no_glyphs);
     }
     let loaded = Instant::now();
     let report = walk(
@@ -478,19 +635,19 @@ pub(crate) fn prove_with(
         &WalkFeatures::numeric(),
     );
     let walked = Instant::now();
-    let mut style: TextStyle = spec.text_style();
-    style.shape.shaping = TextShaping::Numeric;
-    // The styles a table serves are single-line (`key_for`).
-    style.shape.max_lines = 1;
-    style.font_size = f32::from(font.metrics().units_per_em);
+    let style = probe_style(spec, font.metrics().units_per_em);
     let table = probe::accept(fonts, key, &style, &report, plant);
     let cost = ProofCost {
         face: loaded - started,
         walk: walked - loaded,
         probe: walked.elapsed(),
+        marks: std::time::Duration::ZERO,
         utility_qos,
     };
-    table.with_cost(cost)
+    (
+        table.with_walk_marks(report.marks).with_cost(cost),
+        report.glyphs,
+    )
 }
 
 /// One engine's view of its library's numeric tables.
@@ -504,8 +661,14 @@ pub(crate) struct NumericTables {
     seen: usize,
     /// The engine's copies, one per declared key whose face has landed,
     /// each with whether its characters' outlines were scaled for an
-    /// underlined style ([`Self::take_unscaled`]).
-    tables: Vec<(NumericKey, NumericFace, bool)>,
+    /// underlined style ([`Self::take_unscaled`]) and the publication it
+    /// came from.
+    tables: Vec<(NumericKey, NumericFace, bool, usize)>,
+    /// The marks this engine asked for ([`Self::request_mark`]), by key.
+    asked: Vec<(NumericKey, u32)>,
+    /// Whether a mark asked for is not decided in this engine's copy: the
+    /// frame-start check stays on until it is.
+    outstanding: bool,
     /// The numeric specs this engine prewarmed, with their keys.
     declared: Vec<(FontSpec, NumericKey)>,
     /// Distinct [`NumericKey`] count across [`Self::declared`]: once
@@ -537,6 +700,8 @@ impl NumericTables {
             board: Arc::clone(&store.board),
             seen: 0,
             tables: Vec::new(),
+            asked: Vec::new(),
+            outstanding: false,
             declared: Vec::new(),
             unique_keys: 0,
             waker_id: None,
@@ -606,38 +771,103 @@ impl NumericTables {
     }
 
     /// Whether a table landed since the last drain: zero atomic loads once
-    /// every declared unique key has landed (or when none was declared), and
-    /// one acquire load while an unlanded declared table is still pending.
+    /// every declared unique key has landed and every mark asked for is
+    /// decided (or when none was declared), and one acquire load while an
+    /// unlanded declared table or an undecided mark is pending.
     #[inline]
     pub(crate) fn pending(&self) -> bool {
-        self.tables.len() < self.unique_keys
+        (self.tables.len() < self.unique_keys || self.outstanding)
             && self.board.published.load(Ordering::Acquire) != self.seen
     }
 
-    /// Copy the landed tables of the declared keys. Returns whether any
-    /// was new.
+    /// Copy the landed tables of the declared keys newer than the copies
+    /// held: a new face's, or one a mark's proof replaced. Returns whether
+    /// any was new.
     #[cold]
     #[inline(never)]
     pub(crate) fn drain(&mut self) -> bool {
-        // The worker holds the lock only to push one table. A frame that
+        // The worker holds the lock only to put one table. A frame that
         // finds it held does not wait: `seen` stays behind, so the next
         // frame drains.
         let Some(tables) = self.board.tables.try_lock() else {
             return false;
         };
         let mut landed = false;
-        for (face, table) in tables.iter() {
+        for (face, table, publication) in tables.iter() {
             for (_, key) in &self.declared {
-                if key.face == *face && !self.tables.iter().any(|(known, ..)| known == key) {
-                    let index = self.faces.index_of(face.id).unwrap_or(NO_FACE);
-                    let copy = table.with_flags(key.flags).placed(self.tag, index);
-                    self.tables.push((*key, copy, false));
-                    landed = true;
+                if key.face != *face {
+                    continue;
                 }
+                let held = self.tables.iter_mut().find(|(known, ..)| known == key);
+                if held.as_ref().is_some_and(|held| held.3 >= *publication) {
+                    continue;
+                }
+                let index = self.faces.index_of(face.id).unwrap_or(NO_FACE);
+                let copy = table.with_flags(key.flags).placed(self.tag, index);
+                // A replaced table scales its outlines again: a mark's are
+                // new.
+                let entry = (*key, copy, false, *publication);
+                match held {
+                    Some(held) => *held = entry,
+                    None => self.tables.push(entry),
+                }
+                landed = true;
             }
         }
-        self.seen = tables.len();
+        // Published under the lock held: the count of what was copied.
+        self.seen = self.board.published.load(Ordering::Acquire);
+        drop(tables);
+        self.outstanding = self.undecided();
         landed
+    }
+
+    /// Whether a mark this engine asked for is not decided in its copy.
+    fn undecided(&self) -> bool {
+        self.asked.iter().any(|&(key, marks)| {
+            self.get(key)
+                .is_none_or(|table| !table.marks_decided(marks))
+        })
+    }
+
+    /// What `key`'s table knows of the mark at code index `mark`, asking
+    /// the worker to prove it when it is pending and this engine did not
+    /// ask yet (the store hands each mark of a face to the worker once). A
+    /// mark the worker cannot take is rejected. Cold: a figure the table
+    /// refused asks.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn request_mark(&mut self, key: NumericKey, mark: usize) -> MarkStatus {
+        let code = super::NUMERIC_CODES[mark];
+        if let Some(status) = self.get(key).map(|table| table.mark(code))
+            && status != MarkStatus::Pending
+        {
+            return status;
+        }
+        let bit = 1_u32 << mark;
+        if self
+            .asked
+            .iter()
+            .any(|&(known, marks)| known == key && marks & bit != 0)
+        {
+            return MarkStatus::Pending;
+        }
+        let Some(spec) = self
+            .declared
+            .iter()
+            .find(|(_, known)| *known == key)
+            .map(|(spec, _)| *spec)
+        else {
+            return MarkStatus::Rejected;
+        };
+        if !self.store.request_mark(key.face, spec, mark) {
+            return MarkStatus::Rejected;
+        }
+        match self.asked.iter_mut().find(|(known, _)| *known == key) {
+            Some((_, marks)) => *marks |= bit,
+            None => self.asked.push((key, bit)),
+        }
+        self.outstanding = true;
+        MarkStatus::Pending
     }
 
     /// The table under `key`, once it landed.
@@ -646,14 +876,14 @@ impl NumericTables {
         self.tables
             .iter()
             .find(|(known, ..)| *known == key)
-            .map(|(_, table, _)| table)
+            .map(|(_, table, ..)| table)
     }
 
     /// The table under `key` when it landed and its characters' outlines
     /// were not scaled yet, which this marks done: the engine scales them
     /// once per table, whatever number of underlined styles draw from it.
     pub(crate) fn take_unscaled(&mut self, key: NumericKey) -> Option<&NumericFace> {
-        let (_, table, scaled) = self.tables.iter_mut().find(|(known, ..)| *known == key)?;
+        let (_, table, scaled, _) = self.tables.iter_mut().find(|(known, ..)| *known == key)?;
         (!std::mem::replace(scaled, true)).then_some(&*table)
     }
 
@@ -663,14 +893,14 @@ impl NumericTables {
     pub(crate) fn scaled(&self, key: NumericKey) -> bool {
         self.tables
             .iter()
-            .any(|&(known, _, scaled)| known == key && scaled)
+            .any(|&(known, _, scaled, _)| known == key && scaled)
     }
 
     /// Forget that `key`'s table's outlines were scaled (tests: what the
     /// scale costs).
     #[cfg(test)]
     pub(crate) fn unmark(&mut self, key: NumericKey) {
-        for (known, _, scaled) in &mut self.tables {
+        for (known, _, scaled, _) in &mut self.tables {
             if *known == key {
                 *scaled = false;
             }

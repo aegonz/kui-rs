@@ -12,13 +12,22 @@
 //! is counted in the digest, logged once, and fails the tests. The
 //! accepted set is the walk's set less the fewest characters that clear
 //! every such failure ([`largest_clear_subset`]).
+//!
+//! A mark ([`NUMERIC_MARKS`](super::NUMERIC_MARKS)) is probed on its first
+//! use, apart (stage 2, [`accept_mark`]): every string of one to three
+//! characters over the accepted alphabet and the mark that holds the mark
+//! ([`MARK_STRINGS`] when the whole alphabet is accepted), for each mark
+//! accepted before it the strings holding both ([`PAIR_STRINGS`]), and for
+//! each two of those the three marks in each order ([`TRIPLES`]). A
+//! failure rejects the mark alone.
 
 use cosmic_text::{CacheKeyFlags, FontSystem as CosmicFontSystem, ShapeGlyph};
 
 use super::table::NumericKey;
 use super::walk::WalkReport;
 use super::{
-    ALL, ALPHABET, ALPHABET_LEN, FailClosed, NumericFace, ProofDigest, Single, alphabet_bits,
+    ALL, ALPHABET, ALPHABET_LEN, CODES_LEN, FailClosed, NumericFace, ProofDigest, Single,
+    alphabet_bits, code_char,
 };
 use crate::TextBuffer;
 use crate::style::TextStyle;
@@ -36,16 +45,58 @@ pub(crate) const PROBE_STRINGS: u32 = {
 /// the digits, then `.`, `-` and `,`, then the rest in alphabet order.
 const KEEP_ORDER: &[u8; ALPHABET_LEN] = b"0123456789.-,+%:() ";
 
+/// The strings stage 2 shapes for one mark beside the whole alphabet:
+/// those of one to three characters over the alphabet and the mark that
+/// hold the mark (20 + 20² + 20³ less stage 1's 7,239).
+pub(crate) const MARK_STRINGS: u32 = {
+    let n = ALPHABET_LEN as u32 + 1;
+    n + n * n + n * n * n - PROBE_STRINGS
+};
+
+/// The strings stage 2 shapes for a mark beside each mark accepted before
+/// it, over the whole alphabet: those of two or three characters holding
+/// both (2 + 120).
+pub(crate) const PAIR_STRINGS: u32 = {
+    let both = ALPHABET_LEN as u32 + 2;
+    let one = both - 1;
+    let none = both - 2;
+    (both * both + none * none - 2 * one * one)
+        + (both * both * both + none * none * none - 2 * one * one * one)
+};
+
+/// The strings stage 2 shapes for a mark beside each two marks accepted
+/// before it: the three in each order, as indices into the mark and the
+/// two.
+pub(crate) const TRIPLES: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [2, 0, 1],
+    [1, 2, 0],
+    [2, 1, 0],
+];
+
+const _: () = assert!(MARK_STRINGS == 1_181 && PAIR_STRINGS == 122);
+
 /// Visit every string over the alphabet of `1..=max` characters, shortest
 /// first, each in lexicographic index order.
-pub(crate) fn for_each_string(max: usize, mut visit: impl FnMut(&[u8])) {
+pub(crate) fn for_each_string(max: usize, visit: impl FnMut(&[u8])) {
+    for_each_string_over(&ALPHABET, max, visit);
+}
+
+/// Visit every string over `chars` of `1..=max` characters, shortest
+/// first, each in lexicographic index order.
+pub(crate) fn for_each_string_over(chars: &[u8], max: usize, mut visit: impl FnMut(&[u8])) {
     const LONGEST: usize = 8;
     let mut bytes = [0_u8; LONGEST];
+    if chars.is_empty() {
+        return;
+    }
     for length in 1..=max.min(LONGEST) {
         let mut indices = [0_usize; LONGEST];
         'strings: loop {
             for (byte, index) in bytes.iter_mut().zip(&indices[..length]) {
-                *byte = ALPHABET[*index];
+                *byte = chars[*index];
             }
             visit(&bytes[..length]);
             // An odometer: the last position turns fastest.
@@ -53,7 +104,7 @@ pub(crate) fn for_each_string(max: usize, mut visit: impl FnMut(&[u8])) {
             while position > 0 {
                 position -= 1;
                 indices[position] += 1;
-                if indices[position] < ALPHABET_LEN {
+                if indices[position] < chars.len() {
                     continue 'strings;
                 }
                 indices[position] = 0;
@@ -94,20 +145,20 @@ fn asked_weight(style: &TextStyle) -> fontdb::Weight {
     fontdb::Weight(style.shape.weight.to_numeric())
 }
 
-/// Whether `glyph`, at position `position` of a shape asking for `asked`,
+/// Whether `glyph`, covering the bytes `at` of a shape asking for `asked`,
 /// is `key`'s face's glyph with exactly the fields of `single`, and the
 /// face's line metrics. cosmic-text gives every glyph the asked weight, so
 /// the weight test is a guard: it holds unless that changes.
 fn same_glyph(
     glyph: &ShapeGlyph,
-    position: usize,
+    at: std::ops::Range<usize>,
     key: NumericKey,
     asked: fontdb::Weight,
     single: &Single,
     metrics: (f32, f32),
 ) -> bool {
-    glyph.start == position
-        && glyph.end == position + 1
+    glyph.start == at.start
+        && glyph.end == at.end
         && glyph.font_id == key.face.id
         && glyph.font_weight == asked
         && glyph.glyph_id == single.glyph
@@ -152,7 +203,7 @@ fn singles(fonts: &mut CosmicFontSystem, key: NumericKey, style: &TextStyle) -> 
         let flags = *found.flags.get_or_insert(glyph.cache_key_flags);
         if glyph.glyph_id != 0
             && glyph.cache_key_flags == flags
-            && same_glyph(glyph, 0, key, asked, &single, metrics)
+            && same_glyph(glyph, 0..1, key, asked, &single, metrics)
         {
             found.single[index] = single;
             found.valid |= 1 << index;
@@ -183,8 +234,14 @@ fn matches_singles(
         let Some(index) = super::alphabet_index(*byte) else {
             return false;
         };
-        if !same_glyph(glyph, position, key, asked, &singles.single[index], metrics)
-            || Some(glyph.cache_key_flags) != singles.flags
+        if !same_glyph(
+            glyph,
+            position..position + 1,
+            key,
+            asked,
+            &singles.single[index],
+            metrics,
+        ) || Some(glyph.cache_key_flags) != singles.flags
         {
             return false;
         }
@@ -273,6 +330,188 @@ pub(crate) fn accept(
         return NumericFace::rejecting(key, digest);
     };
     NumericFace::new(key, accepted, &found.single, metrics, digest)
+}
+
+/// Stage 2: prove the mark at code index `mark` for `table`, the table of
+/// `key`'s face that stage 1 (and the marks before) made, in `style`.
+/// `predicted` is the walk's glyph for the mark: the walk proved it safe
+/// beside the alphabet. `plant` fails the strings it returns `true` for.
+///
+/// The mark's single shape is read first; then every string of one to
+/// three characters over the table's accepted alphabet and the mark that
+/// holds the mark is shaped and compared with its singles; for each mark
+/// the table accepted before, every such string over both marks that
+/// holds both; and for each two of those, the three marks in each order.
+/// Any failure is a walker miss and rejects the mark alone: the strings'
+/// other characters were proved already. Returns the table with the mark
+/// decided.
+pub(crate) fn accept_mark(
+    fonts: &mut CosmicFontSystem,
+    key: NumericKey,
+    style: &TextStyle,
+    table: &NumericFace,
+    mark: usize,
+    predicted: u16,
+    plant: &dyn Fn(&[u8]) -> bool,
+) -> NumericFace {
+    debug_assert!((ALPHABET_LEN..CODES_LEN).contains(&mark), "a mark's index");
+    let bit = 1_u32 << mark;
+    let code = super::NUMERIC_CODES[mark];
+    let metrics = (table.ascent, table.descent);
+    let asked = asked_weight(style);
+    let mut encoded = [0_u8; 4];
+    let alone = code_char(mark).encode_utf8(&mut encoded);
+    let buffer = TextBuffer::new(fonts, alone, style, None);
+    let found = {
+        let mut glyphs = shaped_glyphs(&buffer);
+        match (glyphs.next(), glyphs.next()) {
+            (Some(glyph), None) if glyph.glyph_id != 0 => {
+                let single = Single {
+                    glyph: glyph.glyph_id,
+                    adv: glyph.x_advance,
+                    x_off: glyph.x_offset,
+                    y_off: glyph.y_offset,
+                };
+                same_glyph(glyph, 0..alone.len(), key, asked, &single, metrics)
+                    .then_some((single, glyph.cache_key_flags))
+            }
+            _ => None,
+        }
+    };
+    let mut proof = table.proof;
+    let Some((single, flags)) = found else {
+        proof.walker_misses += 1;
+        warn_mark_miss(key, code, 0);
+        return table.with_mark(mark, None, proof);
+    };
+    if single.glyph != predicted {
+        proof.walker_misses += 1;
+        warn_mark_miss(key, code, 0);
+        return table.with_mark(mark, None, proof);
+    }
+    let mut trial = *table;
+    trial.glyph[mark] = single.glyph;
+    trial.adv[mark] = single.adv;
+    trial.x_off[mark] = single.x_off;
+    trial.y_off[mark] = single.y_off;
+    trial.accepted |= bit;
+    let mut chars: Vec<u8> = (0..ALPHABET_LEN)
+        .filter(|index| table.accepted & (1 << index) != 0)
+        .map(|index| ALPHABET[index])
+        .collect();
+    chars.push(code);
+    let mut failed = 0_u32;
+    let mut shaped = 0_u32;
+    let mut check = |codes: &[u8], fonts: &mut CosmicFontSystem| {
+        shaped += 1;
+        if plant(codes) || !matches_table(fonts, key, style, &trial, flags, codes) {
+            failed += 1;
+        }
+    };
+    for_each_string_over(&chars, PROBE_LENGTH, |codes| {
+        if codes.contains(&code) {
+            check(codes, fonts);
+        }
+    });
+    let mut earlier = [0_u8; CODES_LEN - ALPHABET_LEN];
+    let mut count = 0;
+    for before in ALPHABET_LEN..CODES_LEN {
+        let other = super::NUMERIC_CODES[before];
+        if before == mark || table.accepted & (1 << before) == 0 {
+            continue;
+        }
+        chars.push(other);
+        for_each_string_over(&chars, PROBE_LENGTH, |codes| {
+            if codes.contains(&code) && codes.contains(&other) {
+                check(codes, fonts);
+            }
+        });
+        chars.pop();
+        earlier[count] = other;
+        count += 1;
+    }
+    let earlier = &earlier[..count];
+    for (at, &a) in earlier.iter().enumerate() {
+        for &b in &earlier[at + 1..] {
+            let three = [code, a, b];
+            for order in TRIPLES {
+                check(&order.map(|i| three[i])[..], fonts);
+            }
+        }
+    }
+    proof.mark_strings += shaped;
+    if failed != 0 {
+        proof.walker_misses += failed;
+        warn_mark_miss(key, code, failed);
+        return table.with_mark(mark, None, proof);
+    }
+    table.with_mark(mark, Some(single), proof)
+}
+
+/// Log a mark the walk proved and the probe failed: a walker bug.
+fn warn_mark_miss(key: NumericKey, code: u8, strings: u32) {
+    tracing::warn!(
+        face = ?key.face,
+        code,
+        strings,
+        "the numeric probe failed a mark the static walk proved safe: a walker bug; \
+         figures holding it take the normal shaper"
+    );
+}
+
+/// Whether `codes`, written as their characters and shaped in `style`, is
+/// exactly `table`'s singles, each glyph carrying `flags`.
+fn matches_table(
+    fonts: &mut CosmicFontSystem,
+    key: NumericKey,
+    style: &TextStyle,
+    table: &NumericFace,
+    flags: CacheKeyFlags,
+    codes: &[u8],
+) -> bool {
+    if codes.len() > PROBE_LENGTH {
+        return false;
+    }
+    let mut text = String::with_capacity(codes.len() * 3);
+    let mut ends = [0_usize; PROBE_LENGTH + 1];
+    for (at, code) in codes.iter().enumerate() {
+        let Some(index) = super::alphabet_index(*code) else {
+            return false;
+        };
+        text.push(code_char(index));
+        ends[at + 1] = text.len();
+    }
+    let buffer = TextBuffer::new(fonts, &text, style, None);
+    let asked = asked_weight(style);
+    let metrics = (table.ascent, table.descent);
+    let mut count = 0;
+    for (position, glyph) in shaped_glyphs(&buffer).enumerate() {
+        let Some(code) = codes.get(position) else {
+            return false;
+        };
+        let Some(index) = super::alphabet_index(*code) else {
+            return false;
+        };
+        let single = Single {
+            glyph: table.glyph[index],
+            adv: table.adv[index],
+            x_off: table.x_off[index],
+            y_off: table.y_off[index],
+        };
+        if !same_glyph(
+            glyph,
+            ends[position]..ends[position + 1],
+            key,
+            asked,
+            &single,
+            metrics,
+        ) || glyph.cache_key_flags != flags
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count == codes.len()
 }
 
 /// The largest subset of `within` that holds no failing set of

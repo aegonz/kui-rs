@@ -52,38 +52,101 @@ use crate::raster::FaceKey;
 pub use table::NUMERIC_THREAD;
 pub(crate) use table::NumericKey;
 
-/// The characters a price is written in: the ten digits, `.`, `,`, `-`,
-/// `+`, `%`, `:`, `(`, `)` and the space, in index order. `/` is not one
-/// (a fraction slash would turn on `frac`).
+/// The characters a price is written in.
+///
+/// The ten digits, `.`, `,`, `-`, `+`, `%`, `:`, `(`, `)` and the space, in
+/// index order. `/` is not one of them (a fraction slash would turn on
+/// `frac`): it is a mark ([`NUMERIC_MARKS`]).
 pub const ALPHABET: [u8; 19] = *b"0123456789.,-+%:() ";
 
 /// The alphabet's size.
 pub(crate) const ALPHABET_LEN: usize = ALPHABET.len();
 
-/// Marks a byte outside the alphabet in [`INDEX`].
-const NOT_IN_ALPHABET: u8 = u8::MAX;
+/// The marks a figure's body may hold besides the [`ALPHABET`].
+///
+/// Each comes with the code a body writes it as. `/` and `'` are their own
+/// bytes; the four past ASCII take the bytes `0x80` to `0x83`. No UTF-8
+/// character starts with one of those, and a character past ASCII starts
+/// with a lead byte that no table accepts, so text that is not codes never
+/// places a mark it does not hold.
+///
+/// A face proves its alphabet when a style first asks for its table
+/// (stage 1) and each mark when a figure first holds it (stage 2), so a
+/// face's marks never cost its alphabet a character.
+pub const NUMERIC_MARKS: [(u8, char); 6] = [
+    (b'/', '/'),
+    (b'\'', '\''),
+    // NO-BREAK SPACE: grouping in fi, ru and sv, and de_AT's numbers.
+    (0x80, '\u{a0}'),
+    // NARROW NO-BREAK SPACE: grouping in fr.
+    (0x81, '\u{202f}'),
+    // RIGHT SINGLE QUOTATION MARK: a Swiss grouping mark.
+    (0x82, '\u{2019}'),
+    // MINUS SIGN: the minus of fi and sv.
+    (0x83, '\u{2212}'),
+];
 
-/// Each ASCII byte's index in [`ALPHABET`], or [`NOT_IN_ALPHABET`].
-const INDEX: [u8; 128] = {
-    let mut index = [NOT_IN_ALPHABET; 128];
+/// The marks' count.
+pub(crate) const MARKS_LEN: usize = NUMERIC_MARKS.len();
+
+/// A table's characters by index: the [`ALPHABET`], then the
+/// [`NUMERIC_MARKS`]' codes.
+pub const NUMERIC_CODES: [u8; 25] = {
+    let mut codes = [0; 25];
     let mut i = 0;
     while i < ALPHABET_LEN {
-        index[ALPHABET[i] as usize] = i as u8;
+        codes[i] = ALPHABET[i];
+        i += 1;
+    }
+    while i < ALPHABET_LEN + MARKS_LEN {
+        codes[i] = NUMERIC_MARKS[i - ALPHABET_LEN].0;
+        i += 1;
+    }
+    codes
+};
+
+/// The codes' count.
+pub(crate) const CODES_LEN: usize = NUMERIC_CODES.len();
+
+const _: () = assert!(CODES_LEN == ALPHABET_LEN + MARKS_LEN && CODES_LEN <= 32);
+
+/// Marks a byte that is no code in [`INDEX`].
+const NOT_IN_ALPHABET: u8 = u8::MAX;
+
+/// Each byte's index in [`NUMERIC_CODES`], or [`NOT_IN_ALPHABET`].
+const INDEX: [u8; 256] = {
+    let mut index = [NOT_IN_ALPHABET; 256];
+    let mut i = 0;
+    while i < CODES_LEN {
+        // A code held twice would give two characters one index.
+        assert!(index[NUMERIC_CODES[i] as usize] == NOT_IN_ALPHABET);
+        index[NUMERIC_CODES[i] as usize] = i as u8;
         i += 1;
     }
     index
 };
 
-/// Every alphabet character's bit.
+/// Every alphabet character's bit: the characters stage 1 proves.
 pub(crate) const ALL: u32 = (1 << ALPHABET_LEN) - 1;
 
-/// `byte`'s index in [`ALPHABET`], if it is one.
+/// Every mark's bit: the characters stage 2 proves, one at a time.
+pub(crate) const MARK_BITS: u32 = ((1 << CODES_LEN) - 1) & !ALL;
+
+/// The character code `index` ([`NUMERIC_CODES`]) stands for.
+#[must_use]
+pub(crate) const fn code_char(index: usize) -> char {
+    if index < ALPHABET_LEN {
+        ALPHABET[index] as char
+    } else {
+        NUMERIC_MARKS[index - ALPHABET_LEN].1
+    }
+}
+
+/// `byte`'s index in [`NUMERIC_CODES`] (an alphabet character's, then a
+/// mark's), if it is a code.
 #[inline]
 #[must_use]
 pub(crate) const fn alphabet_index(byte: u8) -> Option<usize> {
-    if byte >= 0x80 {
-        return None;
-    }
     let index = INDEX[byte as usize];
     if index == NOT_IN_ALPHABET {
         None
@@ -92,7 +155,7 @@ pub(crate) const fn alphabet_index(byte: u8) -> Option<usize> {
     }
 }
 
-/// The bits of the characters in `bytes` that are alphabet characters.
+/// The bits of the characters in `bytes` that are codes.
 #[must_use]
 pub(crate) fn alphabet_bits(bytes: &[u8]) -> u32 {
     bytes
@@ -112,8 +175,13 @@ pub struct ProofDigest {
     pub probe_dropped: u32,
     /// Probe strings shaped (7,239 when the walk proved any character).
     pub strings: u32,
-    /// Probe strings over the walk's set that failed: walker bugs.
+    /// Probe strings over the walk's set that failed: walker bugs. A
+    /// mark's failures count too (stage 2).
     pub walker_misses: u32,
+    /// Strings stage 2 shaped, over every mark proved so far
+    /// ([`NumericFace::mark`]): 1,181 for a first mark beside the whole
+    /// alphabet, and 122 more for each mark accepted before.
+    pub mark_strings: u32,
     /// Why the whole face failed closed, if it did.
     pub fail_closed: Option<FailClosed>,
 }
@@ -128,6 +196,8 @@ pub struct ProofCost {
     pub walk: Duration,
     /// The probe's shapes.
     pub probe: Duration,
+    /// Every mark's proof so far (stage 2): its shapes.
+    pub marks: Duration,
     /// Whether the worker ran at utility QoS (macOS only).
     pub utility_qos: bool,
 }
@@ -181,13 +251,17 @@ pub struct NumericFace {
     /// (F-712). A glyph key names the face by its index in the library's
     /// face table instead ([`Self::locate`]).
     pub face: FaceKey,
-    /// A bit per [`ALPHABET`] index: the characters proved safe.
+    /// A bit per [`NUMERIC_CODES`] index: the characters proved safe.
     pub accepted: u32,
-    glyph: [u16; ALPHABET_LEN],
+    /// The marks' bits decided: accepted or not. The alphabet is decided
+    /// whole by stage 1; a mark the walk rejected (or the face lacks) is
+    /// decided with it, and any other on its own proof ([`Self::mark`]).
+    decided: u32,
+    glyph: [u16; CODES_LEN],
     /// `x_advance` in ems, exactly as cosmic-text stores it.
-    adv: [f32; ALPHABET_LEN],
-    x_off: [f32; ALPHABET_LEN],
-    y_off: [f32; ALPHABET_LEN],
+    adv: [f32; CODES_LEN],
+    x_off: [f32; CODES_LEN],
+    y_off: [f32; CODES_LEN],
     /// The face's ascent and descent in ems, as cosmic-text stores them.
     ascent: f32,
     descent: f32,
@@ -199,6 +273,20 @@ pub struct NumericFace {
     index: u16,
     proof: ProofDigest,
     cost: ProofCost,
+}
+
+/// What a table knows of one code ([`NumericFace::mark`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MarkStatus {
+    /// Proved: the table places it.
+    Accepted,
+    /// A mark its face has not proved yet: asking for it
+    /// ([`TextEngine::numeric_mark`](crate::TextEngine::numeric_mark))
+    /// starts its proof, and the table that decides it lands like a new
+    /// one.
+    Pending,
+    /// Not placed by the table: text holding it takes the normal shaper.
+    Rejected,
 }
 
 /// One character's single shape, as the probe read it from cosmic-text.
@@ -220,6 +308,7 @@ impl NumericFace {
         proof: ProofDigest,
     ) -> Self {
         let mut face = Self::rejecting(key, proof);
+        debug_assert_eq!(accepted & !ALL, 0, "stage 1 proves the alphabet only");
         face.accepted = accepted & ALL;
         for (index, single) in singles.iter().enumerate() {
             face.glyph[index] = single.glyph;
@@ -237,10 +326,12 @@ impl NumericFace {
         Self {
             face: key.face,
             accepted: 0,
-            glyph: [0; ALPHABET_LEN],
-            adv: [0.0; ALPHABET_LEN],
-            x_off: [0.0; ALPHABET_LEN],
-            y_off: [0.0; ALPHABET_LEN],
+            // A face with no table takes no mark either.
+            decided: MARK_BITS,
+            glyph: [0; CODES_LEN],
+            adv: [0.0; CODES_LEN],
+            x_off: [0.0; CODES_LEN],
+            y_off: [0.0; CODES_LEN],
             ascent: 0.0,
             descent: 0.0,
             flags: key.flags,
@@ -251,6 +342,7 @@ impl NumericFace {
                 face: Duration::ZERO,
                 walk: Duration::ZERO,
                 probe: Duration::ZERO,
+                marks: Duration::ZERO,
                 utility_qos: false,
             },
         }
@@ -274,6 +366,60 @@ impl NumericFace {
     pub(crate) const fn with_cost(mut self, cost: ProofCost) -> Self {
         self.cost = cost;
         self
+    }
+
+    /// This stage 1 table with the marks the walk proved, `marks`, left to
+    /// prove on first use; every other mark is decided, not accepted. A
+    /// table accepting no character takes no mark.
+    pub(crate) const fn with_walk_marks(mut self, marks: u32) -> Self {
+        self.decided = if self.accepted == 0 {
+            MARK_BITS
+        } else {
+            MARK_BITS & !marks
+        };
+        self
+    }
+
+    /// This table with the mark at code index `mark` decided: accepted
+    /// with `single` as its single shape, or not with `None`; and `proof`,
+    /// the digest that counts its strings.
+    pub(crate) const fn with_mark(
+        mut self,
+        mark: usize,
+        single: Option<Single>,
+        proof: ProofDigest,
+    ) -> Self {
+        let bit = 1 << mark;
+        self.decided |= bit;
+        if let Some(single) = single {
+            self.accepted |= bit;
+            self.glyph[mark] = single.glyph;
+            self.adv[mark] = single.adv;
+            self.x_off[mark] = single.x_off;
+            self.y_off[mark] = single.y_off;
+        }
+        self.proof = proof;
+        self
+    }
+
+    /// What this table knows of `code` ([`NUMERIC_CODES`]): accepted,
+    /// rejected, or a mark not proved yet. A byte that is no code is
+    /// rejected.
+    #[inline]
+    #[must_use]
+    pub const fn mark(&self, code: u8) -> MarkStatus {
+        match alphabet_index(code) {
+            Some(index) if self.accepted & (1 << index) != 0 => MarkStatus::Accepted,
+            Some(index) if index >= ALPHABET_LEN && self.decided & (1 << index) == 0 => {
+                MarkStatus::Pending
+            }
+            _ => MarkStatus::Rejected,
+        }
+    }
+
+    /// Whether every mark this table holds is decided.
+    pub(crate) const fn marks_decided(&self, marks: u32) -> bool {
+        marks & MARK_BITS & !self.decided == 0
     }
 
     /// The glyph cache-key flags every glyph of this table carries
@@ -317,9 +463,11 @@ impl NumericFace {
     }
 
     /// Lay `bytes` out at `size` pixels, one [`GlyphPlace`] per byte into
-    /// `out`, as the engine's shape of the same text in the proved style
-    /// at that size (unbounded width, no letter spacing, single-line: the
-    /// only styles a table serves) lays it out, bit for bit. Returns the
+    /// `out`. `bytes` are codes ([`NUMERIC_CODES`]), not UTF-8: a mark is
+    /// its one code, and lays out as the engine's shape of its character.
+    /// The glyphs are those the engine's shape of the same text in the
+    /// proved style at that size (unbounded width, no letter spacing,
+    /// single-line: the only styles a table serves) holds, bit for bit. Returns the
     /// line's right edge, the width `measure_buffer` takes for a
     /// single-line style before rounding up (`ShapedText::size` holds its
     /// ceiling).

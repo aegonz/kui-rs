@@ -1100,6 +1100,30 @@ fn format_scaled_u128(
 mod tests {
     use super::*;
 
+    /// Test 36 (`mark_codes_agree`): kui-text's numeric table and
+    /// kui-locale's figure bodies write each mark as the same code, so a
+    /// body's marks place from the table. kui-text may not depend on
+    /// kui-locale: its list is a mirror, held equal here.
+    #[test]
+    fn mark_codes_agree() {
+        use kui_locale::codes;
+        for (code, mark) in kui_text::NUMERIC_MARKS {
+            assert_eq!(codes::of(mark), Some(code), "{mark:?}");
+            assert_eq!(codes::mark(code), Some(mark), "{code:#x}");
+        }
+        // Every code a body may hold past the alphabet is a table mark,
+        // and no other byte past ASCII is a code.
+        for byte in 0x80..=u8::MAX {
+            let table = kui_text::NUMERIC_CODES.contains(&byte);
+            assert_eq!(codes::mark(byte).is_some(), table, "{byte:#x}");
+        }
+        for byte in 0..0x80_u8 {
+            if let Some(mark) = codes::mark(byte) {
+                assert!(kui_text::NUMERIC_CODES.contains(&byte), "{mark:?}");
+            }
+        }
+    }
+
     #[test]
     fn fixed_signed_percent_and_grouping_format_cleanly() {
         assert_eq!(Num::fixed(187.42, 2).format().as_str(), "187.42");

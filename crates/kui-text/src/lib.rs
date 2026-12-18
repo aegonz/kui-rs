@@ -83,7 +83,8 @@ pub use glyph_key::GlyphKey;
 pub use icons::{IconGlyph, icon_em_px};
 pub use library::{FamilyStatus, FontLibrary};
 pub use numeric::{
-    ALPHABET, FailClosed, GlyphPlace, NUMERIC_THREAD, NumericFace, ProofCost, ProofDigest,
+    ALPHABET, FailClosed, GlyphPlace, MarkStatus, NUMERIC_CODES, NUMERIC_MARKS, NUMERIC_THREAD,
+    NumericFace, ProofCost, ProofDigest,
 };
 pub use prewarm::{
     DeclaredStyles, FontSpec, PRINTABLE_ASCII, PrewarmReport, SHAPE_PLAN_CACHE_LIMIT, StylePrewarm,

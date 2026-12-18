@@ -37,6 +37,16 @@
 //! one excludes none, because removing a character can disable a context.
 //! The last pass then matched no context-dependent rule at all, so every
 //! remaining character's glyph is context-free: the walk is sound.
+//!
+//! The marks ([`NUMERIC_MARKS`](super::NUMERIC_MARKS)) are walked after
+//! the alphabet, one at a time, each in one more pass beside the
+//! alphabet's safe characters and the marks taken before it: a mark is
+//! safe when that pass excludes nothing, so a mark never costs the
+//! alphabet a character. A face without U+00A0 or U+202F still draws it:
+//! harfrust's normalizer takes the space's glyph for an unmapped Unicode
+//! space (`ot_shape_normalize.rs`, `decompose_current_character`), and its
+//! fallback pass halves a narrow space's advance, which the probe's single
+//! shape holds. The walk maps those two to the space's glyph the same way.
 
 use read_fonts::tables::gdef::Gdef;
 use read_fonts::tables::gpos::{
@@ -50,7 +60,7 @@ use read_fonts::tables::layout::{
 use read_fonts::types::{F2Dot14, GlyphId, GlyphId16, Tag};
 use read_fonts::{FontRef, ReadError, TableProvider};
 
-use super::{ALPHABET, ALPHABET_LEN, FailClosed};
+use super::{ALPHABET_LEN, CODES_LEN, FailClosed, code_char};
 
 /// harfrust 0.5.2's features for a horizontal, left-to-right run under the
 /// default shaper, in the order `collect_features` adds them, each with
@@ -176,13 +186,16 @@ impl WalkFeatures {
 /// What the walk found for one face.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WalkReport {
-    /// The characters the cmap maps to a glyph.
+    /// The alphabet characters the cmap maps to a glyph.
     pub mapped: u32,
-    /// The characters proved safe.
+    /// The alphabet characters proved safe.
     pub safe: u32,
-    /// Each character's glyph after every reached single substitution: the
+    /// The marks proved safe beside them, by their bits past the
+    /// alphabet's ([`NUMERIC_CODES`](super::NUMERIC_CODES)).
+    pub marks: u32,
+    /// Each code's glyph after every reached single substitution: the
     /// glyph its single shape must hold.
-    pub glyphs: [u16; ALPHABET_LEN],
+    pub glyphs: [u16; CODES_LEN],
     /// Why the face failed closed, if it did.
     pub fail_closed: Option<FailClosed>,
     /// Passes until one excluded nothing.
@@ -240,12 +253,12 @@ struct Walker<'a> {
 #[derive(Clone, Copy)]
 struct Glyphs {
     live: u32,
-    glyph: [GlyphId; ALPHABET_LEN],
+    glyph: [GlyphId; CODES_LEN],
 }
 
 impl Glyphs {
     fn iter(&self) -> impl Iterator<Item = (usize, GlyphId)> + '_ {
-        (0..ALPHABET_LEN)
+        (0..CODES_LEN)
             .filter(|index| self.live & (1 << index) != 0)
             .map(|index| (index, self.glyph[index]))
     }
@@ -292,15 +305,28 @@ impl<'a> Walker<'a> {
     fn run(&self) -> WalkReport {
         let mut start = Glyphs {
             live: 0,
-            glyph: [GlyphId::NOTDEF; ALPHABET_LEN],
+            glyph: [GlyphId::NOTDEF; CODES_LEN],
         };
+        // The marks the face draws, walked after the alphabet.
+        let mut marks = 0_u32;
         if let Ok(cmap) = self.font.cmap() {
-            for (index, byte) in ALPHABET.iter().enumerate() {
-                if let Some(glyph) = cmap.map_codepoint(u32::from(*byte))
-                    && glyph != GlyphId::NOTDEF
-                {
+            let nominal = |c: char| {
+                cmap.map_codepoint(c)
+                    .filter(|glyph| *glyph != GlyphId::NOTDEF)
+            };
+            let space = nominal(' ');
+            for index in 0..CODES_LEN {
+                let c = code_char(index);
+                let fallback = matches!(c, '\u{a0}' | '\u{202f}')
+                    .then_some(space)
+                    .flatten();
+                if let Some(glyph) = nominal(c).or(fallback) {
                     start.glyph[index] = glyph;
-                    start.live |= 1 << index;
+                    if index < ALPHABET_LEN {
+                        start.live |= 1 << index;
+                    } else {
+                        marks |= 1 << index;
+                    }
                 }
             }
         }
@@ -321,20 +347,61 @@ impl<'a> Walker<'a> {
                 Err(why) => return failed(mapped, why),
             };
             if excluded & start.live == 0 {
+                let safe = glyphs.live;
+                let found =
+                    self.walk_marks(start.glyph, glyphs, marks, gsub.as_ref(), gpos.as_ref());
                 let mut report = WalkReport {
                     mapped,
-                    safe: glyphs.live,
-                    glyphs: [0; ALPHABET_LEN],
+                    safe,
+                    marks: found.live & !safe,
+                    glyphs: [0; CODES_LEN],
                     fail_closed: None,
                     passes,
                 };
-                for (index, glyph) in glyphs.iter() {
+                for (index, glyph) in found.iter() {
                     report.glyphs[index] = u16::try_from(glyph.to_u32()).unwrap_or(0);
                 }
                 return report;
             }
             start.live &= !excluded;
         }
+    }
+
+    /// The alphabet's safe characters `safe` (their glyphs after GSUB),
+    /// with each of `marks` whose one pass beside them and the marks taken
+    /// before it excludes nothing, from the cmap glyphs `nominal`. A pass
+    /// that cannot read a table takes no mark: the alphabet keeps what it
+    /// proved. No mark is walked beside an empty alphabet.
+    fn walk_marks(
+        &self,
+        nominal: [GlyphId; CODES_LEN],
+        safe: Glyphs,
+        marks: u32,
+        gsub: Option<&Reached>,
+        gpos: Option<&Reached>,
+    ) -> Glyphs {
+        let mut found = safe;
+        if safe.live == 0 {
+            return found;
+        }
+        for index in ALPHABET_LEN..CODES_LEN {
+            if marks & (1 << index) == 0 {
+                continue;
+            }
+            let trial = Glyphs {
+                live: found.live | 1 << index,
+                glyph: nominal,
+            };
+            if let Ok((excluded, glyphs)) = self.pass(trial, gsub, gpos)
+                && excluded & trial.live == 0
+            {
+                found = Glyphs {
+                    live: trial.live,
+                    glyph: glyphs.glyph,
+                };
+            }
+        }
+        found
     }
 
     /// One pass over the live characters of `start`: the characters any
@@ -505,7 +572,7 @@ impl<'a> Walker<'a> {
                 let mut done = 0u32;
                 for subtable in subtables.iter() {
                     let subtable = subtable?;
-                    for index in 0..ALPHABET_LEN {
+                    for index in 0..CODES_LEN {
                         if glyphs.live & (1 << index) == 0 || done & (1 << index) != 0 {
                             continue;
                         }
@@ -521,7 +588,7 @@ impl<'a> Walker<'a> {
                 for subtable in subtables.iter() {
                     let subtable = subtable?;
                     let coverage = subtable.coverage()?;
-                    for index in 0..ALPHABET_LEN {
+                    for index in 0..CODES_LEN {
                         if glyphs.live & (1 << index) == 0 || done & (1 << index) != 0 {
                             continue;
                         }
