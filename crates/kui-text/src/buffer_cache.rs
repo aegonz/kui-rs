@@ -383,7 +383,10 @@ impl ShapedText {
     /// sub-pixel tracking values stay exact until quad emission.
     pub(crate) fn from_buffer(buffer: &TextBuffer) -> Self {
         let letter_spacing = buffer.letter_spacing();
-        let mut glyph_runs = Vec::new();
+        // A shape lives as long as its cache entry, so its run list is made
+        // at its length: a list grown by `push` holds four runs from the
+        // first, 96 bytes spare for a one-line text.
+        let mut glyph_runs = Vec::with_capacity(buffer.buffer().layout_runs().count());
         let mut untracked_width: f32 = 0.0;
         let mut rtl = false;
 
@@ -631,6 +634,39 @@ impl ShapedText {
 mod tests {
     use super::*;
     use cosmic_text::FontSystem as CosmicFontSystem;
+
+    /// A shape's lists hold no spare room: its runs, one a line, and each
+    /// run's glyphs are made at their length, for one line and for several.
+    #[test]
+    fn a_shape_holds_its_runs_and_glyphs_at_their_length() {
+        let mut fonts = crate::library::tests::tuffy().font_system();
+        for (text, lines) in [
+            ("A123", 1),
+            ("one\ntwo", 2),
+            ("one\ntwo\nthree", 3),
+            ("a\nb\nc\nd\ne", 5),
+        ] {
+            let shaped = ShapedText::from_buffer(&TextBuffer::new(
+                &mut fonts,
+                text,
+                &TextStyle::default(),
+                None,
+            ));
+            assert_eq!(shaped.glyph_runs.len(), lines, "{text:?}: a run a line");
+            assert_eq!(
+                shaped.glyph_runs.capacity(),
+                lines,
+                "{text:?}: the run list holds no spare room"
+            );
+            for run in &shaped.glyph_runs {
+                assert_eq!(
+                    run.glyphs.capacity(),
+                    run.glyphs.len(),
+                    "{text:?}: a run's glyph list holds no spare room"
+                );
+            }
+        }
+    }
 
     /// A snapped glyph sits on its pen's nearest whole pixel with x bin 0,
     /// for pens left and right of the origin, at sizes whose ems are not
