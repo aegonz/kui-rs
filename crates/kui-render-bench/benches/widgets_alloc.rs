@@ -22,9 +22,10 @@
 //! menu open over a small page each frame: the highlight's Props and one
 //! row write (`kui_widgets::menu::ab::MenuHoverLoad`).
 //!
-//! `widgets/field_type_2k` types "x" or a Backspace in turn at the end of
-//! a focused field of 2,048 bytes, one keystroke a frame
-//! (`kui_widgets::ab::FieldTypeLoad`).
+//! `widgets/field_type_2k` types runs of 16 "x"s at the end of a focused
+//! field of 2,048 bytes and deletes them, one keystroke a frame, every text
+//! it makes already shaped; it warms past an undo history's bound before
+//! it counts (`kui_widgets::ab::FieldTypeLoad`).
 //!
 //! `widgets/owned_state_churn_100` replaces 100 rows, each a component with
 //! a state of its own, in every frame (`kui_widgets::ab::OwnedChurnLoad`).

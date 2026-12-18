@@ -1,13 +1,36 @@
 //! The frames of `kui-render-bench ab`'s and perfcheck's
-//! `widgets/field_type_2k` (design 2.1 §5.2): what a keystroke in a text
-//! field costs, the row an undo history is measured against. Not API.
+//! `widgets/field_type_2k` (design 2.1 §5.2): a keystroke in a focused text
+//! field, the row its undo history is measured against. Not API.
 //!
 //! A single-line field holds 2,048 bytes of words, with the focus and its
-//! caret at the end. Each frame is one keystroke, down and up: "x" typed,
-//! then a Backspace, in turn, so the text is 2,048 or 2,049 bytes and both
-//! texts stay shaped. Each frame asserts what it did, the positive control
-//! its row rests on: the text and the caret it left, and its visits. A
-//! frame that did less stops the run instead of reading as faster.
+//! caret at the end. Each frame is one keystroke, down and up: [`RUN`] "x"s
+//! typed, then as many Backspaces, and again, so the text is 2,048 to 2,064
+//! bytes. Typing in runs times the common keystroke, one that goes on with
+//! what the keystroke before it did (an undo history's join); a run's first
+//! keystroke, one frame in [`RUN`], opens a group.
+//!
+//! What a frame times: the key's dispatch to the focused field, the splice,
+//! the caret stops, the scroll, and the field's Paint and Props. Not
+//! shaping: the frames make [`RUN`] + 1 texts, all in the shape cache after
+//! the first run, so no frame shapes. A real keystroke makes a text the
+//! engine has not seen and shapes it (about 0.2 ms per kB of Latin text,
+//! design 2.1 §9.2), which allocates and would bury the history's budget;
+//! that cost is not in this row.
+//!
+//! [`FieldTypeLoad::new`] types [`WARM_CYCLES`] runs and their deletes
+//! before the row counts, twice the groups an undo history keeps, so a
+//! history is at its bound, dropping its oldest group in place, with its
+//! storage at its high-water mark (design 2.1 §5.1): the row's frames
+//! allocate nothing.
+//!
+//! The keystrokes go in as key events carrying their text, a plain field's
+//! path today. When plain fields take their text from the host's text
+//! system (design 2.1, T6b), typing comes as a text event instead, and this
+//! row must send that.
+//!
+//! Each frame asserts what it did, the positive control its row rests on:
+//! the text and the caret it left, its visits and its writes. A frame that
+//! did less stops the run instead of reading as faster.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,6 +57,16 @@ const WORDS: &str = "the quick brown fox jumps over the lazy dog ";
 const FRAME: Duration = Duration::from_micros(6_061);
 /// The most frames the mount may take to come to rest.
 const SETTLE: usize = 64;
+/// The keystrokes of a run: this many "x"s, then this many Backspaces.
+const RUN: usize = 16;
+/// The runs, each typed and then deleted (two undo groups), that
+/// [`FieldTypeLoad::new`] types before the row counts: 512 groups, twice
+/// the 256 an undo history keeps.
+const WARM_CYCLES: usize = 256;
+/// A keystroke frame's visits: Build, Measure, Place, Paint and Props.
+/// The field paints its text again and writes its props (the scroll);
+/// nothing builds, measures or places.
+const FRAME_LANES: [u64; 5] = [0, 0, 0, 1, 1];
 
 kui_core::state! {
     /// [`FieldTypeLoad`]'s page.
@@ -81,18 +114,22 @@ pub struct FieldTypeLoad {
     pending: Pending,
     now: Instant,
     st: StateId<FieldPage>,
-    /// The next keystroke types "x" (else it is a Backspace).
-    types: bool,
+    /// The "x"s typed past [`BYTES`], 0 to [`RUN`].
+    typed: usize,
+    /// The run is being deleted (else it is typed).
+    deleting: bool,
 }
 
 impl FieldTypeLoad {
     /// The field, its text shaped from `fonts`, focused with its caret at
-    /// the end, and come to rest.
+    /// the end, come to rest, and warmed: [`WARM_CYCLES`] runs typed and
+    /// deleted.
     ///
     /// # Panics
     ///
-    /// When the mount does not come to rest, or the field is not the
-    /// window's one focusable node.
+    /// When the mount does not come to rest, the field is not the window's
+    /// one focusable node, or a warm-up keystroke does other work than a
+    /// keystroke's.
     #[must_use]
     pub fn new(fonts: Arc<FontLibrary>) -> Self {
         let mut styles = DeclaredStyles::new();
@@ -125,7 +162,8 @@ impl FieldTypeLoad {
             pending: Pending::new(),
             now: Instant::now(),
             st,
-            types: true,
+            typed: 0,
+            deleting: false,
         };
         load.settle();
         let field = load.field();
@@ -138,7 +176,11 @@ impl FieldTypeLoad {
         );
         load.end();
         load.settle();
-        load.check(BYTES);
+        load.check();
+        for _ in 0..WARM_CYCLES * 2 * RUN {
+            let _ = load.frame();
+        }
+        assert_eq!(load.typed, 0, "whole runs");
         load
     }
 
@@ -166,22 +208,24 @@ impl FieldTypeLoad {
         page.field.text(&lease).to_owned()
     }
 
-    /// Assert the text is `len` bytes long, [`words`] then an "x" past
-    /// [`BYTES`], with the caret at its end. It reads the length, the last
-    /// two bytes and the caret, so a check allocates nothing and costs the
-    /// frame little; the tests compare the whole text.
-    fn check(&mut self, len: usize) {
+    /// Assert the text is [`words`] then the run's "x"s, with the caret at
+    /// its end. It reads the length, the words' last two bytes, the "x"s and
+    /// the caret, so a check allocates nothing and costs the frame little;
+    /// the tests compare the whole text.
+    fn check(&mut self) {
+        let len = BYTES + self.typed;
         let lease = self.phases.lease();
         let page = lease.state(self.st).expect("the page");
         let value = page.field.get(&lease);
         let text = value.text().as_bytes();
-        let tail = if len > BYTES { b"px" } else { b"mp" };
         let selection = value.selection();
         assert!(
             text.len() == len
-                && text.ends_with(tail)
+                && text.get(BYTES - 2..BYTES) == Some(b"mp".as_slice())
+                && text[BYTES..].iter().all(|&b| b == b'x')
                 && (selection.anchor, selection.head) == (len, len),
-            "{len} bytes ending {tail:?}, the caret at the end: {} bytes, {selection:?}",
+            "the words then {} \"x\", the caret at the end: {} bytes, {selection:?}",
+            self.typed,
             text.len()
         );
     }
@@ -251,44 +295,47 @@ impl FieldTypeLoad {
         }
     }
 
-    /// One timed frame: a keystroke, "x" or a Backspace in turn, then the
-    /// frame; checked.
+    /// One timed frame: a keystroke, the run's next "x" or Backspace, then
+    /// the frame; checked.
     ///
     /// # Panics
     ///
     /// When the frame did other work than the keystroke's.
     pub fn frame(&mut self) -> Visits {
-        let types = self.types;
-        self.types = !types;
-        if types {
-            self.press(Key::Character('x'), "x");
-        } else {
+        if self.deleting {
             self.press(Key::Named(NamedKey::Backspace), "");
+            self.typed -= 1;
+            self.deleting = self.typed > 0;
+        } else {
+            self.press(Key::Character('x'), "x");
+            self.typed += 1;
+            self.deleting = self.typed == RUN;
         }
         self.phases.dispatch(&mut self.pending, self.now);
         let v = self.run();
-        self.check(if types { BYTES + 1 } else { BYTES });
+        self.check();
         assert_eq!(
             lanes(v),
             FRAME_LANES,
             "a keystroke: the field's text and scroll, and nothing else"
         );
+        assert_eq!(
+            (self.delta.segments().len(), self.delta.rows().len()),
+            (1, 1),
+            "a keystroke writes the field's segment and its scroll row, and nothing else"
+        );
         v
     }
 }
-
-/// A keystroke frame's visits: Build, Measure, Place, Paint and Props.
-/// The field paints its text again and writes its props (the caret and
-/// the scroll); nothing builds, measures or places.
-const FRAME_LANES: [u64; 5] = [0, 0, 0, 1, 1];
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use kui_core::input::{Key, NamedKey};
+    use kui_core::phase::PAINT;
 
-    use super::{BYTES, FieldTypeLoad, lanes, words};
+    use super::{BYTES, FieldTypeLoad, RUN, WARM_CYCLES, words};
 
     /// The words end "mp" ([`FieldTypeLoad::check`] reads it), and are
     /// 2 KiB.
@@ -299,19 +346,22 @@ mod tests {
         assert!(words.ends_with("mp"), "{words}");
     }
 
-    /// Each keystroke types or deletes its byte, the whole text checked,
-    /// and visits the same lanes as the last two.
+    /// The keystrokes type a run of "x"s and then delete it, again and
+    /// again, the whole text checked after each.
     #[test]
-    fn a_keystroke_frame_types_and_deletes_in_turn() {
+    fn keystrokes_type_a_run_then_delete_it() {
         let mut load = FieldTypeLoad::new(Arc::new(kui_text::testing::plex_sans()));
-        let first = [lanes(load.frame()), lanes(load.frame())];
-        assert_eq!(load.text(), words());
-        for _ in 0..8 {
-            let typed = lanes(load.frame());
-            assert_eq!(load.text(), words() + "x");
-            let deleted = lanes(load.frame());
-            assert_eq!(load.text(), words());
-            assert_eq!([typed, deleted], first);
+        assert_eq!(load.text(), words(), "warmed by whole runs");
+        let warm = u64::try_from(WARM_CYCLES * 2 * RUN).expect("a count");
+        assert!(
+            load.phases.visits().lane(PAINT) >= warm,
+            "warmed: a Paint for each warm-up keystroke"
+        );
+        for _ in 0..2 {
+            for typed in (1..=RUN).chain((0..RUN).rev()) {
+                let _ = load.frame();
+                assert_eq!(load.text(), words() + &"x".repeat(typed));
+            }
         }
     }
 
@@ -324,6 +374,6 @@ mod tests {
         load.press(Key::Named(NamedKey::ArrowLeft), "");
         load.phases.dispatch(&mut load.pending, load.now);
         let _ = load.run();
-        load.check(BYTES);
+        load.check();
     }
 }

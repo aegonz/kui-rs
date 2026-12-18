@@ -31,9 +31,11 @@
 //! - `widgets/busy_bar_tick`: one busy bar on that page, a frame at each of
 //!   its wakes: one Paint and one Props, its two rows written.
 //! - `widgets/field_type_2k`: a focused single-line field of 2,048 bytes
-//!   of words, the caret at the end, each frame one keystroke, "x" or a
-//!   Backspace in turn: what a keystroke in a text field costs, the row a
-//!   field's undo history is measured against (design 2.1 §5.2).
+//!   of words, the caret at the end, each frame one keystroke: runs of 16
+//!   "x"s typed, then deleted. A keystroke's dispatch, edit, caret stops,
+//!   scroll, Paint and Props, with every text it makes already shaped (no
+//!   shaping: a new text's shape is not in this row). The row a field's
+//!   undo history is measured against (design 2.1 §5.2).
 //! - `widgets/icon_paint_1k`: a thousand icon widgets at 2x in five
 //!   sizes, bound to one cell; each frame it flips to another icon: one
 //!   Paint and one glyph written for each, and nothing else.

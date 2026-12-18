@@ -54,7 +54,6 @@
 // The timing check's `widgets/field_type_2k` frames (kui-render-bench).
 // Not API.
 #[cfg(any(test, feature = "testing"))]
-#[doc(hidden)]
 pub mod ab;
 mod undo;
 
