@@ -1125,3 +1125,156 @@ fn an_unmount_beside_ten_thousand_ranges_frame_bench() {
         total / MEAS
     );
 }
+
+kui_core::state! {
+    struct TwoRowsState {
+        /// The plot row Paint draws range 0 under.
+        paint_row: Local<u8>,
+        /// The node's row count: a change gives it a new block of rows.
+        rows: Local<u8>,
+    }
+}
+
+/// A chart with two plot rows: Props writes range 0 under row 0, and Paint
+/// draws it under the row its state names.
+struct TwoRows {
+    st: StateId<TwoRowsState>,
+    rows_set: u8,
+    revision: Revision,
+}
+
+impl Body for TwoRows {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let rows = *rd.local(&rd.state(self.st).rows);
+        if rows != self.rows_set {
+            let node = cx.node();
+            cx.set_rows(node, rows).expect("rows");
+            self.rows_set = rows;
+        }
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let state = rd.state(self.st);
+        let _ = *rd.local(&state.rows);
+        let plot = Plot {
+            row: usize::from(*rd.local(&state.paint_row)),
+            rect: PAINTED_RECT,
+        };
+        cx.series_line(plot, 0, Stroke::new(2.0), Paint::slot(1));
+    }
+
+    fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        let _ = *rd.local(&rd.state(self.st).rows);
+        let plot = PlotMap {
+            rect: PAINTED_RECT,
+            ..map()
+        };
+        cx.set_plot(0, &plot);
+        cx.set_plot(1, &plot);
+        cx.set_points(
+            0,
+            0,
+            &Points {
+                points: &[[0.0, 1.0], [1.0, 2.0]],
+                base: BASE,
+                revision: self.revision,
+            },
+        );
+    }
+}
+
+/// A [`TwoRows`] chart whose Paint starts under `paint_row`.
+fn two_rows(paint_row: u8) -> (Phases, StateId<TwoRowsState>) {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let st = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let st = lease.insert_state(|cx| TwoRowsState {
+            paint_row: cx.local(paint_row),
+            rows: cx.local(2),
+        });
+        lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(4)).segment(SegmentSpec {
+                    overlay: false,
+                    root: true,
+                }),
+                TwoRows {
+                    st,
+                    rows_set: 0,
+                    revision: Revision::next(),
+                },
+            )
+            .expect("mounted");
+        st
+    };
+    (phases, st)
+}
+
+/// The series runs a frame painted.
+fn series_runs(delta: &FrameDelta) -> usize {
+    delta
+        .segments()
+        .iter()
+        .flat_map(|segment| delta.runs_of(segment))
+        .filter(|run| run.kind == KindId::SeriesDraw)
+        .count()
+}
+
+/// Paint runs before Props in a frame, so after the node's rows are given
+/// a new block, Paint finds its range under a row of the old block. That
+/// breaks no rule: the node no longer has the row, and Props writes the
+/// range under the new one in the same frame.
+#[test]
+fn a_series_painted_after_new_rows_breaks_no_rule() {
+    let (mut phases, st) = two_rows(0);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    frame(&mut phases, true, &mut delta);
+    assert_eq!(series_runs(&delta), 1);
+    phases.lease().update(st, |s, m| s.rows.set(m, 3));
+    frame(&mut phases, false, &mut delta);
+    assert_eq!(phases.range_stats().misuse, 0);
+    assert_eq!(series_runs(&delta), 1, "the series still draws");
+    assert_eq!(delta.ranges().len(), 1, "written again under the new row");
+}
+
+/// One range draws under one plot row, whichever of Paint and Props made
+/// it.
+#[cfg(debug_assertions)]
+mod other_plot {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "breaks a series range rule: OtherPlot")]
+    fn painted_under_another_row_than_props_wrote() {
+        let (mut phases, st) = two_rows(0);
+        let mut delta = FrameDelta::with_capacity(CAP);
+        frame(&mut phases, true, &mut delta);
+        phases.lease().update(st, |s, m| s.paint_row.set(m, 1));
+        frame(&mut phases, false, &mut delta);
+    }
+
+    #[test]
+    #[should_panic(expected = "breaks a series range rule: OtherPlot")]
+    fn written_under_another_row_than_paint_drew() {
+        let (mut phases, _) = two_rows(1);
+        let mut delta = FrameDelta::with_capacity(CAP);
+        frame(&mut phases, true, &mut delta);
+    }
+}
+
+/// In a release build a series painted under another plot row than its
+/// range's is counted and draws nothing.
+#[cfg(not(debug_assertions))]
+#[test]
+fn a_series_painted_under_another_row_is_counted_and_draws_nothing() {
+    let (mut phases, st) = two_rows(0);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    frame(&mut phases, true, &mut delta);
+    phases.lease().update(st, |s, m| s.paint_row.set(m, 1));
+    frame(&mut phases, false, &mut delta);
+    assert_eq!(phases.range_stats().misuse, 1);
+    assert_eq!(series_runs(&delta), 0);
+}

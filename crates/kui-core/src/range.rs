@@ -632,20 +632,34 @@ impl RangeTable {
     /// The id of `owner`'s range `slot`, for a series Paint draws under
     /// the plot row `plot`: made now when Props has not made it yet (a
     /// chart's first frame paints before its Props), with no points, so it
-    /// draws nothing until [`Self::set_points`] writes it. `counted`: not a
-    /// test's re-check.
+    /// draws nothing until [`Self::set_points`] writes it. `own` is the
+    /// node's rows now. `None`, counted as [`Misuse::OtherPlot`], when the
+    /// range was made under another plot row the node still has: one range
+    /// draws under one plot row, whichever of Paint and Props made it. A
+    /// row the node no longer has (its rows were given a new block, and
+    /// Paint runs before Props writes the range again) breaks no rule.
+    /// `counted`: not a test's re-check, which counts nothing. A re-check
+    /// still makes the range when it is missing.
     pub(crate) fn paint_id(
         &mut self,
         owner: NodeId,
+        own: NodeRows,
         slot: u8,
         plot: PropId,
         counted: bool,
-    ) -> RangeId {
+    ) -> Option<RangeId> {
         if counted {
             self.stats.paint_lookups += 1;
         }
         if let Some(at) = self.find_entry(owner, slot) {
-            return self.entries.get(at).id;
+            let entry = self.entries.get(at);
+            if entry.plot != plot && own.iter().any(|id| id == entry.plot) {
+                if counted {
+                    self.misuse(owner, Misuse::OtherPlot);
+                }
+                return None;
+            }
+            return Some(entry.id);
         }
         let id = self.make_id();
         let at = self.entries.insert(Entry {
@@ -662,7 +676,7 @@ impl RangeTable {
         });
         self.heads_mut(owner).entries = at;
         self.occupied = true;
-        id
+        Some(id)
     }
 
     /// A range id never live before: a freed index at its next generation,

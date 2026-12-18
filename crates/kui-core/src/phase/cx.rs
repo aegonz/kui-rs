@@ -2468,8 +2468,10 @@ impl PaintCx<'_> {
     ///
     /// # Panics
     ///
-    /// In a debug build, when the node has no row `plot.row`. A release
-    /// build draws nothing and counts it ([`RangeStats::misuse`]).
+    /// In a debug build, when the node has no row `plot.row`, or when the
+    /// range `slot` was made under another plot row the node still has (by
+    /// Props or by an earlier Paint): one range draws under one plot row. A
+    /// release build draws nothing and counts it ([`RangeStats::misuse`]).
     pub fn series_line(&mut self, plot: Plot, slot: u8, stroke: Stroke, paint: Paint) {
         let Some((range, row, chunks)) = self.series_at(plot, slot) else {
             return;
@@ -2486,8 +2488,10 @@ impl PaintCx<'_> {
     ///
     /// # Panics
     ///
-    /// In a debug build, when the node has no row `plot.row`. A release
-    /// build draws nothing and counts it ([`RangeStats::misuse`]).
+    /// In a debug build, when the node has no row `plot.row`, or when the
+    /// range `slot` was made under another plot row the node still has (by
+    /// Props or by an earlier Paint): one range draws under one plot row. A
+    /// release build draws nothing and counts it ([`RangeStats::misuse`]).
     pub fn series_area(&mut self, plot: Plot, slot: u8, area: Area) {
         let Some((range, row, chunks)) = self.series_at(plot, slot) else {
             return;
@@ -2504,9 +2508,12 @@ impl PaintCx<'_> {
     /// 16)` for a box `w` device pixels wide (its first column is the
     /// floor of its left edge, so a fractional box reaches one column
     /// more), `w` at most [`SERIES_MAX_PX`]. `None` when the node has no
-    /// such row (counted) or the box is empty or not finite.
+    /// such row (counted), when the range was made under another plot row
+    /// the node still has (counted), or when the box is empty or not
+    /// finite.
     fn series_at(&mut self, plot: Plot, slot: u8) -> Option<(u32, RowIndex, u32)> {
-        let Some(id) = self.row(plot.row) else {
+        let own = self.own();
+        let Some(id) = own.get(plot.row) else {
             if !self.recheck {
                 self.ranges.misuse(self.node, Misuse::NoRow);
             }
@@ -2517,7 +2524,9 @@ impl PaintCx<'_> {
             return None;
         }
         let chunks = ((width.min(SERIES_MAX_PX) + 1.0) / 16.0).ceil() as u32;
-        let range = self.ranges.paint_id(self.node, slot, id, !self.recheck);
+        let range = self
+            .ranges
+            .paint_id(self.node, own, slot, id, !self.recheck)?;
         let row = RowIndex::new(id.index()).expect("row indices are below 2^24");
         Some((range.index(), row, chunks))
     }
