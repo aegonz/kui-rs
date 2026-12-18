@@ -17,7 +17,7 @@ use kui_core::phase::{
 use kui_core::remote::{Failure, HasReach, Reach, Remote, ReqId};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{
-    DeltaCapacity, FrameDelta, GlyphRec, LineRec, Paint32, QuadRec, Record, SlotRef,
+    DeltaCapacity, FrameDelta, GlyphRec, LineRec, Paint, Paint32, QuadRec, Record, SlotRef,
 };
 use kui_text::testing::{PLEX_SANS, PLEX_SANS_FAMILY, TEST_ICONS};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, SystemFonts, TextOverflow, TextStyle};
@@ -757,6 +757,22 @@ impl Window {
     /// Whether the spinner `node` draws its figure now.
     fn spins(&self, node: NodeId) -> bool {
         !self.records::<LineRec>(node).is_empty()
+    }
+
+    /// The alpha of the spinner `node`'s brightest spoke now: at full
+    /// strength, between 1 - 0.8 / 7 of the ink's own and all of it,
+    /// whatever the turn; 0 when it draws nothing.
+    fn brightest(&self, node: NodeId) -> u8 {
+        let alpha = |line: &LineRec| match line.color_paint() {
+            Some(Paint::Palette { alpha, .. }) => alpha,
+            Some(Paint::Literal(color)) => color.a,
+            None => 0,
+        };
+        self.records::<LineRec>(node)
+            .iter()
+            .map(alpha)
+            .max()
+            .unwrap_or(0)
     }
 
     /// The colour of `token` in the window's palette.
@@ -1599,6 +1615,67 @@ fn a_request_begun_again_under_the_number_of_the_press_is_not_the_press() {
         2,
         "and the request it started over the automatic one is its own"
     );
+}
+
+/// An app's edit of the remote while the press's request is pending (here
+/// a stale answer through a plain `edit`, which marks the cell and changes
+/// nothing) ends the press's hold, as `Pressed` says: the key stops looking
+/// blocked, a press runs the app's action again, and the spinner's delay is
+/// 300 ms again. The spinner the press showed at once does not blink: it
+/// is drawn at full strength in every frame through the change, within
+/// the first 300 ms and after it (at full strength the brightest spoke is
+/// at least 1 - 0.8 / 7 of the ink's alpha, whatever the turn; a figure
+/// fading in starts from nothing).
+#[test]
+fn an_apps_edit_ends_the_press_and_its_spinner_stays() {
+    // Two windows pressed alike; the app edits the first one's remote.
+    let [mut edited, mut held] = [(); 2].map(|()| {
+        let mut window = Window::loaded(Show::Spinner);
+        window.fail(Failure::TimedOut);
+        window
+    });
+    // Each window's own ids: a handle names its window's nodes only.
+    let [retry, key] = [&edited, &held].map(|window| {
+        let [retry] = window.of_kind(BUTTON)[..] else {
+            panic!("Retry");
+        };
+        retry
+    });
+    let spinner = edited.of_kind(SPINNER)[0];
+    let _ = edited.click(retry);
+    let _ = held.click(key);
+    let pressed = edited.now;
+    let full = edited.brightest(spinner);
+    assert!(full > 0, "in the press's frame");
+    // A count of margin for the alphas' rounding.
+    let at_full =
+        |window: &Window| (u32::from(window.brightest(spinner)) + 1) * 100 >= u32::from(full) * 88;
+    for window in [&mut edited, &mut held] {
+        let _ = window.frame(pressed + 100 * MS);
+    }
+    assert!(at_full(&edited));
+    assert_eq!(edited.look(retry), held.look(key));
+
+    let req = edited.remote().pending().expect("the press's request");
+    edited.write(|page, marks| {
+        page.items.edit(marks, |items| {
+            let stale = ReqId::new(req.get() - 1);
+            assert!(!items.finish(stale, Err(Failure::TimedOut)), "stale");
+        });
+    });
+    while edited.now < pressed + 700 * MS {
+        let _ = edited.next();
+        let _ = held.next();
+        let after = edited.now - pressed;
+        assert!(at_full(&edited), "{after:?} after the press");
+    }
+    assert_eq!(edited.remote().pending(), Some(req), "still pending");
+    assert_eq!(held.remote().pending(), Some(req));
+    assert_ne!(edited.look(retry), held.look(key), "the hold has ended");
+    let _ = held.click(key);
+    assert_eq!(held.reloads(), 1, "held: a press does nothing");
+    let _ = edited.click(retry);
+    assert_eq!(edited.reloads(), 2, "ended: a press runs the app's action");
 }
 
 /// A press whose action starts no request (the app's `try_start` refused

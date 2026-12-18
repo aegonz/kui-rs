@@ -68,13 +68,20 @@ pub(super) enum Pace {
 #[derive(Debug, Default)]
 pub(super) struct Wait {
     since: Option<FrameInstant>,
+    /// The shortest delay asked for since it began. A delay only shortens
+    /// while a wait lasts, so a figure once shown is never hidden or faded
+    /// again by a longer one: a Request's spinner, shown at once for a
+    /// press, keeps showing when an app's edit puts its delay back to
+    /// 300 ms.
+    after: Option<Duration>,
 }
 
 impl Wait {
     /// What to draw in this Paint, and the ask for the next one: `None`
     /// while the wait is off, or the figure has no `room` to draw in, which
     /// ask for no Paint (a resize paints it again), and for its first
-    /// `after`, which asks for one, at its end. A recheck changes nothing.
+    /// `after` (the shortest asked for since it began), which asks for one,
+    /// at its end. A recheck changes nothing.
     pub(super) fn show(
         &mut self,
         cx: &mut PaintCx<'_>,
@@ -88,6 +95,7 @@ impl Wait {
         if !active {
             if !recheck {
                 self.since = None;
+                self.after = None;
             }
             return None;
         }
@@ -96,8 +104,10 @@ impl Wait {
         }
         let now = cx.sample_time();
         let since = self.since.unwrap_or(now);
+        let after = self.after.map_or(after, |was| was.min(after));
         if !recheck {
             self.since = Some(since);
+            self.after = Some(after);
         }
         let waited = now - since;
         if waited < after {

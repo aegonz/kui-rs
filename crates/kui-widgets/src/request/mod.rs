@@ -232,7 +232,10 @@ kui_core::state! {
     /// count after its start, so a request begun again under the same
     /// number (an app's new `Call` on the cell numbers from 1 again) is not
     /// it. An edit of the cell by the app while the request is pending ends
-    /// the press's hold on it.
+    /// the press's hold on it: the key stops looking blocked, a press runs
+    /// the app's action again, and the spinner's delay is 300 ms again,
+    /// though the spinner the press showed stays (a wait's delay only
+    /// shortens while it lasts).
     struct Pressed {
         req: Local<Option<Started>>,
     }
