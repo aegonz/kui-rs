@@ -9,7 +9,8 @@
 //! a page of 1,024 rows, the worker for a batch of 256 keys, and fewer while
 //! a UI end waits. The lock is not fair (a writer that lets it go takes it
 //! straight back), so the UI thread's blocking calls ([`RowSlots::assign`],
-//! [`RowSlots::get`], [`RowTableTx::nudge`], the feed's drop) count
+//! [`RowSlots::get`], [`RowTableTx::nudge`], [`RowTableTx::update_ui`],
+//! the feed's drop) count
 //! themselves in before they lock; writers and the worker
 //! stand aside while any is counted, and a page or batch in hand looks
 //! every 64 rows or keys and lets the lock go if one is: the UI thread
@@ -255,7 +256,8 @@ pub enum RowError {
     /// needs (live to write or remove; handed out and not freed or freeing
     /// to show). Keys carry no generation: once a removed key is freed and
     /// handed out again, a call with the old key meets the new row and gets
-    /// no error (see [`RowTableTx`]).
+    /// no error (see [`RowTableTx`]; [`RowTableTx::update_ui`]'s check can
+    /// tell the rows apart and refuse it).
     Unknown,
     /// A bulk call ([`RowTableTx::upsert_all`], [`RowTableTx::remove_all`],
     /// [`RowWorker::free`]) skipped this many keys that were not in the
@@ -265,6 +267,10 @@ pub enum RowError {
     /// [`Self::Closed`] instead, with no count (`free` frees on after a
     /// close).
     Skipped(u32),
+    /// [`RowTableTx::update_ui`]'s check answered that the key's row is not
+    /// the one it meant (a reused key, or a field changed elsewhere):
+    /// nothing was written.
+    Refused,
 }
 
 impl std::fmt::Display for RowError {
@@ -277,6 +283,7 @@ impl std::fmt::Display for RowError {
             Self::Skipped(keys) => {
                 write!(f, "{keys} keys were not in the state this call needs")
             }
+            Self::Refused => f.write_str("the call's check refused the key's row"),
         }
     }
 }
@@ -933,6 +940,10 @@ struct Shared<R> {
     /// waiting (the unit tests' check of [`Part`]).
     #[cfg(all(test, not(loom)))]
     longest_waited: std::sync::atomic::AtomicUsize,
+    /// Every row or key the holds handled while a UI end was seen waiting,
+    /// summed (what one UI end waited for, read around its call).
+    #[cfg(all(test, not(loom)))]
+    rows_waited: std::sync::atomic::AtomicUsize,
     /// How many holds of a writer's page or the worker's batch ended (the
     /// unit tests time their moves by it).
     #[cfg(all(test, not(loom)))]
@@ -962,6 +973,33 @@ type Probed<'a, T> = tests::probe::Held<LockGuard<'a, T>>;
 
 /// The table's lock, held.
 type Locked<'a, R> = Probed<'a, Table<R>>;
+
+#[cfg(all(debug_assertions, not(loom)))]
+std::thread_local! {
+    /// [`RowTableTx::update_ui`]'s check runs on this thread, under a
+    /// table's lock: a debug build's blocking lock panics rather than take
+    /// a lock again (a deadlock, or on Apple targets an abort).
+    static IN_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`IN_CHECK`] set for a check's run, cleared as it ends or unwinds.
+#[cfg(all(debug_assertions, not(loom)))]
+struct InCheck;
+
+#[cfg(all(debug_assertions, not(loom)))]
+impl InCheck {
+    fn enter() -> Self {
+        IN_CHECK.set(true);
+        Self
+    }
+}
+
+#[cfg(all(debug_assertions, not(loom)))]
+impl Drop for InCheck {
+    fn drop(&mut self) {
+        IN_CHECK.set(false);
+    }
+}
 
 #[cfg(not(all(test, not(loom))))]
 #[inline]
@@ -1015,6 +1053,7 @@ impl Part {
             shared
                 .longest_waited
                 .fetch_max(self.waited, Ordering::Relaxed);
+            shared.rows_waited.fetch_add(self.waited, Ordering::Relaxed);
             shared.parts_ended.fetch_add(1, Ordering::Release);
         }
         #[cfg(not(all(test, not(loom))))]
@@ -1202,6 +1241,11 @@ impl<R> Shared<R> {
     }
 
     fn lock_now(&self) -> Locked<'_, R> {
+        #[cfg(all(debug_assertions, not(loom)))]
+        assert!(
+            !IN_CHECK.get(),
+            "a row table was called from update_ui's check, which runs under a table's lock"
+        );
         held(self.table.lock())
     }
 
@@ -1276,6 +1320,10 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
     /// If `capacity.max` is 0 or [`u32::MAX`], `capacity.hint` is past it,
     /// or `pool` is 0 or past 65,536.
     #[must_use]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "a field a line, and the unit tests' counters are a third of them"
+    )]
     pub fn new(changes: &Changes, capacity: Capacity, pool: u32) -> Self {
         assert!(
             capacity.max > 0 && capacity.max < NO_ROW && capacity.hint <= capacity.max,
@@ -1360,6 +1408,8 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             #[cfg(all(test, not(loom)))]
             longest_waited: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, not(loom)))]
+            rows_waited: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, not(loom)))]
             parts_ended: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, not(loom)))]
             past_aside: std::sync::atomic::AtomicUsize::new(0),
@@ -1422,7 +1472,8 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
 /// [`Self::upsert_all`]'s page tells the worker of the rows it changed
 /// before the panic as it unwinds (a page ends at its first shown row, so
 /// no shown row waits for a mark); the page's later pairs are not written
-/// either.
+/// either. [`Self::update_ui`]'s check runs under the lock too, before
+/// anything changes: a panic there writes nothing.
 pub struct RowTableTx<R> {
     shared: Arc<Shared<R>>,
 }
@@ -1813,6 +1864,63 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         let wake = table.waker(wake);
         drop(table);
         self.shared.after_write(false, wake);
+    }
+
+    /// Read `key`'s row, let `f` answer the row to write, and write it, in
+    /// one hold of the table's lock: a checked read-modify-write for the UI
+    /// thread's handlers, such as an edit's commit. `f` sees the row the
+    /// table holds, so a writer's change to another field since the
+    /// window's last drain is kept when `f` changes only its own field. `f`
+    /// answers `None` when the row is not the one it meant (a key reused
+    /// after a removal, see [`Self`], or a field changed elsewhere):
+    /// nothing is written. Returns the row before and the row the table
+    /// then holds, for an undo: the two are the same when `f` answered an
+    /// equal row, which writes and marks nothing (no undo to record).
+    /// Otherwise the write is [`Self::upsert`]'s: a shown key's slot is
+    /// dirty for the window's next drain, and the worker is told.
+    ///
+    /// Counted in as a UI end, as [`Self::nudge`] is: each call waits for at
+    /// most 64 rows or keys of the page or batch in hand, and at most 64
+    /// more from each writer (and the worker) that passed its check before
+    /// the count rose, not for a page nor a whole bulk call (rows, not
+    /// time: a holder preempted inside its hold adds its delay). The bound
+    /// is one call's: a loop of calls beside a paging writer pays it each
+    /// time. Writers and the worker stand aside while it waits, so a caller
+    /// on another thread in a loop would hold them back.
+    ///
+    /// `f` and `R`'s `==` run under the lock, so every writer waits for
+    /// them: `f` must not allocate, block, take another lock or call any
+    /// row table (this one's lock is held: a debug build panics, a release
+    /// build deadlocks, or on Apple targets aborts), and must not panic (a
+    /// panic in `f` writes nothing and leaves the table usable).
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::Closed`]; [`RowError::Unknown`] if `key` is not live
+    /// (`f` is not called); [`RowError::Refused`] if `f` answered `None`.
+    pub fn update_ui(&self, key: u32, f: impl FnOnce(&R) -> Option<R>) -> Result<(R, R), RowError> {
+        let mut table = self.shared.lock_ui();
+        if table.closed {
+            return Err(RowError::Closed);
+        }
+        let before = table
+            .entry(key)
+            .filter(|e| e.state == State::Live)
+            .map(|e| e.row)
+            .ok_or(RowError::Unknown)?;
+        let answer = {
+            #[cfg(all(debug_assertions, not(loom)))]
+            let _check = InCheck::enter();
+            f(&before)
+        };
+        let after = answer.ok_or(RowError::Refused)?;
+        let (ui_first, wake) = Self::write(&self.shared, &mut table, key, after);
+        // An equal answer left the stored row as it was.
+        let after = table.entry(key).map_or(after, |e| e.row);
+        let wake = table.waker(wake);
+        drop(table);
+        self.shared.after_write(ui_first, wake);
+        Ok((before, after))
     }
 
     /// The UI ends and the single-row writes counted in as waiting for the
@@ -2777,6 +2885,182 @@ mod tests {
         tx.upsert_all(&[(key, (7, 7))]).unwrap();
         assert_eq!(wakes.load(Ordering::Relaxed), 0);
         assert_eq!(take(&mut worker), []);
+    }
+
+    /// `update_ui` writes what its check answers and returns the rows
+    /// before and after: out of view the worker takes it and no window
+    /// wakes; shown, the slot's next drain has it and the window wakes once.
+    /// An equal answer marks nothing. A key that is not live, or a closed
+    /// table, never calls the check.
+    #[test]
+    fn update_ui_writes_the_row_its_check_answers() {
+        let (changes, wakes) = counted();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            mut worker,
+        } = table(&changes, 4, 2);
+        let key = tx.insert((1, 10)).unwrap();
+        take(&mut worker);
+        let bump = |&(a, b): &Row| Some((a, b + 1));
+        assert_eq!(tx.update_ui(key, bump), Ok(((1, 10), (1, 11))));
+        assert_eq!(wakes.load(Ordering::Relaxed), 0, "out of view: no wake");
+        assert_eq!(take(&mut worker), [(key, Some((1, 11)))]);
+        assert_eq!(assign(&mut slots, &[(1, key)]), [(1, (1, 11))]);
+        assert_eq!(tx.update_ui(key, bump), Ok(((1, 11), (1, 12))));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1, "shown: one wake");
+        assert_eq!(drain(&mut feed, Budget::UNLIMITED).0, [(1, (1, 12))]);
+        assert_eq!(take(&mut worker), [(key, Some((1, 12)))]);
+        changes.take(|_| {});
+        let answer = tx.update_ui(key, |&row| {
+            assert!(
+                tx.shared.table.try_lock().is_none(),
+                "the check runs under the lock"
+            );
+            Some(row)
+        });
+        assert_eq!(answer, Ok(((1, 12), (1, 12))));
+        assert!(!changes.is_changed(), "an equal answer marks nothing");
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(take(&mut worker), []);
+        let gone = tx.insert((2, 20)).unwrap();
+        tx.remove(gone).unwrap();
+        let mut checks = 0;
+        for missing in [3, NO_ROW, gone] {
+            let answer = tx.update_ui(missing, |&row| {
+                checks += 1;
+                Some(row)
+            });
+            assert_eq!(answer, Err(RowError::Unknown), "key {missing}");
+        }
+        drop(feed);
+        let answer = tx.update_ui(key, |&row| {
+            checks += 1;
+            Some(row)
+        });
+        assert_eq!(answer, Err(RowError::Closed));
+        assert_eq!(checks, 0, "no check runs for a refused key");
+        assert_eq!(tx.get(key), Some((1, 12)));
+    }
+
+    /// A key freed and handed out again meets the new row: the caller's
+    /// check, which tells the rows apart, refuses it, and nothing is
+    /// written or marked. The row it meant passes the same kind of check.
+    #[test]
+    fn a_reused_key_is_refused() {
+        let (changes, wakes) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut slots,
+            mut worker,
+        } = table(&changes, 1, 1);
+        let old = tx.insert((1, 10)).unwrap();
+        tx.remove(old).unwrap();
+        take(&mut worker);
+        worker.free(&[old]).unwrap();
+        let new = tx.insert((2, 20)).unwrap();
+        assert_eq!(new, old, "the freed key, handed out again");
+        assign(&mut slots, &[(0, new)]);
+        take(&mut worker);
+        let answer = tx.update_ui(old, |&(id, _)| (id == 1).then_some((1, 11)));
+        assert_eq!(answer, Err(RowError::Refused));
+        assert_eq!(tx.get(new), Some((2, 20)), "nothing written");
+        assert_eq!(wakes.load(Ordering::Relaxed), 0, "nothing marked");
+        assert_eq!(take(&mut worker), []);
+        let answer = tx.update_ui(new, |&(id, _)| (id == 2).then_some((2, 21)));
+        assert_eq!(answer, Ok(((2, 20), (2, 21))));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    }
+
+    /// A check that panics writes nothing and leaves the table usable: the
+    /// lock goes as it unwinds.
+    #[test]
+    fn a_panicking_check_writes_nothing() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut worker,
+            ..
+        } = table(&changes, 2, 1);
+        let key = tx.insert((1, 10)).unwrap();
+        take(&mut worker);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tx.update_ui(key, |_| panic!("a check that panics"))
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            tx.shared.ui_waiting.load(Ordering::Acquire),
+            0,
+            "counted out"
+        );
+        assert_eq!(tx.get(key), Some((1, 10)), "nothing written");
+        assert_eq!(take(&mut worker), []);
+        let answer = tx.update_ui(key, |&(a, _)| Some((a, 11)));
+        assert_eq!(answer, Ok(((1, 10), (1, 11))), "usable");
+    }
+
+    /// `update_ui` wakes a worker parked in its wait, out of view as in
+    /// view, and a check that panicked before leaves the worker's waiting
+    /// flag for the next call to take: the worker is still woken. The waits
+    /// run on a thread of their own, so a lost wake fails here (10 s).
+    #[test]
+    fn update_ui_wakes_a_waiting_worker() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut worker,
+            ..
+        } = table(&changes, 4, 1);
+        let key = tx.insert((1, 10)).unwrap();
+        take(&mut worker);
+        let waiter = |mut worker: RowWorker<Row>| {
+            let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let woke = worker.wait();
+                woke_tx.send(()).unwrap();
+                (woke, worker)
+            });
+            (thread, woke_rx)
+        };
+        let parked = |tx: &RowTableTx<Row>| {
+            while !tx.shared.lock_now().worker_waiting {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let (thread, woke) = waiter(worker);
+        parked(&tx);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tx.update_ui(key, |_| panic!("a check that panics"))
+        }));
+        assert!(panicked.is_err());
+        assert!(tx.shared.lock_now().worker_waiting, "the flag is left");
+        assert_eq!(
+            tx.update_ui(key, |&(a, _)| Some((a, 11))),
+            Ok(((1, 10), (1, 11)))
+        );
+        woke.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the worker is woken");
+        let (woke, mut worker) = thread.join().unwrap();
+        assert!(woke);
+        assert_eq!(take(&mut worker), [(key, Some((1, 11)))]);
+    }
+
+    /// A check that calls a row table, whose lock the call holds, panics in
+    /// a debug build instead of taking the lock again.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a row table was called from update_ui's check")]
+    fn a_check_that_calls_the_table_panics_in_a_debug_build() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx, feed: _feed, ..
+        } = table(&changes, 2, 1);
+        let key = tx.insert((1, 10)).unwrap();
+        let _ = tx.update_ui(key, |_| tx.get(key));
     }
 
     /// The drain visits the dirty slots only, lowest slot first, each with
@@ -4021,6 +4305,90 @@ mod tests {
         check(
             "nudge",
             pairs_past_a_paging_writer(|_, tx, _, _| tx.nudge()),
+        );
+    }
+
+    /// `update_ui` waits as a UI end, as `nudge` does: beside one writer
+    /// that pages without a break, about [`LOOK`] pairs pass while it
+    /// waits, not the rest of the page in hand (a single-row call's lock
+    /// would wait for that). Counted as
+    /// [`a_ui_call_beside_a_paging_writer_waits_a_part_or_two`] is; the
+    /// check refuses, so the call compares no row itself and every pair
+    /// counted is the writer's.
+    #[test]
+    fn update_ui_waits_as_a_ui_end() {
+        let (passed, rounds, _) = pairs_past_a_paging_writer(|_, tx, two, i| {
+            assert_eq!(tx.update_ui(two[i % 2], |_| None), Err(RowError::Refused));
+        });
+        let median = passed.get(passed.len() / 2).copied();
+        assert!(
+            passed.len() == 21 && median.is_some_and(|median| median <= 2 * LOOK),
+            "median {median:?} pairs of {} calls that met the writer, in {rounds} rounds: \
+             {passed:?}",
+            passed.len()
+        );
+    }
+
+    /// `update_ui` beside a writer that extends 16 pages of 1,024 rows,
+    /// removes them and frees them as the worker, back to back: of 10,000
+    /// calls that met a hold, at least 99.9 % waited for at most [`LOOK`]
+    /// rows or keys, summed over every hold that handled any while the
+    /// call was counted in. Counted, not timed. Each call is made once a
+    /// hold has ended since the last, so the writer is running, not
+    /// standing aside for the calls; a call that met no hold counts
+    /// nothing, and a lock that never counted the call in meets none (the
+    /// count of calls that met one is its control).
+    #[test]
+    fn update_ui_beside_an_extending_writer_waits_a_part() {
+        const KEYS: usize = 16 * PAGE;
+        const CALLS: usize = 10_000;
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut worker,
+            ..
+        } = table(&changes, KEYS as u32 + 1, 2);
+        let key = tx.insert((0, 0)).unwrap();
+        let shared = Arc::clone(&tx.shared);
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (tx, stop) = (tx.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let rows = vec![(1, 1); KEYS];
+                let mut keys = Vec::with_capacity(KEYS);
+                while !stop.load(Ordering::Relaxed) {
+                    keys.clear();
+                    tx.extend(&rows, &mut keys).unwrap();
+                    tx.remove_all(&keys).unwrap();
+                    worker.take(|_, _| {});
+                    worker.free(&keys).unwrap();
+                }
+            })
+        };
+        let (mut met, mut calls, mut over) = (0, 0, Vec::new());
+        while met < CALLS && calls < 10 * CALLS {
+            let ended = shared.parts_ended.load(Ordering::Acquire);
+            while shared.parts_ended.load(Ordering::Acquire) == ended && !writer.is_finished() {
+                std::hint::spin_loop();
+            }
+            shared.rows_waited.store(0, Ordering::Relaxed);
+            calls += 1;
+            tx.update_ui(key, |&(k, n)| Some((k, n + 1))).unwrap();
+            let waited = shared.rows_waited.load(Ordering::Relaxed);
+            if waited > 0 {
+                met += 1;
+                if waited > LOOK {
+                    over.push(waited);
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(
+            met == CALLS && over.len() <= CALLS / 1_000,
+            "{met} of {calls} calls met a hold; {} waited past {LOOK} rows: {over:?}",
+            over.len()
         );
     }
 
