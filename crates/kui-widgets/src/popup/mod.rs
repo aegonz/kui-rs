@@ -21,7 +21,7 @@ pub use kui_core::overlay::{
 use kui_core::phase::{Action, EventCx, Lease};
 use kui_types::Align;
 
-pub(crate) use host::{HostBody, HostProps, PanelBody};
+pub(crate) use host::{HostBody, HostProps, PanelBody, TabRule};
 pub use state::{Dismissed, PopupState};
 pub use surface::Popover;
 pub(crate) use surface::PopoverBody;
@@ -73,8 +73,8 @@ pub struct Popup<S, M, E = ()> {
     opaque: bool,
     /// Its panel takes presses: all but a tooltip.
     pressed: bool,
-    /// Tab closes it and steps on from its anchor: a menu.
-    tab_steps: bool,
+    /// What Tab does in it: steps on from its anchor in a menu.
+    tab: TabRule,
     /// What Enter does when the content leaves it: its default button's
     /// action.
     enter: Option<E>,
@@ -97,7 +97,7 @@ impl<S, M> Popup<S, M> {
             on_dismiss,
             opaque: false,
             pressed: true,
-            tab_steps: false,
+            tab: TabRule::Pass,
             enter: None,
             answers: false,
         }
@@ -119,7 +119,7 @@ impl<S, M> Popup<S, M> {
             .with(Dismiss::DEACTIVATE);
         let mut popup = Self::of(spec, on_dismiss);
         popup.opaque = true;
-        popup.tab_steps = true;
+        popup.tab = TabRule::Step;
         popup
     }
 
@@ -256,6 +256,20 @@ impl<S, M, E> Popup<S, M, E> {
         self
     }
 
+    /// Tab and Shift-Tab close it and step the focus nowhere: its
+    /// `on_dismiss` hears [`Reason::Key`] with the step in
+    /// [`Dismissed::tab`], and the focus goes back to its return target (or
+    /// else its anchor), for its owner to move on (a table's pick list
+    /// hands Tab back to the table, which opens the next cell). In place of
+    /// a menu's step on from its anchor. A Tab its content took, or one that
+    /// closed it some other way first (a pick), hands back no step; a
+    /// pop-up that took no focus hears no Tab.
+    #[must_use]
+    pub const fn tab_hands_back(mut self) -> Self {
+        self.tab = TabRule::HandBack;
+        self
+    }
+
     /// Where the focus goes when it opens, in place of its preset's. Read
     /// when it mounts: declared open again with another rule, it keeps the
     /// keys it mounted with until it closes.
@@ -310,7 +324,7 @@ impl<S, M, E> Popup<S, M, E> {
             on_dismiss: self.on_dismiss,
             opaque: self.opaque,
             pressed: self.pressed,
-            tab_steps: self.tab_steps,
+            tab: self.tab,
             enter,
             answers: self.answers,
         }
@@ -351,9 +365,9 @@ impl<S, M, E> Popup<S, M, E> {
         self.pressed
     }
 
-    /// Whether Tab closes it and steps on from its anchor.
-    pub(crate) const fn tab_steps(&self) -> bool {
-        self.tab_steps
+    /// What Tab does in it.
+    pub(crate) const fn tab(&self) -> TabRule {
+        self.tab
     }
 
     /// What Enter does when the content leaves it.

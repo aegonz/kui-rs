@@ -1,19 +1,23 @@
 //! Tab and the arrows among real controls: a `FocusScope` of buttons, a
 //! field in one, one inside a scroll, Full Keyboard Access off, a pop-up of
-//! buttons alone, the node a pop-up's content names for the focus, and a Tab
-//! order of a container's own.
+//! buttons alone, the node a pop-up's content names for the focus, a Tab
+//! order of a container's own, and a menu that hands its Tab back.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use kui_core::cells::{ByPtr, Local};
-use kui_core::input::{Input, Key, Modifiers, NamedKey, Pending, Stamp, Text};
+use kui_core::input::{
+    Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Stamp, Step, Text,
+};
 use kui_core::layout::{Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind};
-use kui_core::phase::{Action, ActionCx, Body, Config, MeasureCx, Phases, Rd, StateId, lane};
+use kui_core::phase::{
+    Action, ActionCx, Body, Config, EventCx, MeasureCx, Phases, Rd, StateId, lane,
+};
 use kui_records::{DeltaCapacity, FrameDelta};
-use kui_widgets::popup::Reason;
+use kui_widgets::popup::{Anchor, Reason};
 use kui_widgets::{
     AppRoot, Button, Component, Dismissed, FocusScope, Lay, Popup, PopupState, ScrollAxes,
     ScrollState, Spacer, Ui, Widget,
@@ -31,6 +35,7 @@ kui_core::state! {
     struct Page {
         open: Local<PopupState>,
         heard: Local<Option<Reason>>,
+        tab: Local<Option<Step>>,
         clicks: Local<u32>,
     }
 }
@@ -70,6 +75,47 @@ impl Widget for Field {
     }
 }
 
+/// A 40x20 box Tab stops at whose Tab closes the pop-up holding it as a
+/// pick ([`EventCx::dismiss`] with [`Reason::Chosen`]) and goes on, as a
+/// list row that picks on Tab would.
+#[derive(PartialEq)]
+struct Picker;
+
+struct PickerBody;
+
+impl Body for PickerBody {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.constraints().constrain(Size::new(40.0, 20.0))
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        if let Event::Key {
+            key: Key::Named(NamedKey::Tab),
+            pressed: true,
+            ..
+        } = *event
+        {
+            assert!(cx.dismiss(Reason::Chosen), "its menu is open");
+        }
+        Handled::No
+    }
+}
+
+impl Widget for Picker {
+    type Body = PickerBody;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            flags: NodeFlags::FOCUSABLE,
+            ..MountSpec::new(NodeKind::new(2))
+        }
+    }
+
+    fn make() -> PickerBody {
+        PickerBody
+    }
+}
+
 /// A key for the node named `name`.
 fn id(name: &str) -> u64 {
     name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
@@ -99,6 +145,9 @@ enum Middle {
     /// A column scope of three buttons, 200 x 150, atop 1,000 x 1,000 of
     /// content in a scroll of both axes shown 200 x 200.
     Scrolled,
+    /// A field and the menu at it, of a field and a [`Picker`]; `true`
+    /// hands its Tab back.
+    Menu(bool),
 }
 
 #[derive(PartialEq)]
@@ -118,6 +167,7 @@ fn clicked(cx: &mut ActionCx<'_>, st: StateId<Page>, (): (), (): ()) {
 fn dismissed(cx: &mut ActionCx<'_>, st: StateId<Page>, (): (), heard: Dismissed) {
     cx.update(st, |page, marks| {
         page.heard.set(marks, Some(heard.reason));
+        page.tab.set(marks, heard.tab);
         page.open.edit(marks, |open| {
             open.dismissed(heard.generation);
         });
@@ -204,6 +254,19 @@ impl Component for PageView {
                             });
                         });
                 }
+                Middle::Menu(hands_back) => {
+                    let anchor = self.field(ui, "anchor").expect("a mount");
+                    let menu = Popup::menu(Anchor::node(anchor), on_dismiss);
+                    let menu = if hands_back {
+                        menu.tab_hands_back()
+                    } else {
+                        menu
+                    };
+                    ui.popup(&open, menu).show(|ui| {
+                        self.field(ui, "one");
+                        self.named("pick", ui.add(Picker.key(id("pick"))));
+                    });
+                }
                 Middle::Sheet => {
                     ui.popup(&open, Popup::sheet(on_dismiss)).show(|ui| {
                         self.field(ui, "a");
@@ -239,6 +302,7 @@ impl Window {
             let st = lease.insert_state(|cx| Page {
                 open: cx.local(PopupState::new()),
                 heard: cx.local(None),
+                tab: cx.local(None),
                 clicks: cx.local(0),
             });
             (themes, st, lease.insert_state(ScrollState::new))
@@ -326,6 +390,24 @@ impl Window {
     fn heard(&mut self) -> Option<Reason> {
         let lease = self.phases.lease();
         *lease.state(self.st).unwrap().heard.get(&lease)
+    }
+
+    /// The Tab step the pop-up's owner heard last ([`Dismissed::tab`]).
+    fn tab(&mut self) -> Option<Step> {
+        let lease = self.phases.lease();
+        *lease.state(self.st).unwrap().tab.get(&lease)
+    }
+
+    fn is_open(&mut self) -> bool {
+        let lease = self.phases.lease();
+        lease.state(self.st).unwrap().open.get(&lease).is_open()
+    }
+
+    /// The focus on the node named `name`.
+    fn focus(&mut self, name: &str) {
+        let node = self.names.lock().unwrap()[name];
+        self.phases.lease().focus(Some(node));
+        self.settle();
     }
 }
 
@@ -532,4 +614,58 @@ fn a_scope_inside_a_scroll_moves_the_focus_not_the_scroll() {
     assert_eq!(w.key(Space), Some("one"));
     assert_eq!(w.clicks(), 1, "Space is the button's");
     assert_eq!(w.at(), [0.0, 0.0]);
+}
+
+/// A menu's Tab and Shift-Tab close it and step on from its anchor. One told
+/// to hand them back (`Popup::tab_hands_back`, design 1.6's test 36) closes
+/// with the step in its dismissal and steps nowhere: the focus goes back to
+/// its return target (here not its anchor), for its owner to move on. Its
+/// other closes hand back no step: Escape, and a Tab its content took to
+/// pick, which closed it first.
+#[test]
+fn tab_hands_back_does_not_step() {
+    for hands_back in [false, true] {
+        let mut w = Window::new(Middle::Menu(hands_back));
+        // Each step's return target is the node the menu's own step does
+        // not reach from the anchor.
+        let tabs = [
+            (Modifiers::NONE, Step::Next, "first", "last"),
+            (Modifiers::SHIFT, Step::Back, "last", "first"),
+        ];
+        for (modifiers, step, from, on) in tabs {
+            let say = format!("hands back {hands_back}, {step:?}");
+            w.focus(from);
+            w.open();
+            assert_eq!(w.focused(), Some("one"), "{say}: into the menu");
+            let (to, tab) = if hands_back {
+                (from, Some(step))
+            } else {
+                (on, None)
+            };
+            assert_eq!(w.key_with(NamedKey::Tab, modifiers), Some(to), "{say}");
+            assert!(!w.is_open(), "{say}: closed");
+            assert_eq!(w.heard(), Some(Reason::Key), "{say}");
+            assert_eq!(w.tab(), tab, "{say}");
+        }
+        w.focus("first");
+        w.open();
+        assert_eq!(w.key(NamedKey::Escape), Some("first"), "{hands_back}");
+        assert_eq!(w.heard(), Some(Reason::Cancel), "{hands_back}");
+        assert_eq!(w.tab(), None, "{hands_back}: an Escape hands back no step");
+        w.open();
+        w.focus("pick");
+        let picked = if hands_back { "first" } else { "last" };
+        assert_eq!(
+            w.key(NamedKey::Tab),
+            Some(picked),
+            "{hands_back}: a pick's Tab"
+        );
+        assert!(!w.is_open(), "{hands_back}: picked");
+        assert_eq!(w.heard(), Some(Reason::Chosen), "{hands_back}");
+        assert_eq!(
+            w.tab(),
+            None,
+            "{hands_back}: a pick's Tab hands back no step"
+        );
+    }
 }

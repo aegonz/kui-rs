@@ -1,6 +1,7 @@
 //! Whether a pop-up is open, and which opening it is.
 
 use kui_core::cells::Local;
+use kui_core::input::Step;
 use kui_core::overlay::Reason;
 use kui_core::phase::{Action, ActionCx, Lens, State, StateId};
 
@@ -116,7 +117,11 @@ impl PopupState {
     ///     lease.state(st).unwrap().filter.get(&*lease).generation()
     /// };
     /// let first = open(&mut lease);
-    /// let heard = |generation| Dismissed { reason: Reason::OutsidePress, generation };
+    /// let heard = |generation| Dismissed {
+    ///     reason: Reason::OutsidePress,
+    ///     generation,
+    ///     tab: None,
+    /// };
     /// lease.fire(&closed, heard(first));
     /// assert!(!lease.state(st).unwrap().filter.get(&lease).is_open());
     /// // A late dismissal of the first opening leaves the second open.
@@ -152,12 +157,18 @@ fn close<S: State>(
     });
 }
 
-/// A pop-up's dismissal, as its `on_dismiss` action gets it: why it closes
-/// and which opening it was ([`PopupState::dismissed`]).
+/// A pop-up's dismissal, as its `on_dismiss` action gets it: why it closes,
+/// which opening it was ([`PopupState::dismissed`]) and the Tab it hands
+/// back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dismissed {
     /// Why it closes.
     pub reason: Reason,
     /// The generation of the opening it closes.
     pub generation: u32,
+    /// The step of the Tab or Shift-Tab that closed it, for its owner to
+    /// take ([`crate::Popup::tab_hands_back`]); with it the reason is
+    /// [`Reason::Key`]. `None` for every other close, and for a menu's Tab,
+    /// which steps on itself.
+    pub tab: Option<Step>,
 }

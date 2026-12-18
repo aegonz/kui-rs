@@ -622,7 +622,11 @@ impl<C, S, M> Closing<C, S, M> {
         Self {
             click,
             on_dismiss,
-            dismissed: Dismissed { reason, generation },
+            dismissed: Dismissed {
+                reason,
+                generation,
+                tab: None,
+            },
             answers: true,
         }
     }
@@ -637,6 +641,7 @@ impl<S, M> Closing<(), S, M> {
             dismissed: Dismissed {
                 reason: Reason::Cancel,
                 generation,
+                tab: None,
             },
             answers: false,
         }
