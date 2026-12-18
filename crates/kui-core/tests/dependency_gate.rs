@@ -1312,7 +1312,8 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
     // The defaults but `persist`: no store and no session anywhere in the
     // tree, so an app that turns it off builds neither (the facade's
     // `tests/persist_link.rs` checks that nothing of either links, in the
-    // floor's `persist-off-link` step, which names the same features).
+    // floor's `persist-off-link` step, which reads the same features from
+    // the facade's manifest).
     let stores = ["kui-persist", "kui-session"];
     let defaults = tree(true, &[]);
     assert!(
@@ -1320,14 +1321,6 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
         "control: kui's default build (with `persist`) reaches kui-persist and kui-session"
     );
     let but_persist = facade_defaults_but_persist();
-    let step = format!("--features {but_persist} --test persist_link");
-    let floor_script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/v2-floor-check.sh");
-    let floor = std::fs::read_to_string(floor_script).expect("read the floor script");
-    assert!(
-        floor.contains(&step),
-        "the floor's persist-off-link step must run the facade's defaults but persist: `{step}`"
-    );
     for extra in [
         &["--no-default-features", "--features", but_persist.as_str()][..],
         &["--no-default-features"][..],
