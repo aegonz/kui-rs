@@ -23,7 +23,7 @@ use kui_core::phase::{
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta, QuadRec};
 use kui_table::{
-    Cell, Col, HoverBody, MAX_COLS, MAX_TOTALS, NavKeys, Picked, RowAct, RowAction, RowHit, RowInk,
+    Cell, Col, HoverBody, MAX_TOTALS, NavKeys, Picked, Resized, RowAct, RowAction, RowHit, RowInk,
     RowKey, Slot, SlotRowBody, Source, Table, TableBody, TableHeadBody, TableState, Tone, Totals,
     TotalsBody,
 };
@@ -60,6 +60,9 @@ kui_core::state! {
         picks: Local<Vec<Picked>>,
         hits: Local<Vec<RowHit>>,
         acts: Local<Vec<RowAct>>,
+        // How many times `on_resize` fired, and the last: a fixed cell,
+        // so firing allocates nothing.
+        resized: Local<(u32, Option<Resized>)>,
         // The columns the table pins (none: the screen shows no table).
         pin: Local<Option<u8>>,
         // Its empty text: a change rebinds it.
@@ -111,6 +114,15 @@ fn on_action(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), act: RowAct) {
     });
 }
 
+fn on_resize(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), resized: Resized) {
+    cx.update(st, |s, marks| {
+        s.resized.edit(marks, |(count, last)| {
+            *count += 1;
+            *last = Some(resized);
+        });
+    });
+}
+
 const fn col(id: u8, title: &'static str, chars: u8, priority: u8) -> Col {
     Col {
         id,
@@ -147,9 +159,10 @@ const KEY_W: f32 = 40.0;
 type Pick = Action<Shelf, (), Picked>;
 type Hit = Action<Shelf, (), RowHit>;
 type Act = Action<Shelf, (), RowAct>;
+type Rsz = Action<Shelf, (), Resized>;
 type Slots = SlotRowBody<Shelf, Item, Pick, Hit, Act>;
-type Head = TableHeadBody<Shelf>;
-type Body0 = TableBody<Shelf, Item, Pick, Hit, Act>;
+type Head = TableHeadBody<Shelf, (), Rsz>;
+type Body0 = TableBody<Shelf, Item, Pick, Hit, Act, (), (), Rsz>;
 type Hover = HoverBody<Shelf, Item>;
 type Sums = TotalsBody<Shelf>;
 
@@ -179,7 +192,8 @@ impl Component for Screen {
                 .pinned(pinned)
                 .on_pick(Action::new(self.st, (), on_pick))
                 .on_activate(Action::new(self.st, (), on_activate))
-                .on_action(Action::new(self.st, (), on_action)),
+                .on_action(Action::new(self.st, (), on_action))
+                .on_resize(Action::new(self.st, (), on_resize)),
         );
     }
 }
@@ -271,6 +285,7 @@ impl Win {
                 picks: cx.local(Vec::new()),
                 hits: cx.local(Vec::new()),
                 acts: cx.local(Vec::new()),
+                resized: cx.local((0, None)),
                 pin: cx.local(Some(pinned)),
                 empty: cx.local("Nothing"),
             });
@@ -653,28 +668,28 @@ impl Win {
             .contains(NodeFlags::SCROLLS_X)
     }
 
-    /// The width of its own the column at `place` has (`0` for none).
-    fn width(&mut self, place: usize) -> u16 {
+    /// The width of its own the column whose id is `id` has (`0` for
+    /// none). [`COLS`]' ids are their places.
+    fn width(&mut self, id: u8) -> u16 {
         let lease = self.phases.lease();
         lease
             .state(self.st)
             .expect("shelf")
             .table
-            .column_widths(&lease)[place]
+            .column_width(&lease, id)
+            .unwrap_or(0)
     }
 
-    /// The column at `place` `width` points wide, as a resize writes it.
-    fn set_width(&mut self, place: usize, width: u16) {
-        let mut widths: [u16; MAX_COLS] = {
-            let lease = self.phases.lease();
-            lease
-                .state(self.st)
-                .expect("shelf")
-                .table
-                .column_widths(&lease)
-        };
-        widths[place] = width;
-        self.update(|s, marks| s.table.set_column_widths(marks, widths));
+    /// The column whose id is `id` `width` points wide, as a resize writes
+    /// it.
+    fn set_width(&mut self, id: u8, width: u16) {
+        self.update(|s, marks| s.table.set_column_width(marks, id, Some(width)));
+    }
+
+    /// How many times `on_resize` fired, and the last.
+    fn resized(&mut self) -> (u32, Option<Resized>) {
+        let lease = self.phases.lease();
+        *lease.state(self.st).expect("shelf").resized.get(&lease)
     }
 }
 
@@ -1426,6 +1441,53 @@ fn a_scrolled_drag_follows_the_pointer() {
     }
 }
 
+/// Both heads of a split table fire `on_resize` once, at a drag's up:
+/// the scrolled head for its columns, the pinned head for the pinned one,
+/// each with the column's id and the width it has then.
+///
+/// Breaks if a head of a split table skips the action.
+#[test]
+fn a_pinned_tables_drags_fire_on_resize() {
+    let mut win = Win::split();
+    let (pinned, head) = win.heads();
+    let head = head.expect("the scrolled head");
+    let y = 0.5 * ROW_H;
+    let [x0, x1] = win.head_box(head, 3).expect("column 3");
+    let edge = win.origin(head)[0] + x1;
+    win.move_to(Point::new(edge, y));
+    win.down(Point::new(edge, y));
+    win.move_to(Point::new(edge + 8.0, y));
+    win.frame();
+    assert_eq!(win.resized().0, 0, "a move fires nothing");
+    win.up(Point::new(edge + 8.0, y));
+    win.frame();
+    let width = (x1 - x0).ceil() as u16 + 8;
+    assert_eq!(win.width(3), width, "control: the drag wrote it");
+    let fired = Resized {
+        col: 3,
+        width: Some(width),
+    };
+    assert_eq!(win.resized(), (1, Some(fired)), "the scrolled head");
+    // The pinned column, narrower: the table stays split. The press is a
+    // point inside its edge, left of the sideways port, which starts there.
+    let [p0, p1] = win.head_box(pinned, 0).expect("column 0");
+    let edge = win.origin(pinned)[0] + p1 - 1.0;
+    win.move_to(Point::new(edge, y));
+    win.down(Point::new(edge, y));
+    win.move_to(Point::new(edge - 4.0, y));
+    win.frame();
+    win.up(Point::new(edge - 4.0, y));
+    win.frame();
+    assert!(win.is_split(), "still split");
+    let width = (p1 - p0).ceil() as u16 - 4;
+    assert_eq!(win.width(0), width, "control: the drag wrote it");
+    let fired = Resized {
+        col: 0,
+        width: Some(width),
+    };
+    assert_eq!(win.resized(), (2, Some(fired)), "the pinned head");
+}
+
 /// A table unmounted while a resize drag holds its shape drops the hold
 /// when it mounts again (no Up or Cancel reaches a head that is gone): it
 /// splits and goes back to whole across the edge.
@@ -1569,6 +1631,51 @@ fn a_pinned_drag_allocates_nothing_once_warm() {
         "control: it laid out"
     );
     assert_eq!(counted.allocs, 0, "a pinned drag allocates nothing");
+}
+
+/// Once warm, a resize drag on a split table whose up fires `on_resize`
+/// allocates nothing: its press, moves, frames and the up.
+///
+/// Breaks if the up's word allocates.
+#[test]
+fn a_pinned_drag_that_fires_on_resize_allocates_nothing() {
+    let mut win = Win::split();
+    let (_, head) = win.heads();
+    let head = head.expect("the scrolled head");
+    let edge = win.origin(head)[0] + win.head_box(head, 3).expect("column 3")[1];
+    let y = 0.5 * ROW_H;
+    // In by 12 points and back out (column 3 ends near the port's right
+    // edge): each drag changes the width, so each up fires.
+    let drags = |win: &mut Win| {
+        for (from, dx) in [(edge, -12.0), (edge - 12.0, 12.0)] {
+            win.move_to(Point::new(from, y));
+            win.down(Point::new(from, y));
+            for k in [0.25, 0.5, 1.0] {
+                win.move_to(Point::new(from + k * dx, y));
+                win.frame();
+            }
+            win.up(Point::new(from + dx, y));
+            win.frame();
+        }
+    };
+    drags(&mut win);
+    drags(&mut win);
+    let start = Snapshot::now();
+    let planted = black_box(Box::new(42_u64));
+    let control = Snapshot::now().since(start).region(0);
+    drop(planted);
+    assert_eq!(control.allocs, 1, "the control counts its allocation");
+
+    let (fired, _) = win.resized();
+    let start = Snapshot::now();
+    drags(&mut win);
+    let counted = Snapshot::now().since(start).region(0);
+    assert_eq!(win.resized().0, fired + 2, "control: each up fired");
+    assert_eq!(
+        counted.allocs, 0,
+        "a pinned drag and its word allocate nothing: {} bytes",
+        counted.alloc_bytes
+    );
 }
 
 /// The price of a crossing pair, whole to split and back: the allocations

@@ -605,9 +605,8 @@ fn a_column_resize_repaints_the_totals() {
     let [Some(before), ..] = win.boxes(1) else {
         panic!("column 1 is shown");
     };
-    let mut widths = [0_u16; kui_table::MAX_COLS];
-    widths[0] = 120;
-    assert!(win.update(|s, marks| s.table.set_column_widths(marks, widths)));
+    let first = COLS[0].id;
+    assert!(win.update(|s, marks| s.table.set_column_width(marks, first, Some(120))));
     win.frame();
     assert!(
         painted_in(&win.delta, win.totals_node()),

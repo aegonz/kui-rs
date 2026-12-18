@@ -22,7 +22,7 @@ use kui_data::{MAX_TOTALS, PubMsg, Publication, SortSpec};
 use crate::fed::FedSource;
 use crate::panes::HScroll;
 use crate::select::{KeySet, Selection};
-use crate::tracks::MAX_COLS;
+use crate::tracks::COL_IDS;
 
 /// The app's id for a row: a record, a list entry, an inventory item.
 ///
@@ -295,6 +295,17 @@ pub struct Picked {
     pub cursor: Cursor,
     /// Whether the selection came from pointer or keyboard input.
     pub by: By,
+}
+
+/// Argument delivered to [`crate::Table::on_resize`] when a resize drag on
+/// the head ends with a column at a width other than the one it began with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resized {
+    /// The column's [`Col::id`].
+    pub col: u8,
+    /// Its width now, in points, as [`TableState::column_width`] gives it:
+    /// `None` for the column's own ([`Col::chars`]).
+    pub width: Option<u16>,
 }
 
 /// Descriptor for one trailing in-row action key mounted via
@@ -1144,10 +1155,12 @@ kui_core::state! {
         // publication's, or what the app wrote. The head draws its mark
         // from it.
         sort_cell: Local<SortSpec>,
-        // Each column's width in points by its place in the table's
-        // columns, `0` for its own (`Col::chars`): the head's resize drag
-        // writes it, and every Measure that lays out the columns reads it.
-        widths: Local<[u16; MAX_COLS]>,
+        // Each column's width in points by its `Col::id`, `0` for its own
+        // (`Col::chars`): the head's resize drag and the app write it, and
+        // every Measure that lays out the columns reads it, one entry a
+        // column, through the id it already holds. Kept while the state
+        // lives, whatever columns the table shows.
+        widths: Local<[u16; COL_IDS]>,
         // The sums the totals row shows: a fed table's newest
         // publication's, or what the app wrote. Only the totals row's
         // Paint reads it.
@@ -1222,7 +1235,7 @@ impl TableState {
             owed: cx.local(0),
             revealed_at: cx.local(0),
             sort_cell: cx.local(SortSpec::KEYS),
-            widths: cx.local([0; MAX_COLS]),
+            widths: cx.local([0; COL_IDS]),
             totals_cell: cx.local([0; MAX_TOTALS]),
             hscroll: HScroll::new(cx),
             dragging: cx.local(false),
@@ -2480,24 +2493,72 @@ impl TableState {
         self.dragging.set(marks, on);
     }
 
-    /// Each column's width in points, by its place in the table's columns
-    /// (not by [`Col::id`]: widths saved for one set of columns land by
-    /// place on another), outside the phases: `0` for a column the user has
-    /// not resized, which takes its own width ([`Col::chars`]). Keep it with
-    /// the app's settings to give it back with [`Self::set_column_widths`];
-    /// nothing tells the app when a resize drag ends, so read it when the
-    /// app saves its settings.
+    /// The width in points of the column whose [`Col::id`] is `id`, outside
+    /// the phases: `None` while it takes its own ([`Col::chars`]), as one
+    /// the user has not resized does.
+    ///
+    /// A width belongs to the column's id, not to its place: it follows the
+    /// column when the app reorders its columns, and it is kept while this
+    /// state lives, also while the table shows no column with that id (one
+    /// that leaves and comes back shows at it again) and while no table is
+    /// mounted over the state. Columns that share an id share their width.
     #[must_use]
-    pub fn column_widths(&self, lease: &Lease<'_>) -> [u16; MAX_COLS] {
-        *self.widths.get(lease)
+    pub fn column_width(&self, lease: &Lease<'_>, id: u8) -> Option<u16> {
+        match self.widths.get(lease)[usize::from(id)] {
+            0 => None,
+            width => Some(width),
+        }
     }
 
-    /// Set each column's width in points, by its place, as
-    /// [`Self::column_widths`] gives them: the head and every realized slot
-    /// lay out their columns again, once. A width under the head's least
-    /// is laid out at that least. Returns whether any changed.
-    pub fn set_column_widths(&mut self, marks: &mut Marks, widths: [u16; MAX_COLS]) -> bool {
-        self.widths.set(marks, widths)
+    /// Set the width in points of the column whose [`Col::id`] is `id`, or
+    /// give it back its own with `None` (`Some(0)` is the same as `None`).
+    /// The head and every realized slot lay out their columns again, once,
+    /// in the next frame; a width under the head's least is kept as set and
+    /// laid out at that least. It fires no [`crate::Table::on_resize`]: the
+    /// app made the write. Returns whether the width changed.
+    pub fn set_column_width(&mut self, marks: &mut Marks, id: u8, width: Option<u16>) -> bool {
+        let width = width.unwrap_or(0);
+        self.widths.edit_if(marks, |widths| {
+            let at = &mut widths[usize::from(id)];
+            let changed = *at != width;
+            *at = width;
+            (changed, changed)
+        })
+    }
+
+    /// Every column id with a width of its own, and that width in points,
+    /// ids ascending, outside the phases: what an app keeps with its
+    /// settings to give back with [`Self::set_column_widths`]. Ids the
+    /// table does not show now are among them ([`Self::column_width`]).
+    /// Borrows the state and allocates nothing.
+    pub fn column_widths<'a>(
+        &'a self,
+        lease: &Lease<'_>,
+    ) -> impl Iterator<Item = (u8, u16)> + use<'a> {
+        let widths: &'a [u16; COL_IDS] = self.widths.get(lease);
+        (0..=u8::MAX)
+            .zip(widths.iter())
+            .filter(|&(_, &width)| width != 0)
+            .map(|(id, &width)| (id, width))
+    }
+
+    /// Replace every column's width with `widths`, `(id, points)` pairs as
+    /// [`Self::column_widths`] gives them: afterwards exactly the ids named
+    /// have widths of their own (a pair whose width is `0` names the
+    /// column's own; of two pairs for one id, the later wins), and every
+    /// other id takes its own again. One write: the head and every realized
+    /// slot lay out their columns again, once. It fires no
+    /// [`crate::Table::on_resize`]. Returns whether any width changed.
+    pub fn set_column_widths(
+        &mut self,
+        marks: &mut Marks,
+        widths: impl IntoIterator<Item = (u8, u16)>,
+    ) -> bool {
+        let mut next = [0_u16; COL_IDS];
+        for (id, width) in widths {
+            next[usize::from(id)] = width;
+        }
+        self.widths.set(marks, next)
     }
 
     /// Make this a multi-select table ([`Selection::Multi`]) that can select
@@ -2699,19 +2760,9 @@ impl TableState {
         &self.sort_cell
     }
 
-    /// The columns' widths by place, `0` for a column's own.
-    pub(crate) const fn widths_local(&self) -> &Local<[u16; MAX_COLS]> {
+    /// The columns' widths by [`Col::id`], `0` for a column's own.
+    pub(crate) const fn widths_local(&self) -> &Local<[u16; COL_IDS]> {
         &self.widths
-    }
-
-    /// Set the width of the column at `place` (the head's resize drag);
-    /// marks the layouts only when it changed.
-    pub(crate) fn set_column_width(&mut self, marks: &mut Marks, place: usize, width: u16) {
-        self.widths.edit_if(marks, |widths| {
-            let changed = widths[place] != width;
-            widths[place] = width;
-            ((), changed)
-        });
     }
 
     pub(crate) fn slots_slice(&self) -> &[Local<Slot>] {

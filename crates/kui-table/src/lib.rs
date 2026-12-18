@@ -87,8 +87,9 @@ pub use kui_widgets::list::{ListPos, Window};
 pub use select::{Selected, Selection};
 pub use state::{
     By, Cell, CellFn, Col, Cursor, InkFn, Level, MAX_SLOTS, NO_KEY, Nav, NavKeys, NavOutcome,
-    Picked, Pivot, PivotSide, RowAct, RowAction, RowHit, RowInk, RowKey, RowsChange, Shown, Slot,
-    SlotLook, Source, TABLE_WINDOW, TableAction, TableState, TextsFn, Totals, TotalsFn,
+    Picked, Pivot, PivotSide, Resized, RowAct, RowAction, RowHit, RowInk, RowKey, RowsChange,
+    Shown, Slot, SlotLook, Source, TABLE_WINDOW, TableAction, TableState, TextsFn, Totals,
+    TotalsFn,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use table::{HoverBody, SelectionBody};

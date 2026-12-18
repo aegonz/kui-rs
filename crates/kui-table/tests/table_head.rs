@@ -173,6 +173,8 @@ struct Win {
     delta: FrameDelta,
     st: StateId<Shelf>,
     now: Instant,
+    /// The table's columns: the helpers name widths by place in them.
+    cols: &'static [Col],
 }
 
 impl Win {
@@ -260,6 +262,7 @@ impl Win {
             delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
             st,
             now: Instant::now(),
+            cols,
         };
         win.frame();
         // Counted, not timed: a stopped run still lands it (60 s of waits).
@@ -425,13 +428,16 @@ impl Win {
         });
     }
 
-    fn widths(&mut self) -> [u16; 32] {
+    /// Each column's width of its own (`0` for none), by its place in the
+    /// table's columns: the state keeps them by [`Col::id`].
+    fn widths(&mut self) -> [u16; MAX_COLS] {
         let lease = self.phases.lease();
-        lease
-            .state(self.st)
-            .expect("shelf")
-            .table
-            .column_widths(&lease)
+        let table = &lease.state(self.st).expect("shelf").table;
+        let mut widths = [0; MAX_COLS];
+        for (width, col) in widths.iter_mut().zip(self.cols) {
+            *width = table.column_width(&lease, col.id).unwrap_or(0);
+        }
+        widths
     }
 
     /// The glyphs the head's segment drew in the last frame.
@@ -480,11 +486,14 @@ impl Win {
         self.phases.text().expect("text engine").shape_invocations()
     }
 
-    /// Set every column's width at once.
+    /// Set every column's width at once, by its place in the table's
+    /// columns.
     fn set_widths(&mut self, widths: [u16; MAX_COLS]) {
+        let cols = self.cols;
         let mut lease = self.phases.lease();
         lease.update(self.st, |s, marks| {
-            s.table.set_column_widths(marks, widths);
+            let by_id = cols.iter().zip(widths).map(|(col, width)| (col.id, width));
+            s.table.set_column_widths(marks, by_id);
         });
     }
 }
@@ -706,12 +715,10 @@ fn tiers_count_each_columns_own_width() {
             .active_cols_mask()
     };
     assert_eq!(shown(&w), 0b111, "control: all three fit");
-    let mut wide = [0; 32];
-    wide[0] = 200;
     {
         let mut lease = w.phases.lease();
         lease.update(w.st, |s, marks| {
-            s.table.set_column_widths(marks, wide);
+            s.table.set_column_widths(marks, [(COLS[0].id, 200)]);
         });
     }
     // In the frame that sets the widths.
@@ -720,7 +727,7 @@ fn tiers_count_each_columns_own_width() {
     {
         let mut lease = w.phases.lease();
         lease.update(w.st, |s, marks| {
-            s.table.set_column_widths(marks, [0; 32]);
+            s.table.set_column_widths(marks, [(COLS[0].id, 0)]);
         });
     }
     w.frame();
@@ -734,12 +741,10 @@ fn a_set_width_under_the_least_lays_out_at_the_least() {
     let mut w = Win::new(false, true, 600);
     let [x0, x1] = w.col_box(0);
     assert!((x1 - x0 - 24.0).abs() > 1.0, "control: {x0} {x1}");
-    let mut narrow = [0; 32];
-    narrow[0] = 5;
     {
         let mut lease = w.phases.lease();
         lease.update(w.st, |s, marks| {
-            s.table.set_column_widths(marks, narrow);
+            s.table.set_column_widths(marks, [(COLS[0].id, 5)]);
         });
     }
     w.frame();

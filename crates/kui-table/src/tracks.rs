@@ -11,9 +11,14 @@ use kui_widgets::feel::ScrollMetrics;
 use crate::state::{Col, RowAction};
 
 /// The most columns a table has: rows lay them out inline, with no heap
-/// allocation, and [`crate::TableState::column_widths`] holds one width per
-/// place up to it.
+/// allocation.
 pub const MAX_COLS: usize = 32;
+
+/// One width for each possible [`Col::id`] (a `u8`): the table's state
+/// keeps each column's width by its id ([`crate::TableState::column_width`]),
+/// and a Measure reads it through the id of the column it lays out, a
+/// dense read with no search and no bounds check.
+pub(crate) const COL_IDS: usize = 1 << u8::BITS;
 
 /// Maximum [`Col::chars`]: a track is sized from that many figure zeros,
 /// and a formatted figure holds at most [`MAX_NUM_BYTES`] bytes.
@@ -30,14 +35,21 @@ pub(crate) const MAX_ACTIONS: usize = 8;
 pub(crate) const CELL_PAD_X: f32 = 6.0;
 
 /// The least width, in points, a column is laid out at when it has one of
-/// its own ([`crate::TableState::set_column_widths`], or the head's resize
+/// its own ([`crate::TableState::set_column_width`], or the head's resize
 /// drag): its pads and a figure or a sort mark between them.
 pub(crate) const MIN_COL_W: f32 = 2.0 * CELL_PAD_X + 12.0;
 
 /// A column's room inside its pads: its own width's, when it has one
-/// (`width`, in points, `0` for none), else its `chars` figure zeros' or
-/// its overflow mark's, the wider. Also returns that natural room.
-fn col_room(cx: &mut MeasureCx<'_>, col: &Col, width: u16, figures: StyleId) -> (f32, f32) {
+/// (`widths` by [`Col::id`], in points, `0` for none), else its `chars`
+/// figure zeros' or its overflow mark's, the wider. Also returns that
+/// natural room. The one place a Measure reads a column's width.
+fn col_room(
+    cx: &mut MeasureCx<'_>,
+    col: &Col,
+    widths: &[u16; COL_IDS],
+    figures: StyleId,
+) -> (f32, f32) {
+    let width = widths[usize::from(col.id)];
     let natural = if col.chars == 0 {
         0.0
     } else {
@@ -156,7 +168,7 @@ pub(crate) fn port_width(room: f32, pinned_x1: f32) -> f32 {
 pub(crate) fn pinned_fit(
     cx: &mut MeasureCx<'_>,
     cols: &[Col],
-    widths: &[u16; MAX_COLS],
+    widths: &[u16; COL_IDS],
     actions: &[RowAction],
     figures: StyleId,
     text: StyleId,
@@ -169,7 +181,7 @@ pub(crate) fn pinned_fit(
         total: rail,
     };
     for (idx, col) in cols.iter().enumerate() {
-        let (inner, _) = col_room(cx, col, widths[idx], figures);
+        let (inner, _) = col_room(cx, col, widths, figures);
         let outer = inner + 2.0 * CELL_PAD_X;
         if idx == 0 {
             fit.pinned = outer;
@@ -502,7 +514,7 @@ fn measure_action_widths(
 pub(crate) fn select_col_mask(
     cx: &mut MeasureCx<'_>,
     cols: &[Col],
-    widths: &[u16; MAX_COLS],
+    widths: &[u16; COL_IDS],
     actions: &[RowAction],
     figures: StyleId,
     text: StyleId,
@@ -523,7 +535,7 @@ pub(crate) fn select_col_mask(
     let mut col_w = [0.0_f32; MAX_COLS];
     let mut total = rail_w;
     for (idx, col) in cols.iter().enumerate() {
-        let (inner, _) = col_room(cx, col, widths[idx], figures);
+        let (inner, _) = col_room(cx, col, widths, figures);
         let outer = inner + 2.0 * CELL_PAD_X;
         col_w[idx] = outer;
         total += outer;
@@ -559,7 +571,7 @@ pub(crate) fn select_col_mask(
 
 /// Compute fixed column tracks for active columns in `col_mask` and trailing
 /// `actions` in `Measure`, pre-shaping each track's overflow mark. A column
-/// with a width of its own in `widths` (by its place in `cols`) takes it,
+/// with a width of its own in `widths` (by its [`Col::id`]) takes it,
 /// at least [`MIN_COL_W`]; one narrower than its own figures draws an
 /// overflow mark cut to fit.
 ///
@@ -590,7 +602,7 @@ pub(crate) fn compute_tracks_masked(
     cx: &mut MeasureCx<'_>,
     cols: &[Col],
     col_mask: u32,
-    widths: &[u16; MAX_COLS],
+    widths: &[u16; COL_IDS],
     actions: &[RowAction],
     figures: StyleId,
     text: StyleId,
@@ -616,7 +628,7 @@ pub(crate) fn compute_tracks_masked(
         {
             continue;
         }
-        let (inner_w, natural) = col_room(cx, col, widths[idx], figures);
+        let (inner_w, natural) = col_room(cx, col, widths, figures);
         let mark_chars = if inner_w < natural {
             fit_mark(cx, col.chars, inner_w, figures)
         } else {
