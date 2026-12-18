@@ -873,18 +873,53 @@ fn a_huge_plot_box_records_a_bounded_count() {
     assert_eq!(phases.range_stats().misuse, 0);
 }
 
-/// A window with no chart never looks a range up when it paints.
+/// A node that paints a quad and a line, in a segment of its own.
+struct Filled;
+
+impl Body for Filled {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        cx.fill_rect([0.0, 0.0, 40.0, 20.0], Paint::slot(1));
+        cx.draw_hairline([0.0, 10.0], [40.0, 10.0], Paint::slot(2));
+    }
+}
+
+/// A painting segment root under `parent`.
+fn filled(phases: &mut Phases, parent: NodeId) -> NodeId {
+    phases
+        .lease()
+        .mount(
+            Some(parent),
+            At::End,
+            MountSpec::new(NodeKind::new(4)).segment(SegmentSpec {
+                overlay: false,
+                root: true,
+            }),
+            Filled,
+        )
+        .expect("mounted")
+}
+
+/// A window with no chart never looks a range up when it paints, and
+/// never looks at the range table: its segments paint quads and lines,
+/// and the table counts no lookup, no live range and no flush.
 #[test]
 fn a_window_with_no_chart_paints_with_no_range_lookup() {
     let mut phases = Phases::new(Config::default(), || {}, ());
     let root = phases.lease().root();
-    let panel = plain(&mut phases, root);
-    let _ = plain(&mut phases, panel);
+    let panel = filled(&mut phases, root);
+    let _ = filled(&mut phases, panel);
     let mut delta = FrameDelta::with_capacity(CAP);
-    frame(&mut phases, true, &mut delta);
-    frame(&mut phases, true, &mut delta);
+    for full in [true, false, true] {
+        frame(&mut phases, full, &mut delta);
+    }
+    let runs = delta
+        .segments()
+        .iter()
+        .map(|segment| delta.runs_of(segment).len())
+        .sum::<usize>();
+    assert!(runs >= 2, "the segments painted: {runs} runs");
     let stats = phases.range_stats();
-    assert_eq!((stats.paint_lookups, stats.live), (0, 0));
+    assert_eq!((stats.paint_lookups, stats.live, stats.flushes), (0, 0, 0));
 }
 
 /// A broken rule panics in a debug build (a release build counts
