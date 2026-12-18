@@ -34,6 +34,7 @@
 #[doc(hidden)]
 pub mod ab;
 mod fed;
+mod panes;
 mod select;
 mod state;
 mod table;
@@ -61,9 +62,13 @@ pub(crate) mod kinds {
     pub(crate) const HOVER: NodeKind = table(4);
     pub(crate) const SELECTION: NodeKind = table(5);
     pub(crate) const TOTALS: NodeKind = table(6);
+    pub(crate) const XPORT: NodeKind = table(7);
+    pub(crate) const MAIN_PANE: NodeKind = table(8);
 
     /// Every kind kui-table numbers.
-    pub(crate) const ALL: &[NodeKind] = &[TABLE, HEAD, ROWS, SLOT_ROW, HOVER, SELECTION, TOTALS];
+    pub(crate) const ALL: &[NodeKind] = &[
+        TABLE, HEAD, ROWS, SLOT_ROW, HOVER, SELECTION, TOTALS, XPORT, MAIN_PANE,
+    ];
     const _: () = assert!(distinct(ALL), "two table kinds share a number");
     const _: () = assert!(
         within(ALL, CatalogId::TABLE, 0, 0xFF),

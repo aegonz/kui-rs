@@ -1,0 +1,1307 @@
+//! A table that pins its first column (design 1.5 §3.7.1, §9 test 29):
+//! while its columns overflow it, each row is two nodes, the pinned
+//! column with the action keys at a fixed x and the other columns in a
+//! sideways port that the head and the totals row share. A sideways scroll
+//! moves three ports and paints nothing; while the columns fit, the table
+//! is as one that pins nothing.
+
+use std::hint::black_box;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kui_core::cells::Local;
+use kui_core::input::{
+    Button, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text, WheelPhase,
+};
+use kui_core::layout::Align;
+use kui_core::node::NodeId;
+use kui_core::numeric::Num;
+use kui_core::phase::{
+    Action, ActionCx, BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId,
+    TextConfig, lane,
+};
+use kui_counters::alloc::{Counting, Snapshot};
+use kui_records::{DeltaCapacity, FrameDelta, QuadRec};
+use kui_table::{
+    Cell, Col, HoverBody, MAX_COLS, MAX_TOTALS, NavKeys, Picked, RowAct, RowAction, RowHit, RowInk,
+    RowKey, Slot, SlotRowBody, Source, Table, TableBody, TableHeadBody, TableState, Tone, Totals,
+    TotalsBody,
+};
+use kui_text::testing::{PLEX_SANS, PLEX_SANS_FAMILY};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, SystemFonts, TextStyle};
+use kui_widgets::{Component, Finish, Ui};
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
+
+const ROW_H: f32 = 20.0;
+const HEIGHT: f32 = 300.0;
+
+/// A table this wide shows every column whole.
+const WIDE: f32 = 1_200.0;
+
+/// Rows the pool holds all of: such a table builds its rows on no resize,
+/// so a frame's layout rounds count its own crossings alone.
+const FEW: u32 = 10;
+
+// ---------------------------------------------------------------------
+// The rows: plain numbered items.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Item {
+    id: i64,
+    size: i64,
+}
+
+kui_core::state! {
+    struct Shelf {
+        table: TableState,
+        rows: Box<[Local<Item>]>,
+        picks: Local<Vec<Picked>>,
+        hits: Local<Vec<RowHit>>,
+        acts: Local<Vec<RowAct>>,
+    }
+}
+
+#[inline(never)]
+fn item_row(state: &Shelf, key: RowKey) -> &Local<Item> {
+    &state.rows[(key as usize).min(state.rows.len() - 1)]
+}
+
+/// The id in the first column, multiples of the size in the others.
+fn item_cell(row: &Item, col: u8) -> Cell {
+    match col {
+        0 => Cell::Num(Num::int(row.id), Tone::Plain),
+        k => Cell::Num(Num::int(row.size * i64::from(k)), Tone::Plain),
+    }
+}
+
+fn item_ink(_rd: &Rd<'_, lane::Paint>, _state: &Shelf, _row: &Item) -> RowInk {
+    RowInk::default()
+}
+
+fn item_totals(sums: &[i128; MAX_TOTALS], col: u8) -> Cell {
+    match col {
+        0 => Cell::Empty,
+        k => Cell::Num(Num::wide(sums[0] * i128::from(k), 0), Tone::Plain),
+    }
+}
+
+const TOTALS: Totals = Totals::new("All", item_totals);
+
+fn on_pick(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), picked: Picked) {
+    cx.update(st, |s, marks| {
+        s.picks.edit(marks, |v| v.push(picked));
+    });
+}
+
+fn on_activate(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), hit: RowHit) {
+    cx.update(st, |s, marks| {
+        s.hits.edit(marks, |v| v.push(hit));
+    });
+}
+
+fn on_action(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), act: RowAct) {
+    cx.update(st, |s, marks| {
+        s.acts.edit(marks, |v| v.push(act));
+    });
+}
+
+const fn col(id: u8, title: &'static str, chars: u8, priority: u8) -> Col {
+    Col {
+        id,
+        title,
+        chars,
+        align: if id == 0 { Align::Min } else { Align::Max },
+        priority,
+    }
+}
+
+/// The last column in a lower tier: a table that pins nothing hides it
+/// when narrow; a pinned one scrolls to it.
+static COLS: [Col; 6] = [
+    col(0, "ITEM", 6, 0),
+    col(1, "ONE", 10, 0),
+    col(2, "TWO", 10, 0),
+    col(3, "THREE", 10, 0),
+    col(4, "FOUR", 10, 0),
+    col(5, "FIVE", 10, 1),
+];
+
+/// One key, 40 points wide: it spans `[keys_x + 6, keys_x + 46]` (a
+/// cell's pad before it).
+static ACTIONS: [RowAction; 1] = [RowAction {
+    id: 7,
+    label: "Open",
+    width: 40.0,
+    finish: Finish::Neutral,
+    group: None,
+}];
+const KEY_PAD: f32 = 6.0;
+const KEY_W: f32 = 40.0;
+
+type Pick = Action<Shelf, (), Picked>;
+type Hit = Action<Shelf, (), RowHit>;
+type Act = Action<Shelf, (), RowAct>;
+type Slots = SlotRowBody<Shelf, Item, Pick, Hit, Act>;
+type Head = TableHeadBody<Shelf>;
+type Body0 = TableBody<Shelf, Item, Pick, Hit, Act>;
+type Hover = HoverBody<Shelf, Item>;
+type Sums = TotalsBody<Shelf>;
+
+#[derive(PartialEq)]
+struct Screen {
+    st: StateId<Shelf>,
+    figures: StyleId,
+    text: StyleId,
+    pinned: u8,
+}
+
+impl Component for Screen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let source = Source::keyed(Shelf::table(self.st), item_row);
+        ui.add(
+            Table::new(&COLS, source, item_cell, item_ink)
+                .styles(self.figures, self.text)
+                .row_actions(&ACTIONS)
+                .resizable(true)
+                .keys(NavKeys::ARROWS)
+                .enter(true)
+                .totals(TOTALS)
+                .pinned(self.pinned)
+                .on_pick(Action::new(self.st, (), on_pick))
+                .on_activate(Action::new(self.st, (), on_activate))
+                .on_action(Action::new(self.st, (), on_action)),
+        );
+    }
+}
+
+fn fonts() -> Arc<FontLibrary> {
+    Arc::new(
+        FontLibrary::builder()
+            .system_fonts(SystemFonts::None)
+            .font_data(PLEX_SANS)
+            .default_family(PLEX_SANS_FAMILY)
+            .icon_sets(kui_theme_rubber::RUBBER_GLYPHS.sets())
+            .build(),
+    )
+}
+
+fn styles() -> (DeclaredStyles, StyleId, StyleId) {
+    let base = TextStyle::default().font_size(12.0).line_height(1.25);
+    let mut declared = DeclaredStyles::new();
+    let figures = declared.declare(&base.numeric().single_line());
+    let text = declared.declare(&base.single_line());
+    (declared, figures, text)
+}
+
+/// Build, Measure, Place and Paint visits.
+fn lanes(v: kui_core::visits::Visits) -> (u64, u64, u64, u64) {
+    (v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT))
+}
+
+fn painted_in(delta: &FrameDelta, node: NodeId) -> bool {
+    delta
+        .segments()
+        .iter()
+        .any(|w| w.id.index() == node.index())
+}
+
+fn segment_quads(delta: &FrameDelta, node: NodeId) -> Vec<QuadRec> {
+    let Some(write) = delta
+        .segments()
+        .iter()
+        .find(|w| w.id.index() == node.index())
+    else {
+        return Vec::new();
+    };
+    delta
+        .runs_of(write)
+        .iter()
+        .filter_map(|run| delta.run_records::<QuadRec>(run))
+        .flatten()
+        .copied()
+        .collect()
+}
+
+struct Win {
+    phases: Phases,
+    delta: FrameDelta,
+    st: StateId<Shelf>,
+    now: Instant,
+    scale: f32,
+    /// Kept: a queue allocates its room when made.
+    pending: Pending,
+}
+
+impl Win {
+    /// A table `width` points wide of `rows` rows in a 16-slot pool, at
+    /// `scale`, pinning `pinned` columns.
+    fn mount_at(width: f32, scale: f32, rows: u32, pinned: u8) -> Self {
+        let (declared, figures, text) = styles();
+        let config = Config {
+            nodes: 512,
+            rows: 128,
+            text: Some(TextConfig::new(fonts(), declared)),
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(px(width, scale), px(HEIGHT, scale), scale);
+        let (themes, st) = {
+            let mut lease = unrooted.lease();
+            let themes = kui_theme_rubber::THEME.install(&mut lease);
+            let st = lease.insert_state(|cx| Shelf {
+                table: TableState::new(cx, 16, ROW_H),
+                rows: (0..rows)
+                    .map(|i| {
+                        cx.local(Item {
+                            id: i64::from(i),
+                            size: 1_000 + i64::from(i),
+                        })
+                    })
+                    .collect(),
+                picks: cx.local(Vec::new()),
+                hits: cx.local(Vec::new()),
+                acts: cx.local(Vec::new()),
+            });
+            lease.update(st, |s, marks| {
+                s.table.set_rows(marks, (0..rows).map(Slot::row));
+                s.table.set_totals(marks, {
+                    let mut sums = [0; MAX_TOTALS];
+                    sums[0] = 5;
+                    sums
+                });
+            });
+            (themes, st)
+        };
+        let phases = unrooted.root(themes.root(Screen {
+            st,
+            figures,
+            text,
+            pinned,
+        }));
+        let mut win = Self {
+            phases,
+            delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
+            st,
+            now: Instant::now(),
+            scale,
+            pending: Pending::new(),
+        };
+        win.frame();
+        // Counted, not timed: a stopped run still lands it (60 s of waits).
+        let mut waits = 0_u32;
+        loop {
+            let engine = win.phases.text_mut().expect("text engine");
+            engine.drain_numeric();
+            if engine.numeric(figures).is_some() {
+                break;
+            }
+            waits += 1;
+            assert!(waits < 60_000, "the numeric table did not land");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        win.frame();
+        win.frame();
+        win
+    }
+
+    fn mount(width: f32, pinned: u8) -> Self {
+        Self::mount_at(width, 1.0, 40, pinned)
+    }
+
+    /// A pinned table split into panes: 360 points wide, its columns
+    /// overflow it.
+    fn split() -> Self {
+        let win = Self::mount(360.0, 1);
+        assert!(win.is_split(), "the columns overflow 360 points");
+        win
+    }
+
+    fn frame(&mut self) {
+        self.delta.reset();
+        self.phases.frame(false, &mut self.delta);
+    }
+
+    fn replay(&mut self) {
+        self.delta.reset();
+        self.phases.replay(&mut self.delta);
+    }
+
+    /// The table `width` points wide, then a frame.
+    fn resize(&mut self, width: f32) {
+        self.phases
+            .set_viewport(px(width, self.scale), px(HEIGHT, self.scale), self.scale);
+        self.frame();
+    }
+
+    fn update<T>(&mut self, write: impl FnOnce(&mut Shelf, &mut kui_core::phase::Marks) -> T) -> T {
+        let mut out = None;
+        self.phases.lease().update(self.st, |s, marks| {
+            out = Some(write(s, marks));
+        });
+        out.expect("shelf")
+    }
+
+    fn all(&self) -> Vec<NodeId> {
+        let nodes = self.phases.nodes();
+        let mut found = Vec::new();
+        let mut stack = vec![self.phases.root()];
+        while let Some(node) = stack.pop() {
+            found.push(node);
+            if let Some(children) = nodes.children(node) {
+                let kids: Vec<_> = children.iter().collect();
+                stack.extend(kids.into_iter().rev());
+            }
+        }
+        found
+    }
+
+    fn of<B: Body>(&self) -> Vec<NodeId> {
+        self.all()
+            .into_iter()
+            .filter(|&n| self.phases.body::<B>(n).is_some())
+            .collect()
+    }
+
+    fn table(&self) -> NodeId {
+        self.of::<Body0>()[0]
+    }
+
+    fn is_split(&self) -> bool {
+        self.phases
+            .body::<Body0>(self.table())
+            .expect("the table")
+            .is_split()
+    }
+
+    fn parent(&self, node: NodeId) -> NodeId {
+        self.phases
+            .nodes()
+            .node(node)
+            .and_then(|n| n.parent())
+            .expect("a parent")
+    }
+
+    /// The slot nodes that draw the first column: every slot while whole.
+    fn pinned_slots(&self) -> Vec<NodeId> {
+        self.of::<Slots>()
+            .into_iter()
+            .filter(|&n| self.slot_box(n, 0).is_some())
+            .collect()
+    }
+
+    /// The slot nodes in the sideways port.
+    fn main_slots(&self) -> Vec<NodeId> {
+        self.of::<Slots>()
+            .into_iter()
+            .filter(|&n| self.slot_box(n, 0).is_none() && self.slot_box(n, 1).is_some())
+            .collect()
+    }
+
+    fn slot_box(&self, node: NodeId, place: u8) -> Option<[f32; 2]> {
+        self.phases
+            .body::<Slots>(node)
+            .and_then(|b| b.col_box(place))
+    }
+
+    /// The `B` node that draws the first column, and the other (none
+    /// while whole).
+    fn halves<B: Body>(&self, first: impl Fn(&B) -> bool) -> (NodeId, Option<NodeId>) {
+        let found = self.of::<B>();
+        let pinned = found
+            .iter()
+            .copied()
+            .find(|&n| self.phases.body::<B>(n).is_some_and(&first))
+            .expect("a pinned half");
+        (pinned, found.into_iter().find(|&n| n != pinned))
+    }
+
+    /// The heads.
+    fn heads(&self) -> (NodeId, Option<NodeId>) {
+        self.halves::<Head>(|b| b.col_box(0).is_some())
+    }
+
+    fn head_box(&self, node: NodeId, place: u8) -> Option<[f32; 2]> {
+        self.phases
+            .body::<Head>(node)
+            .and_then(|b| b.col_box(place))
+    }
+
+    /// Where the keys begin, as the pinned head laid them out.
+    fn keys_x(&self) -> f32 {
+        let (head, _) = self.heads();
+        self.phases.body::<Head>(head).expect("the head").keys_x()
+    }
+
+    /// The totals rows.
+    fn totals(&self) -> (NodeId, Option<NodeId>) {
+        self.halves::<Sums>(|b| b.col_box(0).is_some())
+    }
+
+    /// The three sideways ports: the head's, the rows' and the totals
+    /// row's.
+    fn ports(&self) -> [NodeId; 3] {
+        let (_, head) = self.heads();
+        let (_, totals) = self.totals();
+        let main = self.main_slots()[0];
+        [
+            self.parent(head.expect("the scrolled head")),
+            self.parent(self.parent(main)),
+            self.parent(totals.expect("the scrolled totals")),
+        ]
+    }
+
+    /// `node`'s origin in the window, its ancestors' child offsets
+    /// included: where it draws and takes hits.
+    fn origin(&self, node: NodeId) -> [f32; 2] {
+        let nodes = self.phases.nodes();
+        let mut at = [0.0, 0.0];
+        let mut cur = Some(node);
+        while let Some(id) = cur {
+            let rect = self.phases.rect(id).expect("mounted");
+            at[0] += rect[0];
+            at[1] += rect[1];
+            cur = nodes.node(id).and_then(|n| n.parent());
+            if let Some(up) = cur {
+                let [dx, dy] = self.phases.child_offset(up);
+                at[0] += dx;
+                at[1] += dy;
+            }
+        }
+        at
+    }
+
+    fn sideways(&mut self) -> f32 {
+        let lease = self.phases.lease();
+        lease.state(self.st).expect("shelf").table.sideways(&lease)
+    }
+
+    fn set_sideways(&mut self, x: f32) -> bool {
+        self.update(|s, marks| s.table.set_sideways(marks, x))
+    }
+
+    fn extent(&mut self) -> kui_widgets::ScrollExtent {
+        let lease = self.phases.lease();
+        lease
+            .state(self.st)
+            .expect("shelf")
+            .table
+            .sideways_extent(&lease)
+    }
+
+    /// The most the other columns scroll: their width past the port's.
+    fn max_x(&mut self) -> f32 {
+        let e = self.extent();
+        (e.content.width - e.viewport.width).max(0.0)
+    }
+
+    fn send(&mut self, input: Input) {
+        self.pending.push(input);
+        self.phases.dispatch(&mut self.pending, self.now);
+    }
+
+    /// A second's pause: the next press starts a click of its own.
+    fn pause(&mut self) {
+        self.now += Duration::from_secs(1);
+    }
+
+    /// A double click at `at`, after a pause.
+    fn double_click(&mut self, at: Point) {
+        self.pause();
+        self.click(at);
+        self.click(at);
+    }
+
+    fn stamp(&mut self) -> Stamp {
+        self.now += Duration::from_millis(16);
+        Stamp::at(self.now)
+    }
+
+    fn move_to(&mut self, at: Point) {
+        let stamp = self.stamp();
+        self.send(Input::Move { at, stamp });
+    }
+
+    fn down(&mut self, at: Point) {
+        let (button, modifiers, stamp) = (Button::Primary, Modifiers::NONE, self.stamp());
+        self.send(Input::Down {
+            button,
+            at,
+            modifiers,
+            stamp,
+        });
+    }
+
+    fn up(&mut self, at: Point) {
+        let (button, modifiers, stamp) = (Button::Primary, Modifiers::NONE, self.stamp());
+        self.send(Input::Up {
+            button,
+            at,
+            modifiers,
+            stamp,
+        });
+    }
+
+    fn click(&mut self, at: Point) {
+        self.move_to(at);
+        self.down(at);
+        self.up(at);
+    }
+
+    fn wheel(&mut self, dx: f32, dy: f32, phase: WheelPhase) {
+        let stamp = self.stamp();
+        self.send(Input::Wheel {
+            delta: Point::new(dx, dy),
+            phase,
+            stamp,
+        });
+    }
+
+    fn key(&mut self, key: NamedKey) {
+        for pressed in [true, false] {
+            let stamp = self.stamp();
+            self.send(Input::Key {
+                key: Key::Named(key),
+                code: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+                text: Text::EMPTY,
+                command: None,
+                stamp,
+            });
+        }
+    }
+
+    /// The y of row `row`'s middle in the window, the rows unscrolled.
+    fn row_y(&self, row: u32) -> f32 {
+        let (head, _) = self.heads();
+        let head_h = self.phases.rect(head).expect("the head")[3];
+        #[expect(clippy::cast_precision_loss, reason = "a few rows")]
+        let y = head_h + (row as f32 + 0.5) * ROW_H;
+        y
+    }
+
+    /// The window x of the middle of column `place` in a slot of the
+    /// sideways port, from the port's place and the offset asked: not
+    /// from the child offsets the table set.
+    fn main_x(&mut self, place: u8) -> f32 {
+        let [_, body, _] = self.ports();
+        let port_x = self.phases.abs_rect(body).expect("the port")[0];
+        let [x0, x1] = self
+            .slot_box(self.main_slots()[0], place)
+            .expect("a scrolled column");
+        port_x - self.sideways() + 0.5 * (x0 + x1)
+    }
+
+    /// How far down the rows are scrolled: the row at the top and the
+    /// points past it.
+    fn down_by(&mut self) -> (u32, f32) {
+        let lease = self.phases.lease();
+        let pos = lease.state(self.st).expect("shelf").table.pos(&lease);
+        (pos.row, pos.within)
+    }
+
+    /// A list the actions wrote.
+    fn fired<T: Clone>(&mut self, list: impl Fn(&Shelf) -> &Local<Vec<T>>) -> Vec<T> {
+        let lease = self.phases.lease();
+        list(lease.state(self.st).expect("shelf"))
+            .get(&lease)
+            .clone()
+    }
+
+    fn hits(&mut self) -> Vec<RowHit> {
+        self.fired(|s| &s.hits)
+    }
+
+    /// The y of the hover's row fill, from a full replay: `None` while no
+    /// row is hovered.
+    fn hover_y(&mut self) -> Option<f32> {
+        self.replay();
+        let hover = self.of::<Hover>()[0];
+        let quads = segment_quads(&self.delta, hover);
+        quads.first().map(|q| q.rect[1])
+    }
+
+    /// The column at `place` `width` points wide, as a resize writes it.
+    fn set_width(&mut self, place: usize, width: u16) {
+        let mut widths: [u16; MAX_COLS] = {
+            let lease = self.phases.lease();
+            lease
+                .state(self.st)
+                .expect("shelf")
+                .table
+                .column_widths(&lease)
+        };
+        widths[place] = width;
+        self.update(|s, marks| s.table.set_column_widths(marks, widths));
+    }
+}
+
+/// Points at `scale`, as whole device pixels.
+fn px(points: f32, scale: f32) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a window's size"
+    )]
+    let px = (points * scale).round() as u32;
+    px
+}
+
+// ---------------------------------------------------------------------
+// The panes.
+
+/// Test 29: a sideways scroll moves the other columns, not the pinned
+/// column or the action keys. It runs the three ports' Props, writes their
+/// three rows and paints nothing.
+///
+/// Breaks if the pinned column draws inside the sideways port, or the
+/// offset is applied in Paint.
+#[test]
+fn pinned_column_stays() {
+    let mut win = Win::split();
+    for &slot in &win.main_slots() {
+        assert_eq!(
+            win.slot_box(slot, 0),
+            None,
+            "no scrolled slot draws column 0"
+        );
+        assert!(win.slot_box(slot, 5).is_some(), "no tier hides column 5");
+    }
+    let pinned: Vec<_> = win.pinned_slots();
+    let main: Vec<_> = win.main_slots();
+    assert_eq!(pinned.len(), main.len(), "two halves a row");
+    let pinned_at: Vec<_> = pinned.iter().map(|&n| win.origin(n)).collect();
+    let main_at: Vec<_> = main.iter().map(|&n| win.origin(n)).collect();
+    let keys_x = win.keys_x();
+    let max = win.max_x();
+    assert!(max > 40.0, "the other columns overflow by {max}");
+
+    let before = win.phases.visits();
+    assert!(win.set_sideways(30.0));
+    win.frame();
+    let v = win.phases.visits().since(before);
+    assert_eq!(lanes(v), (0, 0, 0, 0), "a sideways scroll paints nothing");
+    assert_eq!(v.lane(PROPS), 3, "the three ports move");
+    assert_eq!(win.delta.rows().len(), 3, "three translation rows");
+    for w in win.delta.rows() {
+        assert_eq!(w.row.affine[2][0], -30.0, "each moves the columns back 30");
+    }
+    assert_eq!(win.sideways(), 30.0);
+    for (&n, &at) in pinned.iter().zip(&pinned_at) {
+        assert_eq!(win.origin(n), at, "a pinned slot stays");
+    }
+    for (&n, &at) in main.iter().zip(&main_at) {
+        assert_eq!(
+            win.origin(n),
+            [at[0] - 30.0, at[1]],
+            "a scrolled slot moves"
+        );
+    }
+    assert_eq!(win.keys_x(), keys_x, "the keys stay");
+    for port in win.ports() {
+        assert_eq!(win.phases.child_offset(port), [-30.0, 0.0]);
+    }
+}
+
+/// While its columns fit, a pinned table is one that pins nothing: the
+/// same nodes, reading the same cells, but for its Measure's read of
+/// whether a resize drag holds it; a tick repaints one node.
+///
+/// Breaks if a table whose columns fit mounts or reads anything for the
+/// panes.
+#[test]
+fn fits_mounts_no_panes() {
+    let mut plain = Win::mount(WIDE, 0);
+    let mut pinned = Win::mount(WIDE, 1);
+    assert!(!pinned.is_split());
+    assert!(pinned.main_slots().is_empty(), "no scrolled slot");
+    let a = plain.all();
+    let b = pinned.all();
+    assert_eq!(a.len(), b.len(), "the same nodes");
+    let table = pinned.table();
+    for (&x, &y) in a.iter().zip(&b) {
+        for lane in [BUILD, MEASURE, PLACE, PAINT, PROPS] {
+            let rx: Vec<u32> = plain.phases.reads(x, lane).collect();
+            let mut ry: Vec<u32> = pinned.phases.reads(y, lane).collect();
+            if y == table && lane == MEASURE {
+                // The drag's hold, read once.
+                assert_eq!(ry.len(), rx.len() + 1, "one read more");
+                let extra = ry.iter().position(|r| !rx.contains(r)).expect("a new read");
+                ry.remove(extra);
+            }
+            assert_eq!(rx, ry, "a node's reads in lane {lane}");
+        }
+    }
+    for win in [&mut plain, &mut pinned] {
+        let before = win.phases.visits();
+        win.update(|s, marks| {
+            s.rows[2].edit(marks, |p| p.size += 1);
+        });
+        win.frame();
+        let v = win.phases.visits().since(before);
+        assert_eq!(lanes(v), (0, 0, 0, 1), "a tick repaints one node");
+        assert_eq!(v.lane(PROPS), 0);
+    }
+}
+
+/// A table that narrows past its columns splits in one frame, with one
+/// layout round more; a steady frame then does nothing, and a further
+/// narrowing builds nothing. Widened again, it goes back to whole once.
+/// (Its rows fit its pool: past it, the rows build on any resize, which
+/// takes a round of its own.)
+///
+/// Breaks if a split table does not keep its shape (it builds every
+/// frame).
+#[test]
+fn overflow_crossing_builds_once() {
+    let mut win = Win::mount_at(WIDE, 1.0, FEW, 1);
+    let before = win.phases.visits();
+    win.resize(360.0);
+    assert!(win.is_split());
+    assert_eq!(win.phases.visits().since(before).rounds(), 1, "one rebuild");
+    for width in [360.0, 340.0] {
+        let before = win.phases.visits();
+        win.resize(width);
+        let v = win.phases.visits().since(before);
+        assert_eq!((v.lane(BUILD), v.rounds()), (0, 0), "split at {width}");
+        assert!(win.is_split());
+    }
+    let before = win.phases.visits();
+    win.resize(WIDE);
+    assert!(!win.is_split());
+    assert!(win.main_slots().is_empty());
+    assert_eq!(win.phases.visits().since(before).rounds(), 1, "one rebuild");
+    let before = win.phases.visits();
+    win.frame();
+    assert_eq!(lanes(win.phases.visits().since(before)), (0, 0, 0, 0));
+}
+
+/// The columns' width with the keys, as a whole table lays them out.
+fn natural_width() -> f32 {
+    let win = Win::mount(WIDE, 1);
+    let (head, _) = win.heads();
+    let width = win.phases.rect(win.table()).expect("the table")[2];
+    let last = win.head_box(head, 5).expect("the last column")[1];
+    last + (width - win.keys_x())
+}
+
+/// A split table goes back to whole only once its columns fit with 2
+/// points to spare: a width about the edge does not rebuild each frame.
+///
+/// Breaks if the split has no slack.
+#[test]
+fn a_split_keeps_two_points_of_slack() {
+    let natural = natural_width();
+    let fits = natural.floor() + 1.0;
+    let mut win = Win::mount_at(WIDE, 1.0, FEW, 1);
+    win.resize(fits);
+    assert!(!win.is_split(), "{natural} fits {fits}");
+    win.resize(natural.floor() - 1.0);
+    assert!(win.is_split(), "{natural} overflows");
+    let before = win.phases.visits();
+    win.resize(fits);
+    assert!(win.is_split(), "within the slack it stays split");
+    assert_eq!(win.phases.visits().since(before).rounds(), 0);
+    win.resize(natural.ceil() + 2.0);
+    assert!(!win.is_split(), "past the slack it goes whole");
+}
+
+/// A tick of a row in a split table repaints its two halves, and nothing
+/// else.
+///
+/// Breaks if a half reads what the other's tick writes, or the tick
+/// reaches layout.
+#[test]
+fn split_tick_paints_two() {
+    let mut win = Win::split();
+    let before = win.phases.visits();
+    // A change both halves draw: a half that draws what it drew before
+    // writes no records.
+    win.update(|s, marks| {
+        s.rows[2].edit(marks, |p| {
+            p.id += 100;
+            p.size += 1;
+        });
+    });
+    win.frame();
+    let v = win.phases.visits().since(before);
+    assert_eq!(lanes(v), (0, 0, 0, 2), "a tick repaints both halves");
+    assert_eq!(v.lane(PROPS), 0);
+    let y = win.origin(win.pinned_slots()[2])[1];
+    for half in [win.pinned_slots(), win.main_slots()] {
+        let painted: Vec<_> = half
+            .into_iter()
+            .filter(|&n| painted_in(&win.delta, n))
+            .collect();
+        assert_eq!(painted.len(), 1, "one slot a half");
+        assert_eq!(win.origin(painted[0])[1], y, "row 2's");
+    }
+}
+
+/// A press over the scrolled columns lands in the column under the
+/// pointer, wherever the sideways scroll is; one over the pinned column
+/// lands there.
+///
+/// Breaks if the port's hit offset does not follow its translation.
+#[test]
+fn press_hits_column_under_pointer() {
+    let mut win = Win::split();
+    let y = win.row_y(3);
+    let [_, body, _] = win.ports();
+    let [port_x, _, port_w, _] = win.phases.abs_rect(body).expect("the port");
+    for x in [0.0, 25.0, win.max_x()] {
+        win.set_sideways(x);
+        win.frame();
+        let mut shown = 0;
+        for place in 1_u8..6 {
+            let at = Point::new(win.main_x(place), y);
+            // Only a column whose middle the port shows.
+            if at.x < port_x + 1.0 || at.x > port_x + port_w - 1.0 {
+                continue;
+            }
+            shown += 1;
+            win.double_click(at);
+            win.frame();
+            let hit = *win.hits().last().expect("a double click activates");
+            assert_eq!((hit.key, hit.col), (3, place), "column {place} at x {x}");
+        }
+        assert!(shown >= 2, "the port shows {shown} columns at x {x}");
+    }
+    // The pinned column, at the start of the row.
+    win.double_click(Point::new(10.0, y));
+    win.frame();
+    let hit = *win.hits().last().expect("a double click activates");
+    assert_eq!((hit.key, hit.col), (3, 0));
+    assert!(
+        !win.fired(|s| &s.picks).is_empty(),
+        "the presses picked the row"
+    );
+}
+
+/// The pointer that crosses from a row's pinned half to its scrolled one
+/// keeps the hover on that row: the hover node paints once at most, and
+/// moving on within the scrolled half paints it no more.
+///
+/// Breaks if the scrolled half takes no hover.
+#[test]
+fn hover_crosses_pinned_edge() {
+    let mut win = Win::split();
+    let y = win.row_y(4);
+    win.move_to(Point::new(10.0, y));
+    win.frame();
+    let row_y = win.hover_y().expect("the pinned half hovers its row");
+    let hover = win.of::<Hover>()[0];
+    let x = win.main_x(2);
+    win.move_to(Point::new(x, y));
+    win.frame();
+    let mut paints = u32::from(painted_in(&win.delta, hover));
+    win.move_to(Point::new(x + 4.0, y));
+    win.frame();
+    paints += u32::from(painted_in(&win.delta, hover));
+    assert!(paints <= 1, "the hover paints once at most");
+    assert_eq!(win.hover_y(), Some(row_y), "the row stays hovered");
+    let under = win
+        .phases
+        .hovered()
+        .last()
+        .expect("a node under the pointer");
+    assert!(win.main_slots().contains(&under), "the scrolled half");
+}
+
+/// A sideways scroll under a resting pointer keeps the hover on its row:
+/// the host's re-test after the frame finds the same row's scrolled half.
+///
+/// Breaks if the scrolled slots move without their hit offset.
+#[test]
+fn sideways_scroll_keeps_the_resting_hover() {
+    let mut win = Win::split();
+    let y = win.row_y(5);
+    let at = Point::new(win.main_x(2), y);
+    win.move_to(at);
+    win.frame();
+    let row_y = win.hover_y().expect("hovered");
+    let hover = win.of::<Hover>()[0];
+    win.wheel(-12.0, 0.0, WheelPhase::None);
+    win.frame();
+    assert_eq!(win.sideways(), 12.0);
+    win.now += Duration::from_millis(16);
+    win.phases.rehover(win.now);
+    win.frame();
+    assert!(!painted_in(&win.delta, hover), "the hover does not move");
+    assert_eq!(win.hover_y(), Some(row_y));
+}
+
+/// The action keys stay at the right of the row however far the columns
+/// scroll, and a press on one fires its action.
+///
+/// Breaks if the keys are drawn in the scrolled half.
+#[test]
+fn action_keys_stay_right() {
+    let mut win = Win::split();
+    let width = win.phases.rect(win.table()).expect("the table")[2];
+    let keys_x = win.keys_x();
+    assert!(keys_x + KEY_PAD + KEY_W < width, "the key is in the table");
+    let max = win.max_x();
+    let y = win.row_y(1);
+    for x in [0.0, max] {
+        win.set_sideways(x);
+        win.frame();
+        assert_eq!(win.keys_x(), keys_x);
+        win.pause();
+        win.click(Point::new(keys_x + KEY_PAD + 0.5 * KEY_W, y));
+        win.frame();
+    }
+    let acts = win.fired(|s| &s.acts);
+    assert_eq!(acts.len(), 2, "a press on the key fires it: {acts:?}");
+    assert!(acts.iter().all(|a| (a.key, a.action) == (1, 7)));
+}
+
+/// A sideways wheel over the rows passes their own (downward) scroll and
+/// reaches the table, which moves the other columns, clamped to their
+/// width: a wheel past either end stops there.
+///
+/// Breaks if the offset is not clamped.
+#[test]
+fn sideways_wheel_clamps_and_bubbles() {
+    let mut win = Win::split();
+    let max = win.max_x();
+    let at = Point::new(win.main_x(2), win.row_y(2));
+    win.move_to(at);
+    win.wheel(-25.0, 0.0, WheelPhase::None);
+    win.frame();
+    assert_eq!(win.sideways(), 25.0);
+    win.wheel(-100_000.0, 0.0, WheelPhase::None);
+    win.frame();
+    assert_eq!(win.sideways(), max, "clamped at the end");
+    win.wheel(100_000.0, 0.0, WheelPhase::None);
+    win.frame();
+    assert_eq!(win.sideways(), 0.0, "clamped at the start");
+    // Asked past the end, drawn at it.
+    win.set_sideways(1.0e6);
+    win.frame();
+    assert_eq!(win.sideways(), max);
+    // Drawn on whole pixels.
+    assert_eq!(
+        win.phases.child_offset(win.ports()[1]),
+        [(-max).round(), 0.0]
+    );
+}
+
+/// A wheel sequence keeps the axis its first moving wheel took: a sideways
+/// start begun at the edge stays sideways, and a downward one stays down,
+/// though later wheels lean the other way.
+///
+/// Breaks if each wheel picks its own axis.
+#[test]
+fn sideways_wheel_clamps_at_the_edges() {
+    let mut win = Win::split();
+    let at = Point::new(win.main_x(2), win.row_y(2));
+    win.move_to(at);
+    // Sideways, begun at the start's edge (toward it: nothing moves).
+    win.wheel(0.0, 0.0, WheelPhase::Began);
+    win.wheel(8.0, 0.0, WheelPhase::Changed);
+    win.wheel(-10.0, -6.0, WheelPhase::Changed);
+    win.wheel(-1.0, -9.0, WheelPhase::Changed);
+    win.wheel(0.0, 0.0, WheelPhase::Ended);
+    win.frame();
+    assert_eq!(win.sideways(), 11.0, "the sequence moves sideways alone");
+    assert_eq!(win.down_by(), (0, 0.0), "and not down");
+    // Down, then leaning sideways.
+    win.wheel(0.0, 0.0, WheelPhase::Began);
+    win.wheel(0.0, -10.0, WheelPhase::Changed);
+    win.wheel(-12.0, -2.0, WheelPhase::Changed);
+    win.wheel(0.0, 0.0, WheelPhase::Ended);
+    win.wheel(-30.0, -3.0, WheelPhase::MomentumBegan);
+    win.wheel(0.0, 0.0, WheelPhase::MomentumEnded);
+    win.frame();
+    assert_eq!(win.sideways(), 11.0, "a downward sequence leaves x");
+    assert_ne!(win.down_by(), (0, 0.0), "it moved down");
+}
+
+/// The head's and the totals row's columns line up with the rows' at any
+/// offset, also at a fractional scale where the offset snaps to device
+/// pixels.
+///
+/// Breaks if one port snaps apart from the others.
+#[test]
+fn head_and_totals_follow_body() {
+    for scale in [1.0, 1.5] {
+        let mut win = Win::mount_at(360.0, scale, 40, 1);
+        assert!(win.is_split());
+        for x in [0.0, 10.3, 33.7] {
+            win.set_sideways(x);
+            win.frame();
+            let ports = win.ports();
+            let offsets = ports.map(|p| win.phases.child_offset(p));
+            assert_eq!(offsets[0], offsets[1], "head and rows at {x}, x{scale}");
+            assert_eq!(offsets[2], offsets[1], "totals and rows at {x}, x{scale}");
+            let snapped = offsets[1][0] * scale;
+            assert_eq!(snapped, snapped.round(), "on device pixels");
+            let xs = ports.map(|p| win.phases.abs_rect(p).expect("a port")[0]);
+            assert_eq!(xs[0], xs[1]);
+            assert_eq!(xs[2], xs[1]);
+            let (_, head) = win.heads();
+            let (_, totals) = win.totals();
+            let main = win.main_slots()[0];
+            for place in 1..6 {
+                let row = win.slot_box(main, place);
+                assert_eq!(win.head_box(head.expect("head"), place), row);
+                let sum = win
+                    .phases
+                    .body::<Sums>(totals.expect("totals"))
+                    .and_then(|b| b.col_box(place));
+                assert_eq!(sum, row);
+            }
+        }
+    }
+}
+
+/// Only the rows' port publishes what the sideways scroll spans: the
+/// other columns' width and the rows' port.
+///
+/// Breaks if another port publishes its own.
+#[test]
+fn the_rows_port_owns_the_extent() {
+    let mut win = Win::split();
+    let [_, body, _] = win.ports();
+    let rect = win.phases.rect(body).expect("the port");
+    let pane = win
+        .phases
+        .rect(win.parent(win.main_slots()[0]))
+        .expect("pane");
+    let e = win.extent();
+    assert_eq!((e.viewport.width, e.viewport.height), (rect[2], rect[3]));
+    assert_eq!(e.content.width, pane[2]);
+}
+
+/// The offset clamps in the frame a column narrows or the table widens,
+/// and goes back to 0 when the table goes back to whole.
+///
+/// Breaks if a narrower extent leaves the offset past its end, or a whole
+/// table keeps the offset.
+#[test]
+fn sideways_clamps_and_resets() {
+    let mut win = Win::split();
+    let max = win.max_x();
+    win.set_sideways(max);
+    win.frame();
+    win.set_width(3, 40);
+    win.frame();
+    let narrower = win.max_x();
+    assert!(narrower < max, "a narrower column scrolls less");
+    assert_eq!(win.sideways(), narrower, "clamped in the frame");
+    assert_eq!(
+        win.phases.child_offset(win.ports()[1]),
+        [(-narrower).round(), 0.0]
+    );
+    win.resize(WIDE);
+    assert!(!win.is_split());
+    assert_eq!(win.sideways(), 0.0, "whole: back to the start");
+    win.resize(360.0);
+    assert!(win.is_split());
+    assert_eq!(win.sideways(), 0.0, "split again from the start");
+    assert_eq!(win.phases.child_offset(win.ports()[1]), [0.0, 0.0]);
+}
+
+/// A resize drag on a split table costs the window, not the rows: a step
+/// of it lays out and paints as much with 4,000 rows as with 40 (the
+/// pool's slots, each half once), and builds nothing.
+///
+/// Breaks if the drag lays out every row or rebuilds.
+#[test]
+fn split_resize_window_bounded() {
+    let steps = |rows: u32| {
+        let mut win = Win::mount_at(360.0, 1.0, rows, 1);
+        assert!(win.is_split());
+        let (_, head) = win.heads();
+        let head = head.expect("the scrolled head");
+        let edge = win.origin(head)[0] + win.head_box(head, 3).expect("column 3")[1];
+        let y = 0.5 * ROW_H;
+        win.move_to(Point::new(edge, y));
+        win.down(Point::new(edge, y));
+        let mut costs = Vec::new();
+        for step in 1..=4_u8 {
+            let before = win.phases.visits();
+            win.move_to(Point::new(edge + 5.0 * f32::from(step), y));
+            win.frame();
+            let v = win.phases.visits().since(before);
+            assert_eq!(v.lane(BUILD), 0, "a drag builds nothing");
+            costs.push(lanes(v));
+        }
+        win.up(Point::new(edge + 20.0, y));
+        win.frame();
+        assert!(win.is_split());
+        costs
+    };
+    let few = steps(40);
+    assert_eq!(steps(4_000), few, "the same with a hundred times the rows");
+    assert!(few.iter().all(|c| c.1 < 2 * 16 + 32), "measures {few:?}");
+}
+
+/// A drag that takes a table's columns past its width keeps it whole
+/// until the pointer goes up, the head holding the pointer; it splits then,
+/// in one rebuild. One that brings a split table's columns back inside
+/// keeps it split until then too.
+///
+/// Breaks if a drag does not hold the table's shape.
+#[test]
+fn a_drag_holds_the_shape_until_up() {
+    let natural = natural_width();
+    let mut win = Win::mount_at(WIDE, 1.0, FEW, 1);
+    win.resize(natural + 8.0);
+    assert!(!win.is_split());
+    let (head, _) = win.heads();
+    let edge = win.head_box(head, 2).expect("column 2")[1];
+    let y = 0.5 * ROW_H;
+    win.move_to(Point::new(edge, y));
+    win.down(Point::new(edge, y));
+    win.move_to(Point::new(edge + 60.0, y));
+    win.frame();
+    win.frame();
+    assert!(!win.is_split(), "whole while the drag holds it");
+    assert_eq!(
+        win.phases.captor(),
+        Some(head),
+        "the head holds the pointer"
+    );
+    win.up(Point::new(edge + 60.0, y));
+    let before = win.phases.visits();
+    win.frame();
+    assert!(win.is_split(), "split at the pointer's up");
+    assert_eq!(win.phases.visits().since(before).rounds(), 1, "one rebuild");
+
+    // Back: the column narrows past the slack.
+    let (_, main_head) = win.heads();
+    let main_head = main_head.expect("the scrolled head");
+    let edge = win.origin(main_head)[0] + win.head_box(main_head, 2).expect("column 2")[1];
+    win.move_to(Point::new(edge, y));
+    win.down(Point::new(edge, y));
+    win.move_to(Point::new(edge - 60.0, y));
+    win.frame();
+    win.frame();
+    assert!(win.is_split(), "split while the drag holds it");
+    win.up(Point::new(edge - 60.0, y));
+    win.frame();
+    assert!(!win.is_split(), "whole at the pointer's up");
+}
+
+/// `Enter` on a split table activates the cursor's row, as on a whole one:
+/// the pinned half paints the row the cursor names.
+///
+/// Breaks if the split table's slots are not the ones `Enter` asks.
+#[test]
+fn enter_activates_split() {
+    let mut win = Win::split();
+    win.pause();
+    win.click(Point::new(10.0, win.row_y(2)));
+    win.frame();
+    win.key(NamedKey::ArrowDown);
+    win.frame();
+    win.key(NamedKey::Enter);
+    win.frame();
+    let hit = *win.hits().last().expect("Enter activates");
+    assert_eq!(hit.key, 3);
+}
+
+// ---------------------------------------------------------------------
+// Allocations.
+
+/// Once warm, a sideways scroll allocates nothing: a wheel, its frame and
+/// the three ports' Props.
+///
+/// Breaks if a port or the wheel allocates.
+#[test]
+fn a_sideways_scroll_allocates_nothing_once_warm() {
+    let mut win = Win::split();
+    let at = Point::new(win.main_x(2), win.row_y(2));
+    win.move_to(at);
+    let steps = [-7.0, -9.0, 5.0, -11.0, 3.0];
+    for dx in steps {
+        win.wheel(dx, 0.0, WheelPhase::None);
+        win.frame();
+    }
+    let start = Snapshot::now();
+    let planted = black_box(Box::new(42_u64));
+    let control = Snapshot::now().since(start).region(0);
+    drop(planted);
+    assert_eq!(control.allocs, 1, "the control counts its allocation");
+
+    let x0 = win.sideways();
+    assert_eq!(x0, 19.0, "the steps go 19 points along");
+    let start = Snapshot::now();
+    for dx in steps {
+        win.wheel(dx, 0.0, WheelPhase::None);
+        win.frame();
+    }
+    let counted = Snapshot::now().since(start).region(0);
+    assert_eq!(win.sideways(), 38.0, "control: it scrolled");
+    assert_eq!(counted.allocs, 0, "a sideways scroll allocates nothing");
+}
+
+/// Once warm, a resize drag on a split table allocates nothing.
+///
+/// Breaks if the drag's layout of the panes allocates.
+#[test]
+fn a_pinned_drag_allocates_nothing_once_warm() {
+    let mut win = Win::split();
+    let (_, head) = win.heads();
+    let head = head.expect("the scrolled head");
+    let edge = win.origin(head)[0] + win.head_box(head, 3).expect("column 3")[1];
+    let y = 0.5 * ROW_H;
+    let drag = |win: &mut Win| {
+        win.move_to(Point::new(edge, y));
+        win.down(Point::new(edge, y));
+        for dx in [4.0, 8.0, 12.0, 8.0, 4.0, 0.0] {
+            win.move_to(Point::new(edge + dx, y));
+            win.frame();
+        }
+        win.up(Point::new(edge, y));
+        win.frame();
+    };
+    drag(&mut win);
+    drag(&mut win);
+    let start = Snapshot::now();
+    let planted = black_box(Box::new(42_u64));
+    let control = Snapshot::now().since(start).region(0);
+    drop(planted);
+    assert_eq!(control.allocs, 1, "the control counts its allocation");
+
+    let before = win.phases.visits();
+    let start = Snapshot::now();
+    drag(&mut win);
+    let counted = Snapshot::now().since(start).region(0);
+    assert!(
+        win.phases.visits().since(before).lane(MEASURE) > 0,
+        "control: it laid out"
+    );
+    assert_eq!(counted.allocs, 0, "a pinned drag allocates nothing");
+}
+
+/// The price of a crossing, whole to split and back, warm: the mounts of
+/// the panes' nodes and their bodies. Printed, with its time (advisory),
+/// and its allocations bounded.
+///
+/// Breaks if a crossing allocates per row or per frame.
+#[test]
+fn a_crossing_pair_is_priced() {
+    let mut win = Win::mount(WIDE, 1);
+    win.resize(360.0);
+    win.resize(WIDE);
+    let start = Snapshot::now();
+    let t0 = Instant::now();
+    win.resize(360.0);
+    assert!(win.is_split());
+    win.resize(WIDE);
+    assert!(!win.is_split());
+    let took = t0.elapsed();
+    let counted = Snapshot::now().since(start).region(0);
+    eprintln!(
+        "a whole to split to whole pair: {} allocations, {} bytes, {took:?} (advisory)",
+        counted.allocs, counted.alloc_bytes
+    );
+    // 33 measured: the two rebuilds' children and their text.
+    assert!(counted.allocs <= 40, "allocations {}", counted.allocs);
+}

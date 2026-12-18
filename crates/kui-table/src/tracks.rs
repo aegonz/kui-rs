@@ -104,6 +104,81 @@ const MARK: &str = "####";
 /// Em-dash drawn for [`crate::Cell::Dash`] and [`crate::Level::Blank`].
 pub(crate) const DASH: &str = "—";
 
+/// Which columns a row lays out. A table that pins its first column
+/// ([`crate::Table::pinned`]) and whose columns overflow it splits each row
+/// in two: the pinned column with the action keys at a fixed x, and the
+/// other columns in the sideways scroll's content (from x 0, no keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pane {
+    /// Every shown column and the keys: a table whose columns fit.
+    Whole,
+    /// The first column and the keys, at a fixed x.
+    Pinned,
+    /// The other columns, from x 0, with no keys.
+    Main,
+}
+
+/// What a pinned table's columns take at their widths: the action rail
+/// (with the gutter's pad), the pinned column's box, and both with every
+/// column's box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PinnedFit {
+    /// The rail's width, or what the gutter's pad adds without keys.
+    pub(crate) rail: f32,
+    /// The first column's box width.
+    pub(crate) pinned: f32,
+    /// The rail and every column's box.
+    pub(crate) total: f32,
+}
+
+impl PinnedFit {
+    /// The room the columns have in a row `width` wide, as
+    /// [`compute_tracks_masked`] gives it.
+    pub(crate) fn room(self, width: f32) -> f32 {
+        (width - self.rail).max(0.0)
+    }
+
+    /// The width of the sideways scroll's port in a row `width` wide:
+    /// between the pinned column and the rail.
+    pub(crate) fn port(self, width: f32) -> f32 {
+        port_width(self.room(width), self.pinned)
+    }
+}
+
+/// The width of the sideways scroll's port: what the room leaves past the
+/// pinned column's box, `pinned_x1`.
+pub(crate) fn port_width(room: f32, pinned_x1: f32) -> f32 {
+    (room - pinned_x1).max(0.0)
+}
+
+/// A pinned table's widths ([`PinnedFit`]): every column's box at its
+/// width, as [`compute_tracks_masked`] lays them out, and the action rail.
+pub(crate) fn pinned_fit(
+    cx: &mut MeasureCx<'_>,
+    cols: &[Col],
+    widths: &[u16; MAX_COLS],
+    actions: &[RowAction],
+    figures: StyleId,
+    text: StyleId,
+    gutter: Gutter,
+) -> PinnedFit {
+    let (_, rail) = measure_action_widths(cx, actions, text, gutter);
+    let mut fit = PinnedFit {
+        rail,
+        pinned: 0.0,
+        total: rail,
+    };
+    for (idx, col) in cols.iter().enumerate() {
+        let (inner, _) = col_room(cx, col, widths[idx], figures);
+        let outer = inner + 2.0 * CELL_PAD_X;
+        if idx == 0 {
+            fit.pinned = outer;
+        }
+        fit.total += outer;
+    }
+    fit
+}
+
 /// Bitmask covering all `len` columns (`0..len`).
 #[inline]
 #[must_use]
@@ -497,6 +572,11 @@ pub(crate) fn select_col_mask(
 /// `fit` names the height each style is drawn in, for the debug check: see
 /// [`LineFit`].
 ///
+/// `pane` picks the columns ([`Pane`]): [`Pane::Pinned`] lays out the
+/// first column alone, with the keys where a whole row has them;
+/// [`Pane::Main`] the others from x 0, with no keys and no room (its row
+/// scrolls them sideways, so no column is cut).
+///
 /// # Panics
 ///
 /// Panics if `cols.len() > MAX_COLS`, `actions.len() > MAX_ACTIONS`, or in
@@ -517,6 +597,7 @@ pub(crate) fn compute_tracks_masked(
     fit: LineFit,
     gutter: Gutter,
     row_width: f32,
+    pane: Pane,
 ) -> TrackCache {
     assert!(
         cols.len() <= MAX_COLS,
@@ -529,7 +610,10 @@ pub(crate) fn compute_tracks_masked(
     let mut x = 0.0_f32;
     let mut out_len = 0_usize;
     for (idx, col) in cols.iter().enumerate() {
-        if (col_mask & (1_u32 << idx)) == 0 {
+        if (col_mask & (1_u32 << idx)) == 0
+            || (pane == Pane::Pinned && idx > 0)
+            || (pane == Pane::Main && idx == 0)
+        {
             continue;
         }
         let (inner_w, natural) = col_room(cx, col, widths[idx], figures);
@@ -560,6 +644,11 @@ pub(crate) fn compute_tracks_masked(
     #[expect(clippy::cast_possible_truncation, reason = "out_len <= MAX_COLS (32)")]
     {
         cache.len = out_len as u8;
+    }
+    // The scrolled columns: no keys, and nothing to cut them to.
+    if pane == Pane::Main {
+        cache.total_width = x;
+        return cache;
     }
 
     let (act_widths, rail_w) = measure_action_widths(cx, actions, text, gutter);

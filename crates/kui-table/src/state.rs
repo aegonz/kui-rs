@@ -20,6 +20,7 @@ use kui_widgets::{Finish, InlineText, Placed, ScrollAt, ScrollAxes, ScrollModel,
 use kui_data::{MAX_TOTALS, PubMsg, Publication, SortSpec};
 
 use crate::fed::FedSource;
+use crate::panes::HScroll;
 use crate::select::{KeySet, Selection};
 use crate::tracks::MAX_COLS;
 
@@ -1147,6 +1148,13 @@ kui_core::state! {
         // publication's, or what the app wrote. Only the totals row's
         // Paint reads it.
         totals_cell: Local<[i128; MAX_TOTALS]>,
+        // A table that pins its first column: where its other columns are
+        // scrolled sideways. Only the three panes' ports read it, in Props.
+        hscroll: HScroll,
+        // Whether a resize drag holds the head: the table keeps its tree's
+        // shape (whole or split) until the drag ends. Only a pinned
+        // table's Measure reads it.
+        dragging: Local<bool>,
         book: Untracked<Book>,
     }
 }
@@ -1212,6 +1220,8 @@ impl TableState {
             sort_cell: cx.local(SortSpec::KEYS),
             widths: cx.local([0; MAX_COLS]),
             totals_cell: cx.local([0; MAX_TOTALS]),
+            hscroll: HScroll::new(cx),
+            dragging: cx.local(false),
             book: Untracked::new(Book {
                 selected_slot: None,
                 pivot: Pivot::None,
@@ -2413,6 +2423,53 @@ impl TableState {
     /// The sums the totals row reads.
     pub(crate) const fn totals_local(&self) -> &Local<[i128; MAX_TOTALS]> {
         &self.totals_cell
+    }
+
+    /// How far a table that pins its first column ([`crate::Table::pinned`])
+    /// shows its other columns scrolled sideways, in points from their
+    /// start, outside the phases: the offset its panes draw, clamped to
+    /// what their widths leave to scroll, so `0` while they fit the table.
+    #[must_use]
+    pub fn sideways(&self, lease: &Lease<'_>) -> f32 {
+        ScrollModel::shown(&self.hscroll, lease, ScrollAxes::Horizontal).offset[0]
+    }
+
+    /// Scroll a pinned table's other columns sideways to `x` points from
+    /// their start (`0` for one that is not finite or is negative). The
+    /// panes draw it clamped to what their widths leave to scroll. Only the
+    /// panes' three ports run (their Props): no Paint. A table whose
+    /// columns come back inside it returns to `0`. Returns whether the
+    /// offset asked for changed.
+    pub fn set_sideways(&mut self, marks: &mut Marks, x: f32) -> bool {
+        self.hscroll.set_x(marks, x)
+    }
+
+    /// What the rows' sideways port last published: the other columns'
+    /// width and the port's box (zero while the table is whole), for
+    /// tests.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sideways_extent(&self, lease: &Lease<'_>) -> kui_widgets::ScrollExtent {
+        self.hscroll.extent(lease)
+    }
+
+    pub(crate) const fn sideways_ref(&self) -> &HScroll {
+        &self.hscroll
+    }
+
+    pub(crate) const fn sideways_mut(&mut self) -> &mut HScroll {
+        &mut self.hscroll
+    }
+
+    /// Whether a resize drag holds the head (a pinned table's Measure).
+    pub(crate) const fn dragging_local(&self) -> &Local<bool> {
+        &self.dragging
+    }
+
+    /// A resize drag on a pinned table's head began (`true`) or ended.
+    pub(crate) fn set_dragging(&mut self, marks: &mut Marks, on: bool) {
+        self.dragging.set(marks, on);
     }
 
     /// Each column's width in points, by its place in the table's columns

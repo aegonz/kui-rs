@@ -7,7 +7,8 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use kui_core::input::{
-    Button as PointerButton, Command, CursorIcon, Event, Handled, Key, Modifiers, NamedKey, Stamp,
+    Button as PointerButton, Command, CursorIcon, Event, Handled, Key, Modifiers, NamedKey, Point,
+    Stamp, WheelPhase,
 };
 use kui_core::layout::{Align, Align2, Axis, Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, RecordReserve, SegmentSpec};
@@ -28,6 +29,7 @@ use kui_widgets::{
 
 use crate::fed::FedSource;
 use crate::kinds;
+use crate::panes::{TableXScroll, XPortNode};
 use crate::state::{
     By, Cell, CellFn, Col, Cursor, FREE, Gesture, InkFn, Level, NO_KEY, Nav, NavKeys, NavOutcome,
     Picked, RowAct, RowAction, RowHit, RowKey, SlotRect, Source, TableAction, TableScroll,
@@ -35,8 +37,9 @@ use crate::state::{
 };
 use crate::tokens::{Role, role_token};
 use crate::tracks::{
-    CELL_PAD_X, ColTrack, DASH, Gutter, LineFit, MAX_ACTIONS, MAX_CHARS, MAX_COLS, MIN_COL_W,
-    TrackCache, all_cols_mask, compute_tracks_masked, mark_text, preshape_words, select_col_mask,
+    CELL_PAD_X, ColTrack, DASH, Gutter, LineFit, MAX_ACTIONS, MAX_CHARS, MAX_COLS, MIN_COL_W, Pane,
+    TrackCache, all_cols_mask, compute_tracks_masked, mark_text, pinned_fit, port_width,
+    preshape_words, select_col_mask,
 };
 
 type TableMarker<S, R, P, A, RA, SE> = PhantomData<fn(&S, &R, P, A, RA, SE)>;
@@ -68,6 +71,7 @@ pub struct Table<S, R, OnPick = (), OnAct = (), OnRowAct = (), OnSort = (), OnSe
     on_select: OnSelect,
     resizable: bool,
     totals: Option<Totals>,
+    pinned: u8,
 }
 
 impl<S, R, P: Copy, A: Copy, RA: Copy, SO: Copy, SE: Copy> Clone for Table<S, R, P, A, RA, SO, SE> {
@@ -104,6 +108,7 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq, SO: PartialEq, SE: Partial
             && self.on_sort == other.on_sort
             && self.resizable == other.resizable
             && self.totals == other.totals
+            && self.pinned == other.pinned
     }
 }
 
@@ -124,6 +129,7 @@ impl<S, R, P, A, RA, SO, SE> fmt::Debug for Table<S, R, P, A, RA, SO, SE> {
             .field("head_height", &self.head_height)
             .field("resizable", &self.resizable)
             .field("totals", &self.totals)
+            .field("pinned", &self.pinned)
             .finish_non_exhaustive()
     }
 }
@@ -182,6 +188,7 @@ impl<S, R> Table<S, R> {
             on_select: (),
             resizable: false,
             totals: None,
+            pinned: 0,
         }
     }
 }
@@ -363,6 +370,7 @@ impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
             on_select: self.on_select,
             resizable: self.resizable,
             totals: self.totals,
+            pinned: self.pinned,
         }
     }
 
@@ -400,6 +408,7 @@ impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
             on_select: self.on_select,
             resizable: self.resizable,
             totals: self.totals,
+            pinned: self.pinned,
         }
     }
 
@@ -433,6 +442,7 @@ impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
             on_select: self.on_select,
             resizable: self.resizable,
             totals: self.totals,
+            pinned: self.pinned,
         }
     }
 
@@ -478,6 +488,7 @@ impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
             on_select: self.on_select,
             resizable: self.resizable,
             totals: self.totals,
+            pinned: self.pinned,
         }
     }
 
@@ -519,6 +530,7 @@ impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
             on_select,
             resizable: self.resizable,
             totals: self.totals,
+            pinned: self.pinned,
         }
     }
 
@@ -561,6 +573,46 @@ impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
         self
     }
 
+    /// Pin the first `columns` columns (`0` or `1`; default `0`): with
+    /// `1`, the first column stays where it is and the others scroll
+    /// sideways under it, by a sideways wheel or
+    /// [`TableState::set_sideways`], while they overflow the table. The
+    /// table then hides no column for its width: the priority tiers
+    /// ([`Col::priority`]) are off, and a resize drag widens a column past
+    /// the table's width (the first one as far as leaves a narrow column's
+    /// room beside it). There is no sideways scroll without a pinned
+    /// column yet, and no scrollbar for it.
+    ///
+    /// While the columns fit, the table is as one without it: one node a
+    /// row, a tick repaints one. Once they overflow (a narrower table, a
+    /// wider column), each row is two nodes: the first column with the
+    /// stale mark, the alert fill and the action keys at a fixed x, and the
+    /// others in a sideways port, which the head and the totals row share.
+    /// A tick then repaints both halves of its row; a sideways scroll moves
+    /// three ports and repaints nothing. The table changes between the two
+    /// once a crossing (2 points short of fitting before it goes back),
+    /// and not during a resize drag: the drag keeps the shape it began
+    /// with until the pointer goes up. Going back to whole scrolls back to
+    /// the start.
+    ///
+    /// Each half of a row takes its own presses: a press binds the row
+    /// either way, but a double click whose two clicks land on different
+    /// halves does not activate it.
+    ///
+    /// # Panics
+    ///
+    /// If `columns` is over `1` (at compile time when the table is built
+    /// in a constant).
+    #[must_use]
+    pub const fn pinned(mut self, columns: u8) -> Self {
+        assert!(
+            columns <= 1,
+            "kui-table pins at most 1 column (Table::pinned)"
+        );
+        self.pinned = columns;
+        self
+    }
+
     #[must_use]
     const fn effective_head_h(&self, row_h: f32) -> f32 {
         match self.head_height {
@@ -584,6 +636,11 @@ where
 
     fn spec(&self) -> MountSpec {
         let mut flags = NodeFlags::POINTER | NodeFlags::SCROLLS_Y;
+        // A pinned table scrolls its other columns sideways: a sideways
+        // wheel sequence that begins at their edge stays with it.
+        if self.pinned != 0 {
+            flags |= NodeFlags::SCROLLS_X;
+        }
         if !self.keys.is_empty() {
             // A press on the table takes the focus, as on an entry field.
             flags |= NodeFlags::FOCUSABLE | NodeFlags::KEYS | NodeFlags::CLICK_FOCUS;
@@ -601,6 +658,8 @@ where
             cols_len: StdCell::new(usize::MAX),
             held_keys: 0,
             rows_node: None,
+            split: Split::whole(),
+            wheel: WheelLock::OPEN,
             _marker: PhantomData,
         }
     }
@@ -678,7 +737,96 @@ pub struct TableBody<S, R, P = (), A = (), RA = (), SO = (), SE = ()> {
     held_keys: u16,
     /// The `Rows` node, as the last Build mounted it.
     rows_node: Option<NodeId>,
+    /// A pinned table's shape: whole, or split into panes.
+    split: Split,
+    /// The axis of the wheel sequence a pinned table moves along.
+    wheel: WheelLock,
     _marker: TableBodyMarker<S, R, P, A, RA, SO, SE>,
+}
+
+/// A pinned table's shape ([`Table::pinned`]): split into panes while its
+/// columns overflow it, else whole.
+struct Split {
+    /// Whether the last Build split the table.
+    built: StdCell<bool>,
+    /// Whether the last Measure asked for a split.
+    desired: StdCell<bool>,
+    /// The pinned column's box width, as the last Measure laid it out:
+    /// where Place puts the head's and the totals row's ports.
+    pinned_w: StdCell<f32>,
+    /// The head's and the totals row's ports, as the last Build mounted
+    /// them (none while whole).
+    head_port: Option<NodeId>,
+    totals_port: Option<NodeId>,
+}
+
+impl Split {
+    const fn whole() -> Self {
+        Self {
+            built: StdCell::new(false),
+            desired: StdCell::new(false),
+            pinned_w: StdCell::new(0.0),
+            head_port: None,
+            totals_port: None,
+        }
+    }
+}
+
+/// How far short of fitting the columns must come before a split table
+/// goes back to whole, in points: a width that wavers about the edge
+/// does not rebuild each frame.
+const SPLIT_HYSTERESIS: f32 = 2.0;
+
+/// Whether a pinned table's columns, `total` points with the action rail,
+/// call for a split in a table `width` wide, `split` now. It splits past
+/// the half point a whole row's last column may run over its room (as
+/// [`compute_tracks_masked`] allows), and goes back once the columns fit
+/// with [`SPLIT_HYSTERESIS`] to spare.
+fn wants_split(split: bool, total: f32, width: f32) -> bool {
+    if split {
+        total > width - SPLIT_HYSTERESIS
+    } else {
+        total > width + 0.5
+    }
+}
+
+/// The axis a wheel sequence moves a pinned table along: picked by its
+/// first wheel that moves (which dispatch cuts to its dominant axis), and
+/// kept for the rest, which come whole (both axes) to the node that took
+/// it. Momentum after the fingers lift is the same sequence.
+#[derive(Clone, Copy, Debug)]
+struct WheelLock {
+    axis: Option<Axis>,
+    lifted: bool,
+}
+
+impl WheelLock {
+    const OPEN: Self = Self {
+        axis: None,
+        lifted: false,
+    };
+}
+
+/// The axis `delta` moves most along: the vertical on a tie, as dispatch
+/// cuts a wheel; `None` for one that moves neither way.
+fn dominant(delta: Point) -> Option<Axis> {
+    let dx = if delta.x.is_finite() {
+        delta.x.abs()
+    } else {
+        0.0
+    };
+    let dy = if delta.y.is_finite() {
+        delta.y.abs()
+    } else {
+        0.0
+    };
+    if dx > dy {
+        Some(Axis::Row)
+    } else if dy > 0.0 {
+        Some(Axis::Column)
+    } else {
+        None
+    }
 }
 
 impl<S, R, P, A, RA, SO, SE> TableBody<S, R, P, A, RA, SO, SE> {
@@ -689,6 +837,15 @@ impl<S, R, P, A, RA, SO, SE> TableBody<S, R, P, A, RA, SO, SE> {
     #[must_use]
     pub fn active_cols_mask(&self) -> u32 {
         self.built_mask.get()
+    }
+
+    /// Whether the last Build split a pinned table into panes (for
+    /// tests).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_split(&self) -> bool {
+        self.split.built.get()
     }
 }
 
@@ -714,6 +871,59 @@ where
             .and_then(|rows| rows.slot_node(slot))
             .and_then(|node| lease.body::<SlotRowBody<S, R, P, A, RA, SE>>(node))
             .is_some_and(|body| body.last_key == key && body.last_level != Level::Blank)
+    }
+
+    /// A wheel on a pinned table: along the axis its sequence took
+    /// ([`WheelLock`]), sideways through the table's sideways scroll, down
+    /// through the rows' own move. Taken when it moved something; at an
+    /// edge it goes on (a sequence begun there stays with the table, which
+    /// scrolls both ways).
+    fn pinned_wheel(
+        &mut self,
+        cx: &mut EventCx<'_>,
+        table: Table<S, R, P, A, RA, SO, SE>,
+        delta: Point,
+        phase: WheelPhase,
+    ) -> Handled {
+        if phase == WheelPhase::Began || (phase == WheelPhase::MomentumBegan && !self.wheel.lifted)
+        {
+            self.wheel = WheelLock::OPEN;
+        }
+        let axis = if phase == WheelPhase::None {
+            // A wheel click is a sequence of its own.
+            dominant(delta)
+        } else {
+            if self.wheel.axis.is_none() {
+                self.wheel.axis = dominant(delta);
+            }
+            self.wheel.axis
+        };
+        if phase == WheelPhase::Ended {
+            self.wheel.lifted = true;
+        }
+        if phase.ends() {
+            self.wheel = WheelLock::OPEN;
+        }
+        let moved = match axis {
+            Some(Axis::Row) if delta.x.is_finite() && delta.x != 0.0 => {
+                let at = TableXScroll(table.source.table);
+                cx.update(at.state(), |s, marks| {
+                    at.scroll_by(s, marks, ScrollAxes::Horizontal, [-delta.x, 0.0])[0]
+                })
+            }
+            Some(Axis::Column) if delta.y.is_finite() && delta.y != 0.0 => {
+                let at = TableScroll(table.source);
+                cx.update(at.state(), |s, marks| {
+                    at.scroll_by(s, marks, ScrollAxes::Vertical, [0.0, -delta.y])[1]
+                })
+            }
+            _ => None,
+        };
+        if moved.unwrap_or(0.0) == 0.0 {
+            Handled::No
+        } else {
+            Handled::Yes
+        }
     }
 
     fn handle_key(
@@ -859,17 +1069,33 @@ where
         let head_h = table.effective_head_h(row_h);
 
         let full = all_cols_mask(table.cols.len());
-        let col_mask = if self.cols_len.get() != table.cols.len() {
+        let tiered = if self.cols_len.get() != table.cols.len() {
             self.cols_len.set(table.cols.len());
             self.desired_mask.set(full);
             full
         } else {
             self.desired_mask.get() & full
         };
+        // A pinned table hides no column: it scrolls them sideways.
+        let pinned = table.pinned != 0;
+        let col_mask = if pinned { full } else { tiered };
         self.built_mask.set(col_mask);
+        if !pinned {
+            self.split.desired.set(false);
+        }
+        let split = pinned && self.split.desired.get();
+        let lens = table.source.table;
+        if self.split.built.replace(split) && !split {
+            // Back to whole: the panes go, and the sideways scroll goes
+            // back to its start with nothing to scroll.
+            cx.update(lens.state(), move |s, marks| {
+                lens.get_mut(s).sideways_mut().reset(marks);
+            });
+        }
+        let pane = if split { Pane::Pinned } else { Pane::Whole };
 
         let mut ui = Ui::new(cx.kids(), rd, table.look);
-        ui.add(TableHeadNode {
+        let head = TableHeadNode {
             cols: table.cols,
             col_mask,
             actions: table.actions,
@@ -880,7 +1106,23 @@ where
             scrollbar: table.scrollbar,
             on_sort: table.on_sort,
             resizable: table.resizable,
-        });
+            pane,
+            pinned,
+        };
+        ui.add(head);
+        // Split: the head's other columns, in the sideways port.
+        self.split.head_port = if split {
+            ui.add(XPortNode {
+                at: TableXScroll(lens),
+                publishes: false,
+                child: TableHeadNode {
+                    pane: Pane::Main,
+                    ..head
+                },
+            })
+        } else {
+            None
+        };
         let mut rows_node = None;
         // Its keys are the table's own: the cursor's, from a focused
         // control in a cell too.
@@ -910,13 +1152,15 @@ where
                     on_select: table.on_select,
                     on_activate: table.on_activate,
                     on_action: table.on_action,
+                    split,
                 });
             });
         self.rows_node = rows_node;
         // Pinned under the rows, outside their scroll. None without
         // `.totals()`: such a table's tree is as it was.
+        self.split.totals_port = None;
         if let Some(totals) = table.totals {
-            ui.add(TotalsNode {
+            let row = TotalsNode {
                 cols: table.cols,
                 col_mask,
                 actions: table.actions,
@@ -928,7 +1172,20 @@ where
                 text: table.text,
                 row_h,
                 scrollbar: table.scrollbar,
-            });
+                pane,
+            };
+            ui.add(row);
+            // Split: its other columns, in the sideways port.
+            if split {
+                self.split.totals_port = ui.add(XPortNode {
+                    at: TableXScroll(lens),
+                    publishes: false,
+                    child: TotalsNode {
+                        pane: Pane::Main,
+                        ..row
+                    },
+                });
+            }
         }
     }
 
@@ -943,22 +1200,9 @@ where
         let totals_h = if table.totals.is_some() { row_h } else { 0.0 };
         let c = cx.constraints();
 
-        // Column priority tiers (MT-D3 §3.4): check whether the set of columns
-        // fitting `c.max.width` differs from what `Build` last named.
-        let gutter = Gutter::new(table.scrollbar, || table.look.scroll_metrics(rd));
-        let widths = rd.local(st.widths_local());
-        let desired = select_col_mask(
-            cx,
-            table.cols,
-            widths,
-            table.actions,
-            table.figures,
-            table.text,
-            gutter,
-            c.max.width,
-        );
-        if desired != self.built_mask.get() && cx.request_build() {
-            self.desired_mask.set(desired);
+        // The size this Measure returns when it asks for a Build: the box,
+        // or the constant height under an unbounded one.
+        let asked = || {
             let width = if c.max.width.is_finite() {
                 c.max.width
             } else {
@@ -969,7 +1213,61 @@ where
             } else {
                 (head_h + f32::from(slots) * row_h + totals_h).max(c.min.height)
             };
-            return c.constrain(Size::new(width, height));
+            c.constrain(Size::new(width, height))
+        };
+        let gutter = Gutter::new(table.scrollbar, || table.look.scroll_metrics(rd));
+        let widths = rd.local(st.widths_local());
+        // A split table's sideways port width, between the pinned column and
+        // the action rail.
+        let mut port_w = None;
+        if table.pinned == 0 {
+            // Column priority tiers (MT-D3 §3.4): check whether the set of
+            // columns fitting `c.max.width` differs from what `Build` last
+            // named.
+            let desired = select_col_mask(
+                cx,
+                table.cols,
+                widths,
+                table.actions,
+                table.figures,
+                table.text,
+                gutter,
+                c.max.width,
+            );
+            if desired != self.built_mask.get() && cx.request_build() {
+                self.desired_mask.set(desired);
+                return asked();
+            }
+        } else {
+            // A pinned table splits while its columns overflow it, and
+            // keeps its shape through a resize drag.
+            let fit = pinned_fit(
+                cx,
+                table.cols,
+                widths,
+                table.actions,
+                table.figures,
+                table.text,
+                gutter,
+            );
+            let built = self.split.built.get();
+            let want = if *rd.local(st.dragging_local()) {
+                built
+            } else {
+                c.max.width.is_finite()
+                    && table.cols.len() > 1
+                    && wants_split(built, fit.total, c.max.width)
+            };
+            if want != built && cx.request_build() {
+                self.split.desired.set(want);
+                return asked();
+            }
+            self.split
+                .pinned_w
+                .set(fit.pinned.min(fit.room(c.max.width)));
+            if built {
+                port_w = Some(fit.port(c.max.width));
+            }
         }
 
         let Some(head) = cx.first_child() else {
@@ -986,6 +1284,12 @@ where
             }
         };
         let head_size = cx.measure(head, head_c);
+        // Split: the head's port beside its pinned column.
+        let mut before_scroll = head;
+        if let (Some(w), Some(port)) = (port_w, self.split.head_port) {
+            let _ = cx.measure(port, Constraints::tight(Size::new(w, head_size.height)));
+            before_scroll = port;
+        }
 
         let width = if c.max.width.is_finite() {
             c.max.width
@@ -999,7 +1303,7 @@ where
         };
         let size = c.constrain(Size::new(width, height));
 
-        if let Some(scroll) = cx.next_sibling(head) {
+        if let Some(scroll) = cx.next_sibling(before_scroll) {
             // The totals row keeps its height while the head leaves room
             // for it; the rows' scroll takes the rest.
             let below = (size.height - head_size.height).max(0.0);
@@ -1010,21 +1314,39 @@ where
                 && let Some(totals) = cx.next_sibling(scroll)
             {
                 let _ = cx.measure(totals, Constraints::tight(Size::new(size.width, totals_h)));
+                if let (Some(w), Some(port)) = (port_w, self.split.totals_port) {
+                    let _ = cx.measure(port, Constraints::tight(Size::new(w, totals_h)));
+                }
             }
         }
         size
     }
 
-    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        // A split table's ports sit past its pinned column, which a resize
+        // moves: its Place reads the widths too.
+        if self.split.built.get() {
+            let table = rd.widget::<Table<S, R, P, A, RA, SO, SE>>();
+            let _ = rd.local(rd.field(table.source.table).widths_local());
+        }
+        let x = self.split.pinned_w.get();
         if let Some(head) = cx.first_child() {
             cx.place(head, 0.0, 0.0);
             let head_h = cx.child_size(head).height;
-            if let Some(scroll) = cx.next_sibling(head) {
+            let mut before_scroll = head;
+            if let Some(port) = self.split.head_port {
+                cx.place(port, x, 0.0);
+                before_scroll = port;
+            }
+            if let Some(scroll) = cx.next_sibling(before_scroll) {
                 cx.place(scroll, 0.0, head_h);
                 // The totals row, where one is mounted, under the rows.
                 if let Some(totals) = cx.next_sibling(scroll) {
                     let y = head_h + cx.child_size(scroll).height;
                     cx.place(totals, 0.0, y);
+                    if let Some(port) = self.split.totals_port {
+                        cx.place(port, x, y);
+                    }
                 }
             }
         }
@@ -1036,6 +1358,9 @@ where
         };
         let table = *table;
         match *event {
+            Event::Wheel { delta, phase, .. } if table.pinned != 0 => {
+                self.pinned_wheel(cx, *table, delta, phase)
+            }
             Event::Wheel { delta, .. } => {
                 if !delta.y.is_finite() || delta.y == 0.0 {
                     return Handled::No;
@@ -1091,6 +1416,10 @@ struct TableHeadNode<S, SO> {
     scrollbar: bool,
     on_sort: SO,
     resizable: bool,
+    /// The columns it lays out: a split table has two heads.
+    pane: Pane,
+    /// Whether the table pins its first column ([`Table::pinned`]).
+    pinned: bool,
 }
 
 impl<S, SO: Copy> Clone for TableHeadNode<S, SO> {
@@ -1113,6 +1442,17 @@ impl<S, SO: PartialEq> PartialEq for TableHeadNode<S, SO> {
             && self.scrollbar == other.scrollbar
             && self.on_sort == other.on_sort
             && self.resizable == other.resizable
+            && self.pane == other.pane
+            && self.pinned == other.pinned
+    }
+}
+
+/// Whether the column at `place` is one `pane` lays out.
+const fn in_pane(pane: Pane, place: usize) -> bool {
+    match pane {
+        Pane::Whole => true,
+        Pane::Pinned => place == 0,
+        Pane::Main => place != 0,
     }
 }
 
@@ -1156,29 +1496,33 @@ impl<S: State, SO: TableAction<SortSpec>> Widget for TableHeadNode<S, SO> {
     type Body = TableHeadBody<S, SO>;
 
     fn spec(&self) -> MountSpec {
-        let title_bytes: u32 = self
+        // A title cut with an ellipsis draws up to 2 glyphs more than its
+        // bytes (the three dots replace at least one character).
+        let title_glyphs: u32 = self
             .cols
             .iter()
-            .map(|c| {
+            .enumerate()
+            .filter(|&(place, _)| in_pane(self.pane, place))
+            .map(|(_, c)| {
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "column titles are short static strings"
                 )]
                 {
-                    c.title.len() as u32
+                    c.title.len() as u32 + 2
                 }
             })
             .sum();
-        // A title cut with an ellipsis draws up to 2 glyphs more than its
-        // bytes (the three dots replace at least one character).
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "cols.len() <= MAX_COLS (32)"
-        )]
-        let ellipsis_glyphs = 2 * self.cols.len() as u32;
+        // The fill and the scrolled shadow: a split table's scrolled head
+        // draws neither.
+        let quads = if self.pane == Pane::Main {
+            0
+        } else {
+            1 + Part::TABLE_HEAD.cap()
+        };
         let mut reserve = RecordReserve::NONE
-            .records(KindId::Quad, 1 + Part::TABLE_HEAD.cap())
-            .glyph_run(title_bytes + ellipsis_glyphs);
+            .records(KindId::Quad, quads)
+            .glyph_run(title_glyphs);
         // The sort mark: one icon, one glyph.
         if SO::SET {
             reserve = reserve.glyph_run(1);
@@ -1299,8 +1643,10 @@ impl<S, SO> TableHeadBody<S, SO> {
     /// fraction. The most is the column's width with all the room the shown
     /// columns leave before the action keys: wider, the table would show
     /// fewer columns, maybe the dragged one, so a drag never changes which
-    /// columns show.
-    fn drag_from(&self, place: u8, was: u16) -> Option<(u16, u16)> {
+    /// columns show. A table that pins its first column (`pinned`) scrolls
+    /// the others: one of them widens as far as a width goes, and the
+    /// pinned one as far as leaves a least column's room beside it.
+    fn drag_from(&self, place: u8, was: u16, pinned: bool) -> Option<(u16, u16)> {
         let tracks = self.tracks.borrow();
         let shown = tracks.as_slice();
         let track = shown.iter().find(|track| track.col_idx == place)?;
@@ -1315,7 +1661,11 @@ impl<S, SO> TableHeadBody<S, SO> {
             .map_or(0.0, |last| (tracks.room - last.x1).max(0.0));
         // A sliver under the room: the tiers add the same widths in
         // another order.
-        let most = (laid + free - 1.0 / 64.0).floor();
+        let most = match (pinned, place) {
+            (false, _) => (laid + free - 1.0 / 64.0).floor(),
+            (true, 0) => (tracks.room - MIN_COL_W).floor(),
+            (true, _) => f32::from(u16::MAX),
+        };
         // A width under the least is laid out at the least: with no room
         // for the least, no width past the start fits (the Move caps at the
         // start).
@@ -1343,6 +1693,18 @@ impl<S: State, SO: TableAction<SortSpec>> TableHeadBody<S, SO> {
         cx.update(lens.state(), |s, marks| {
             lens.get_mut(s)
                 .set_column_width(marks, usize::from(place), width);
+        });
+    }
+
+    /// A resize drag on a pinned table's head began (`on`) or ended: the
+    /// table keeps its shape while one holds the head.
+    fn set_dragging(cx: &mut EventCx<'_>, head: &TableHeadNode<S, SO>, on: bool) {
+        if !head.pinned {
+            return;
+        }
+        let lens = head.table;
+        cx.update(lens.state(), |s, marks| {
+            lens.get_mut(s).set_dragging(marks, on);
         });
     }
 
@@ -1394,6 +1756,7 @@ impl<S: State, SO: TableAction<SortSpec>> Body for TableHeadBody<S, SO> {
             LineFit::head(head.head_h),
             Gutter::new(head.scrollbar, || head.look.scroll_metrics(rd)),
             c.max.width,
+            head.pane,
         );
         // A hidden (zero-height) header paints nothing, so shapes no title.
         // A sortable head keeps the mark's room beside every title, so a
@@ -1425,16 +1788,20 @@ impl<S: State, SO: TableAction<SortSpec>> Body for TableHeadBody<S, SO> {
         // resize wrote paints them again, though the head's size stays.
         let _ = rd.local(rd.field(head.table).widths_local());
 
-        // Flat head background token (no recipe read at offset 0).
-        cx.fill_rect(
-            [0.0, 0.0, size.width, size.height],
-            look.paint(role_token(Role::HeadBg)),
-        );
+        // A split table's scrolled head draws its titles over the pinned
+        // head's fill and shadow, which span the table.
+        let backed = head.pane != Pane::Main;
+        if backed {
+            // Flat head background token (no recipe read at offset 0).
+            cx.fill_rect(
+                [0.0, 0.0, size.width, size.height],
+                look.paint(role_token(Role::HeadBg)),
+            );
+        }
 
         // TABLE_HEAD part's scrolled shadow strip, read & drawn only while
         // vertically scrolled (`at_start[1] == false`).
-        let at_start = *rd.local(rd.field(head.table).list_ref().at_start());
-        if !at_start {
+        if backed && !*rd.local(rd.field(head.table).list_ref().at_start()) {
             let recipe = look.recipe(rd, Part::TABLE_HEAD, Finish::Neutral);
             let _ = paint_part(
                 cx,
@@ -1533,7 +1900,7 @@ impl<S: State, SO: TableAction<SortSpec>> Body for TableHeadBody<S, SO> {
                     && let Some(place) = self.edge_at(at.x)
                 {
                     let was = Self::width_of(cx, &head, place);
-                    if let Some((start, most)) = self.drag_from(place, was) {
+                    if let Some((start, most)) = self.drag_from(place, was, head.pinned) {
                         self.press = HeadPress::Resize {
                             place,
                             x: at.x,
@@ -1541,6 +1908,7 @@ impl<S: State, SO: TableAction<SortSpec>> Body for TableHeadBody<S, SO> {
                             most,
                             was,
                         };
+                        Self::set_dragging(cx, &head, true);
                         cx.capture();
                         return Handled::Yes;
                     }
@@ -1585,6 +1953,7 @@ impl<S: State, SO: TableAction<SortSpec>> Body for TableHeadBody<S, SO> {
             } => match self.press {
                 HeadPress::Resize { .. } => {
                     self.press = HeadPress::None;
+                    Self::set_dragging(cx, &head, false);
                     Handled::Yes
                 }
                 HeadPress::Sort(_) => Handled::Yes,
@@ -1615,6 +1984,7 @@ impl<S: State, SO: TableAction<SortSpec>> Body for TableHeadBody<S, SO> {
             Event::Cancel => {
                 if let HeadPress::Resize { place, was, .. } = self.press {
                     Self::set_width(cx, &head, place, was);
+                    Self::set_dragging(cx, &head, false);
                 }
                 self.press = HeadPress::None;
                 Handled::No
@@ -1651,6 +2021,9 @@ struct RowsNode<S, R, P, A, RA, SE> {
     on_select: SE,
     on_activate: A,
     on_action: RA,
+    /// Split into panes: the slots draw the pinned column, and the other
+    /// columns draw in the sideways port.
+    split: bool,
 }
 
 impl<S, R, P: Copy, A: Copy, RA: Copy, SE: Copy> Clone for RowsNode<S, R, P, A, RA, SE> {
@@ -1685,6 +2058,7 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq, SE: PartialEq> PartialEq
             && self.on_select == other.on_select
             && self.on_activate == other.on_activate
             && self.on_action == other.on_action
+            && self.split == other.split
     }
 }
 
@@ -1721,6 +2095,8 @@ where
         RowsBody {
             placed_for: None,
             slot_nodes: Vec::new(),
+            port: None,
+            pinned_w: StdCell::new(0.0),
             _marker: PhantomData,
         }
     }
@@ -1745,6 +2121,12 @@ pub struct RowsBody<S, R, P = (), A = (), RA = (), SE = ()> {
     placed_for: Option<kui_core::phase::Lens<S, TableState>>,
     /// Each slot's node, by slot index, as the last Build mounted them.
     slot_nodes: Vec<Option<NodeId>>,
+    /// A split table's sideways port, after the slots, as the last Build
+    /// mounted it.
+    port: Option<NodeId>,
+    /// The pinned column's box width, as the last Measure laid it out:
+    /// where Place puts the port.
+    pinned_w: StdCell<f32>,
     _marker: TableMarker<S, R, P, A, RA, SE>,
 }
 
@@ -1796,34 +2178,60 @@ where
         // crossing rebuilds): it grows only at the first.
         self.slot_nodes.clear();
         self.slot_nodes.reserve(usize::from(rows.slots));
+        let row = SlotRow {
+            slot: 0,
+            cols: rows.cols,
+            col_mask: rows.col_mask,
+            actions: rows.actions,
+            source: rows.source,
+            cell: rows.cell,
+            ink: rows.ink,
+            words: rows.words,
+            texts: rows.texts,
+            figures: rows.figures,
+            text: rows.text,
+            row_h: rows.row_h,
+            alerts: rows.alerts,
+            scrollbar: rows.scrollbar,
+            on_pick: rows.on_pick,
+            on_select: rows.on_select,
+            on_activate: rows.on_activate,
+            on_action: rows.on_action,
+            pane: if rows.split {
+                Pane::Pinned
+            } else {
+                Pane::Whole
+            },
+        };
         for slot in 0..rows.slots {
             let node = ui.add(
-                SlotRow {
-                    slot,
-                    cols: rows.cols,
-                    col_mask: rows.col_mask,
-                    actions: rows.actions,
-                    source: rows.source,
-                    cell: rows.cell,
-                    ink: rows.ink,
-                    words: rows.words,
-                    texts: rows.texts,
-                    figures: rows.figures,
-                    text: rows.text,
-                    row_h: rows.row_h,
-                    alerts: rows.alerts,
-                    scrollbar: rows.scrollbar,
-                    on_pick: rows.on_pick,
-                    on_select: rows.on_select,
-                    on_activate: rows.on_activate,
-                    on_action: rows.on_action,
-                }
-                // The alerts flag decides the mount-fixed WAKES bit, so it
-                // is part of the key: flipping it remounts the slot.
-                .key(u64::from(slot) | (u64::from(rows.alerts) << 16)),
+                SlotRow { slot, ..row }
+                    // The alerts flag decides the mount-fixed WAKES bit, so
+                    // it is part of the key: flipping it remounts the slot.
+                    .key(u64::from(slot) | (u64::from(rows.alerts) << 16)),
             );
             self.slot_nodes.push(node);
         }
+        // Split: the other columns' slots, in the sideways port, over the
+        // pinned slots (they take the presses between the pinned column
+        // and the keys).
+        self.port = if rows.split {
+            ui.add(XPortNode {
+                at: TableXScroll(rows.source.table),
+                publishes: true,
+                child: MainPaneNode {
+                    slots: rows.slots,
+                    row: SlotRow {
+                        actions: &[],
+                        alerts: false,
+                        pane: Pane::Main,
+                        ..row
+                    },
+                },
+            })
+        } else {
+            None
+        };
         drop(ui);
         // Past the pool the rows realized follow the viewport. One this
         // body is measured under that needs rows the writers did not
@@ -1875,6 +2283,11 @@ where
             LineFit::row(rows.row_h),
             Gutter::new(rows.scrollbar, || rows.look.scroll_metrics(rd)),
             c.max.width,
+            if rows.split {
+                Pane::Pinned
+            } else {
+                Pane::Whole
+            },
         );
         preshape_words(cx, &tracks, rows.words, rows.text);
 
@@ -1933,6 +2346,18 @@ where
             idx += 1;
             child = cx.next_sibling(node);
         }
+        // Split: the sideways port, past the pinned column and before the
+        // keys, as tall as the most rows the body places, so a count
+        // change never measures it again.
+        if let Some(port) = self.port {
+            let pinned_w = tracks.as_slice().first().map_or(0.0, |t| t.x1);
+            self.pinned_w.set(pinned_w);
+            let port_c = Size::new(
+                port_width(tracks.room, pinned_w),
+                pos_y(BODY_ROWS, 0, pitch),
+            );
+            let _ = cx.measure(port, Constraints::tight(port_c));
+        }
         size
     }
 
@@ -1981,6 +2406,11 @@ where
             }
             idx += 1;
             child = cx.next_sibling(node);
+        }
+        // Split: the port past the pinned column, which a resize moves.
+        if let Some(port) = self.port {
+            let _ = rd.local(st.widths_local());
+            cx.place(port, self.pinned_w.get(), 0.0);
         }
     }
 
@@ -2043,6 +2473,142 @@ where
                 Align2::new(Align::Min, Align::Center),
                 muted,
             );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A split table's scrolled rows (`MainPane`)
+// ---------------------------------------------------------------------------
+
+/// The other columns of a split table's rows ([`Table::pinned`]): a slot
+/// node a pool slot, under the rows' sideways port, each drawing its row's
+/// columns past the first, from x 0, with no keys. They take the presses
+/// over those columns (in their own coordinates, as a whole row's would).
+struct MainPaneNode<S, R, P, A, RA, SE> {
+    slots: u16,
+    /// What each slot draws, but its index.
+    row: SlotRow<S, R, P, A, RA, SE>,
+}
+
+impl<S, R, P: Copy, A: Copy, RA: Copy, SE: Copy> Clone for MainPaneNode<S, R, P, A, RA, SE> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S, R, P: Copy, A: Copy, RA: Copy, SE: Copy> Copy for MainPaneNode<S, R, P, A, RA, SE> {}
+
+impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq, SE: PartialEq> PartialEq
+    for MainPaneNode<S, R, P, A, RA, SE>
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.slots == other.slots && self.row == other.row
+    }
+}
+
+impl<S, R, P, A, RA, SE> Widget for MainPaneNode<S, R, P, A, RA, SE>
+where
+    S: State,
+    R: Send + 'static,
+    P: TableAction<Picked>,
+    SE: TableAction<Selected>,
+    A: TableAction<RowHit>,
+    RA: TableAction<RowAct>,
+{
+    type Body = MainPaneBody<S, R, P, A, RA, SE>;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            flags: NodeFlags::NONE,
+            reserve: RecordReserve::NONE,
+            ..MountSpec::new(kinds::MAIN_PANE).segment(SegmentSpec {
+                overlay: false,
+                root: false,
+            })
+        }
+    }
+
+    fn make() -> MainPaneBody<S, R, P, A, RA, SE> {
+        MainPaneBody(PhantomData)
+    }
+}
+
+/// The body of [`MainPaneNode`]: it measures and places its slots as
+/// `Rows` does the pinned ones, from the same cells (which slots show a
+/// row in Measure, where in Place).
+struct MainPaneBody<S, R, P, A, RA, SE>(TableMarker<S, R, P, A, RA, SE>);
+
+impl<S, R, P, A, RA, SE> Body for MainPaneBody<S, R, P, A, RA, SE>
+where
+    S: State,
+    R: Send + 'static,
+    P: TableAction<Picked>,
+    SE: TableAction<Selected>,
+    A: TableAction<RowHit>,
+    RA: TableAction<RowAct>,
+{
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let pane = rd.widget::<MainPaneNode<S, R, P, A, RA, SE>>();
+        let row = pane.row;
+        let mut ui = Ui::new(cx.kids(), rd, pane.look);
+        for slot in 0..pane.slots {
+            ui.add(SlotRow { slot, ..row }.key(u64::from(slot)));
+        }
+    }
+
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let pane = rd.widget::<MainPaneNode<S, R, P, A, RA, SE>>();
+        let row = pane.row;
+        let st = rd.field(row.source.table);
+        let live = rd.local(st.live_local());
+        let c = cx.constraints();
+        let widths = rd.local(st.widths_local());
+        let tracks = compute_tracks_masked(
+            cx,
+            row.cols,
+            row.col_mask,
+            widths,
+            &[],
+            row.figures,
+            row.text,
+            LineFit::row(row.row_h),
+            Gutter::new(row.scrollbar, || pane.look.scroll_metrics(rd)),
+            f32::INFINITY,
+            Pane::Main,
+        );
+        preshape_words(cx, &tracks, row.words, row.text);
+        let size = c.constrain(Size::new(tracks.total_width, c.max.height));
+        let pitch = snap_pitch(row.row_h, cx.scale());
+        let slot_c = Constraints::tight(Size::new(size.width, pitch));
+        let mut child = cx.first_child();
+        let mut idx = 0_usize;
+        while let Some(node) = child {
+            if live.get(idx).copied().unwrap_or(false) {
+                let _ = cx.measure(node, slot_c);
+            }
+            idx += 1;
+            child = cx.next_sibling(node);
+        }
+        size
+    }
+
+    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let pane = rd.widget::<MainPaneNode<S, R, P, A, RA, SE>>();
+        let st = rd.field(pane.row.source.table);
+        let base = *rd.local(st.list_ref().base_local());
+        let layout = rd.local(st.layout_local());
+        let pitch = snap_pitch(pane.row.row_h, cx.scale());
+        let mut child = cx.first_child();
+        let mut idx = 0_usize;
+        while let Some(node) = child {
+            if let Some(&pos) = layout.get(idx)
+                && pos != FREE
+            {
+                cx.place(node, 0.0, pos_y(pos, base, pitch));
+            }
+            idx += 1;
+            child = cx.next_sibling(node);
         }
     }
 }
@@ -2305,6 +2871,8 @@ impl<S: State, R: Send + 'static> Body for HoverBody<S, R> {
             LineFit::row(props.row_h),
             Gutter::new(props.scrollbar, || props.look.scroll_metrics(rd)),
             size.width,
+            // The keys sit where a pinned slot draws them too.
+            Pane::Whole,
         );
         self.tracks.set(tracks);
         size
@@ -2464,6 +3032,8 @@ struct SlotRow<S, R, P, A, RA, SE> {
     on_select: SE,
     on_activate: A,
     on_action: RA,
+    /// The columns it draws: a split table's row is two slot nodes.
+    pane: Pane,
 }
 
 impl<S, R, P: Copy, A: Copy, RA: Copy, SE: Copy> Clone for SlotRow<S, R, P, A, RA, SE> {
@@ -2496,6 +3066,7 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq, SE: PartialEq> PartialEq
             && self.on_select == other.on_select
             && self.on_activate == other.on_activate
             && self.on_action == other.on_action
+            && self.pane == other.pane
     }
 }
 
@@ -2513,8 +3084,13 @@ where
     fn spec(&self) -> MountSpec {
         // Reserve for 3 marks (tint, stale edge, pivot edge) plus optional
         // alert fill and every column's figures/text + action labels, constant
-        // across states (MT-D3 §3.11).
-        let quads = 3 * Part::ROW_MARK.cap() + u32::from(self.alerts);
+        // across states (MT-D3 §3.11). A split row's scrolled half draws its
+        // columns' figures and text alone.
+        let quads = if self.pane == Pane::Main {
+            0
+        } else {
+            3 * Part::ROW_MARK.cap() + u32::from(self.alerts)
+        };
         let max_word: u32 = self
             .words
             .iter()
@@ -2532,7 +3108,9 @@ where
         let col_glyphs: u32 = self
             .cols
             .iter()
-            .map(|c| u32::from(c.chars).max(24).max(max_word))
+            .enumerate()
+            .filter(|&(place, _)| in_pane(self.pane, place))
+            .map(|(_, c)| u32::from(c.chars).max(24).max(max_word))
             .sum();
         let action_glyphs: u32 = self
             .actions
@@ -2906,6 +3484,7 @@ where
             LineFit::row(props.row_h),
             Gutter::new(props.scrollbar, || props.look.scroll_metrics(rd)),
             c.max.width,
+            props.pane,
         );
         self.tracks.set(tracks);
         c.constrain(Size::new(tracks.total_width, props.row_h))
@@ -2975,8 +3554,9 @@ where
         // Opt-in row alert fill (MT-D3 §3.8): flat translucent Role::Alert
         // fill painted above table-owned hover/selection nodes and beneath
         // figures, with one wake at `deadline` (1 Paint on, 1 off, works under
-        // Reduce Motion).
-        if let Some(deadline) = row_ink.alert_until {
+        // Reduce Motion). A split row's pinned half spans the row and draws
+        // it, and the stale mark, under the scrolled half's figures.
+        if let Some(deadline) = row_ink.alert_until.filter(|_| props.pane != Pane::Main) {
             debug_assert!(
                 props.alerts,
                 "ink returned alert_until on a table built without .alerts(true)"
@@ -2991,7 +3571,7 @@ where
         }
 
         // Stale row leading edge mark (MT-D3 §3.8, §3.11).
-        if row_ink.level == Level::Stale {
+        if row_ink.level == Level::Stale && props.pane != Pane::Main {
             paint_row_mark(rd, cx, look, size.height);
         }
 
@@ -3150,6 +3730,8 @@ struct TotalsNode<S> {
     text: StyleId,
     row_h: f32,
     scrollbar: bool,
+    /// The columns it lays out: a split table has two totals rows.
+    pane: Pane,
 }
 
 impl<S> Clone for TotalsNode<S> {
@@ -3173,6 +3755,7 @@ impl<S> PartialEq for TotalsNode<S> {
             && self.text == other.text
             && self.row_h.to_bits() == other.row_h.to_bits()
             && self.scrollbar == other.scrollbar
+            && self.pane == other.pane
     }
 }
 
@@ -3198,19 +3781,27 @@ impl<S: State> Widget for TotalsNode<S> {
         let col_glyphs: u32 = self
             .cols
             .iter()
-            .map(|c| u32::from(c.chars).max(24).max(max_word))
+            .enumerate()
+            .filter(|&(place, _)| in_pane(self.pane, place))
+            .map(|(_, c)| u32::from(c.chars).max(24).max(max_word))
             .sum();
         // A label cut with an ellipsis draws up to 2 glyphs more than its
-        // bytes.
+        // bytes. A split table's scrolled totals draw no label and no fill
+        // (the pinned row's spans the table).
         #[expect(
             clippy::cast_possible_truncation,
             reason = "the label is a short static string"
         )]
-        let label_glyphs = (self.totals.label.len() as u32 + 2).max(TOTALS_LABEL_GLYPHS);
+        let label_glyphs = if self.pane == Pane::Main {
+            0
+        } else {
+            (self.totals.label.len() as u32 + 2).max(TOTALS_LABEL_GLYPHS)
+        };
+        let quads = u32::from(self.pane != Pane::Main);
         MountSpec {
             flags: NodeFlags::NONE,
             reserve: RecordReserve::NONE
-                .records(KindId::Quad, 1)
+                .records(KindId::Quad, quads)
                 .glyph_run(col_glyphs + label_glyphs),
             // A segment root, as a slot: a table that grows taller moves it
             // by its origin row, with no Paint.
@@ -3288,11 +3879,13 @@ impl<S: State> Body for TotalsBody<S> {
             LineFit::row(node.row_h),
             Gutter::new(node.scrollbar, || node.look.scroll_metrics(rd)),
             c.max.width,
+            node.pane,
         );
         preshape_words(cx, &tracks, node.words, node.text);
         // The label, shaped at its column's width, so Paint draws it from
         // the window's cache.
         if let Some(first) = tracks.as_slice().first()
+            && node.pane != Pane::Main
             && !node.totals.label.is_empty()
         {
             let _ = cx.text_within(node.totals.label, node.text, first.inner_w);
@@ -3316,10 +3909,15 @@ impl<S: State> Body for TotalsBody<S> {
         let _ = rd.local(table.widths_local());
         let sums = *rd.local(table.totals_local());
 
-        cx.fill_rect(
-            [0.0, 0.0, size.width, size.height],
-            look.paint(role_token(Role::TotalsBg)),
-        );
+        // A split table's scrolled totals draw their cells over the pinned
+        // row's fill, which spans the table.
+        let scrolled = node.pane == Pane::Main;
+        if !scrolled {
+            cx.fill_rect(
+                [0.0, 0.0, size.width, size.height],
+                look.paint(role_token(Role::TotalsBg)),
+            );
+        }
         let anchor_y = 0.5 * size.height;
         let tracks = self.tracks.get_mut();
         let stale_paint = look.paint(role_token(Role::StaleInk));
@@ -3327,8 +3925,9 @@ impl<S: State> Body for TotalsBody<S> {
         let overflow_paint = look.paint(role_token(Role::OverflowInk));
         let mut shown = tracks.as_slice().iter();
         // The label takes the first column shown; the cell fn is not
-        // called for it.
-        if let Some(first) = shown.next()
+        // called for it. The scrolled totals start past it.
+        if !scrolled
+            && let Some(first) = shown.next()
             && !node.totals.label.is_empty()
         {
             cx.text_str_within(
