@@ -57,7 +57,7 @@
 //!   columns fit and narrowed again, a rebuild each way (advisory).
 //! - `table/totals_filter`: per frame the apply of the worker's
 //!   publications for two filters, by turns, on a fed table with a totals
-//!   row: the count, the rows in view and the sums change (advisory).
+//!   row: the count, the rows in view and the sums change.
 //!
 //! The frames are `kui_table::ab`'s, as the `widgets/` workloads' are
 //! kui-widgets' (base's copy of this file is built against head's crates),

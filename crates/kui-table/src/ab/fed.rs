@@ -52,7 +52,8 @@
 //!   ports in Props and paints nothing; `table/thumb_drag_100k_30x20_pinned`,
 //!   the random thumb drag, each re-keyed row painting its two halves; and
 //!   `table/pinned_crossing_pair`, the window widened until the columns fit
-//!   and narrowed again, a rebuild each way.
+//!   and narrowed again, a rebuild each way, which allocates nothing once
+//!   warm.
 //! - [`TotalsFilterLoad`]: `table/totals_filter`, the apply of the worker's
 //!   publications for two filters by turns on a table with a totals row:
 //!   the count, the rows in view and the sums change each frame.
@@ -931,6 +932,9 @@ impl PinnedDragLoad {
 /// the module doc).
 pub struct CrossingLoad {
     rig: Rig,
+    /// The table node, which a crossing keeps: found once, so a step's
+    /// check walks no tree (a walk's stack would allocate).
+    table: NodeId,
 }
 
 impl CrossingLoad {
@@ -942,9 +946,9 @@ impl CrossingLoad {
     /// not split.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
-        Self {
-            rig: split_rig(theme, fonts),
-        }
+        let rig = split_rig(theme, fonts);
+        let table = super::find_body::<TableBody<Shelf, Row>>(&rig.phases).expect("a table");
+        Self { rig, table }
     }
 
     /// The window widened, a frame, narrowed, a frame. Returns the two
@@ -960,7 +964,13 @@ impl CrossingLoad {
         for (width, split) in [(WHOLE_W, false), (SPLIT_W, true)] {
             self.rig.phases.set_viewport(width, SCENE_H, 1.0);
             builds += self.rig.frame().lane(BUILD);
-            assert_eq!(self.rig.split(), split, "{width} points wide");
+            let shape = self
+                .rig
+                .phases
+                .body::<TableBody<Shelf, Row>>(self.table)
+                .expect("the table")
+                .is_split();
+            assert_eq!(shape, split, "{width} points wide");
         }
         builds
     }

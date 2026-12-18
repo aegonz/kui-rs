@@ -1,15 +1,16 @@
 //! Design 1.5 §9 test 15: a thumb drag down a fed table's 100,000 rows,
 //! through rows never shown, allocates nothing once warm; nor does a fling,
-//! a tick frame's apply or a re-sort's, a pinned table's sideways wheel or
-//! thumb drag, or a filter's apply under a totals row. Its own test binary,
-//! one test: the counting allocator counts every thread.
+//! a tick frame's apply or a re-sort's, a pinned table's sideways wheel,
+//! thumb drag or crossing pair (whole to split and back), or a filter's
+//! apply under a totals row. Its own test binary, one test: the counting
+//! allocator counts every thread.
 
 use std::sync::Arc;
 
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_table::ab::{
-    Drag, DragLoad, FlingLoad, PinnedDragLoad, PinnedScrollLoad, ResortLoad, TicksLoad,
-    TotalsFilterLoad,
+    CrossingLoad, Drag, DragLoad, FlingLoad, PinnedDragLoad, PinnedScrollLoad, ResortLoad,
+    TicksLoad, TotalsFilterLoad,
 };
 
 #[global_allocator]
@@ -55,4 +56,6 @@ fn fed_frames_allocate_nothing() {
     allocates_nothing("a pinned thumb drag", 100, || pinned.step());
     let mut filter = TotalsFilterLoad::new(theme, fonts());
     allocates_nothing("a filter's apply", 20, || filter.step());
+    let mut crossing = CrossingLoad::new(theme, fonts());
+    allocates_nothing("a crossing pair", 20, || crossing.step());
 }
