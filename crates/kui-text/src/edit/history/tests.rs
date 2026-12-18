@@ -352,7 +352,9 @@ fn a_cancel_records_only_what_it_deleted() {
 
 /// A composition that begins anew elsewhere keeps the first as committed:
 /// two changes. So does a step that reaches outside the composition's
-/// span, then the rest of the composition.
+/// span, then the rest of the composition. A step that replaces part of
+/// the marked text, leaving the rest as committed text, stays inside the
+/// composition: one change.
 #[test]
 fn a_restart_or_a_step_outside_makes_two_changes() {
     let mut rig = Rig::new("ab");
@@ -372,6 +374,123 @@ fn a_restart_or_a_step_outside_makes_two_changes() {
     assert_eq!(rig.text(), "a\u{304B}");
     let _ = rig.undo();
     assert_eq!(rig.text(), "a");
+
+    let mut rig = Rig::new("");
+    let _ = rig.mark("\u{304B}\u{306A}", None);
+    let _ = rig.mark("\u{30AB}", Some(Utf16Range::new(0, 1)));
+    assert_eq!(rig.text(), "\u{30AB}\u{306A}");
+    let _ = rig.edit(Edit::Unmark, Typing);
+    assert_eq!((rig.text(), rig.groups()), ("\u{30AB}\u{306A}", 1));
+    let _ = rig.undo().expect("the composition");
+    assert_eq!(rig.text(), "");
+}
+
+/// Undo and redo wait while a composition is open, and leave its text
+/// and the history as they are; a composition cancelled at the caret
+/// keeps what could be redone.
+#[test]
+fn undo_and_redo_wait_for_a_composition_to_end() {
+    let mut rig = Rig::new("");
+    rig.typed("ab");
+    rig.history.seal();
+    rig.typed("c");
+    let _ = rig.undo().expect("c");
+    let _ = rig.mark("k", None);
+    assert!(rig.undo().is_none() && rig.redo().is_none());
+    assert_eq!((rig.text(), rig.groups(), rig.history.redo), ("abk", 1, 1));
+    rig.check();
+    let _ = rig.mark("", None);
+    assert_eq!(rig.text(), "ab");
+    let _ = rig.redo().expect("c again");
+    assert_eq!(rig.text(), "abc");
+}
+
+/// An edit that changes no text keeps what could be redone: a
+/// composition cancelled at the caret, a reconversion committed as it
+/// was, a Backspace at the start, a caret move, an empty insert.
+#[test]
+fn an_edit_that_changes_no_text_keeps_the_redo() {
+    let mut rig = Rig::new("");
+    rig.typed("ab");
+    rig.history.seal();
+    rig.typed("cd");
+    let _ = rig.undo().expect("cd");
+    assert_eq!(rig.text(), "ab");
+    for step in ["k", "\u{304B}", ""] {
+        let _ = rig.mark(step, None);
+    }
+    rig.select(0, 2);
+    let _ = rig.mark("ab", Some(Utf16Range::new(0, 2)));
+    let _ = rig.edit(Edit::Unmark, Typing);
+    rig.select(0, 0);
+    rig.delete(EditDirection::Backward, 1);
+    let _ = rig.edit(insert(""), Typing);
+    assert_eq!((rig.text(), rig.history.redo), ("ab", 1));
+    rig.check();
+    let _ = rig.redo().expect("cd again");
+    assert_eq!(rig.text(), "abcd");
+}
+
+/// A composition the history did not see begin, as after a clear in the
+/// middle of it, records nothing: its marked text was never the user's,
+/// and no undo puts it back.
+#[test]
+fn a_composition_after_a_clear_records_nothing() {
+    let mut rig = Rig::new("");
+    rig.typed("x");
+    let _ = rig.mark("k", None);
+    rig.history.clear();
+    let _ = rig.mark("\u{304B}", None);
+    let _ = rig.edit(Edit::Unmark, Typing);
+    assert_eq!(rig.text(), "x\u{304B}");
+    assert!(rig.history.is_empty(), "{:?}", rig.history);
+    rig.typed("y");
+    let _ = rig.undo().expect("the typing after it");
+    assert_eq!(rig.text(), "x\u{304B}");
+    assert!(rig.undo().is_none());
+}
+
+/// A deleted selection opens a run either way: a Backspace after it
+/// joins it in front, a Forward Delete at its end. Typing over a
+/// selection goes on as one run, whose undo brings the selection back;
+/// an Option-Backspace joins a Backspace run.
+#[test]
+fn a_deleted_selection_a_typed_one_and_a_word_delete_join_their_runs() {
+    let mut rig = Rig::new("abcdef");
+    rig.select(2, 4);
+    rig.delete(EditDirection::Backward, 2);
+    assert_eq!((rig.text(), rig.groups()), ("aef", 1));
+    assert_eq!(&rig.history.arena[..], b"bcd");
+    let _ = rig.undo().expect("the run");
+    assert_eq!(
+        (rig.text(), rig.selection()),
+        ("abcdef", Selection { anchor: 2, head: 4 })
+    );
+
+    let mut rig = Rig::new("abcdef");
+    rig.select(2, 4);
+    rig.delete(EditDirection::Forward, 2);
+    assert_eq!((rig.text(), rig.groups()), ("abf", 1));
+    assert_eq!(&rig.history.arena[..], b"cde");
+    rig.check();
+
+    let mut rig = Rig::new("one two");
+    rig.select(4, 7);
+    rig.typed("2nd");
+    assert_eq!((rig.text(), rig.groups()), ("one 2nd", 1));
+    let _ = rig.undo().expect("the run");
+    assert_eq!(
+        (rig.text(), rig.selection()),
+        ("one two", Selection { anchor: 4, head: 7 })
+    );
+
+    let mut rig = Rig::new("one two");
+    rig.delete(EditDirection::Backward, 1);
+    let unit = EditUnit::Word;
+    let dir = EditDirection::Backward;
+    let _ = rig.edit(Edit::Delete { dir, unit }, Delete);
+    assert_eq!((rig.text(), rig.groups()), ("one ", 1));
+    assert_eq!(&rig.history.arena[..], b"two");
 }
 
 /// A reconversion of committed text is one change: the text it began
@@ -456,8 +575,10 @@ fn the_history_records_the_folded_text() {
     let mut rig = Rig::new("");
     let _ = rig.edit(insert("a\r\nb\nc"), Paste);
     assert_eq!(rig.text(), "a b c");
-    let _ = rig.undo();
-    let _ = rig.redo();
+    assert_eq!(&rig.history.arena[..], b"a b c");
+    let _ = rig.undo().expect("the paste");
+    assert_eq!(rig.text(), "");
+    let _ = rig.redo().expect("the paste again");
     assert_eq!(rig.text(), "a b c");
 }
 
@@ -552,6 +673,55 @@ fn it_allocates_on_demand_and_keeps_its_capacity() {
     );
 }
 
+/// Select the whole text and paste `piece` over it.
+fn replace_all(rig: &mut Rig, piece: &str) {
+    let len = rig.text().len();
+    rig.select(0, len);
+    let _ = rig.edit(insert(piece), Paste);
+}
+
+/// Past its limits the history stops growing: its deque never holds more
+/// than the group limit, and once its arena has grown to its high-water
+/// mark, edits through many times the byte limit allocate nothing.
+#[test]
+fn the_history_stops_growing_past_its_limits() {
+    let limits = HistoryLimits {
+        groups: 16,
+        bytes: 1 << 20,
+    };
+    let mut rig = Rig::with("", true, limits);
+    rig.history.reserve_first();
+    let groups = rig.history.entries.capacity();
+    for _ in 0..100 {
+        let _ = rig.edit(insert("ab"), Paste);
+    }
+    assert_eq!(rig.history.entries.len(), 16);
+    assert_eq!(
+        rig.history.entries.capacity(),
+        groups,
+        "never past the limit"
+    );
+
+    let limits = HistoryLimits {
+        groups: 256,
+        bytes: 64,
+    };
+    let mut rig = Rig::with("", true, limits);
+    for k in 0..1_000 {
+        replace_all(&mut rig, ["0123456789", "abcdefghij"][k % 2]);
+    }
+    let grown = (rig.history.arena.capacity(), rig.history.entries.capacity());
+    for k in 0..10_000 {
+        replace_all(&mut rig, ["0123456789", "abcdefghij"][k % 2]);
+        rig.check();
+    }
+    assert_eq!(rig.history.entries.len(), 3);
+    assert_eq!(
+        (rig.history.arena.capacity(), rig.history.entries.capacity()),
+        grown
+    );
+}
+
 /// What the random edits insert.
 const PIECES: &[&str] = &[
     "a",
@@ -606,16 +776,98 @@ fn random_edit(
     }
 }
 
+/// What the random edits expect: the texts the buffer held, oldest first,
+/// the one it holds now, the ones undos left, and the model as the open
+/// composition began, while the composition has made no group.
+struct Model {
+    texts: Vec<String>,
+    now: usize,
+    undone: Vec<usize>,
+    composing: Option<(Vec<String>, usize)>,
+}
+
+impl Model {
+    /// An undo lands on an earlier text the buffer held (any earlier one:
+    /// the grouping tests pin each step's size), and an undo, a redo and
+    /// an undo again land on the same text and selection.
+    fn undo(&mut self, rig: &mut Rig, context: &str) {
+        if rig.undo().is_none() {
+            assert!(
+                rig.history.tops().undo.is_none() || rig.buffer.marked().is_some(),
+                "{context}"
+            );
+            return;
+        }
+        let landed = (rig.text().to_owned(), rig.selection());
+        let _ = rig.redo().expect("an undo redoes");
+        let _ = rig.undo().expect("and undoes again");
+        assert_eq!(
+            (rig.text(), rig.selection()),
+            (landed.0.as_str(), landed.1),
+            "{context}: undo, redo, undo"
+        );
+        let back = self.texts[..self.now]
+            .iter()
+            .rposition(|text| text == rig.text())
+            .unwrap_or_else(|| panic!("{context}: {:?}", rig.text()));
+        self.undone.push(self.now);
+        self.now = back;
+    }
+
+    /// A redo lands on the text its undo left.
+    fn redo(&mut self, rig: &mut Rig, context: &str) {
+        if rig.redo().is_none() {
+            assert!(
+                self.undone.is_empty() || rig.buffer.marked().is_some(),
+                "{context}"
+            );
+            return;
+        }
+        self.now = self.undone.pop().expect("a redo follows an undo");
+        assert_eq!(rig.text(), self.texts[self.now], "{context}");
+    }
+
+    /// Only a new group drops what could be redone; an edit that changes
+    /// no text opens none; a composition that made no group leaves the
+    /// text as it began.
+    fn edit(&mut self, rig: &mut Rig, edit: Edit<'_>, kind: UndoKind, context: &str) {
+        let before = rig.text().to_owned();
+        let (was_marked, stamp) = (rig.buffer.marked().is_some(), rig.newest);
+        let _ = rig.edit(edit, kind);
+        let marked = rig.buffer.marked().is_some();
+        let grouped = rig.newest != stamp;
+        if !was_marked && !marked && rig.text() == before {
+            assert!(!grouped, "{context}: no change, no group");
+        }
+        if grouped {
+            self.undone.clear();
+            self.composing = None;
+        } else if !was_marked && marked {
+            self.composing = Some((self.texts.clone(), self.now));
+        } else if was_marked
+            && !marked
+            && let Some((texts, now)) = self.composing.take()
+        {
+            if rig.text() == texts[now] {
+                self.texts = texts;
+                self.now = now;
+                return;
+            }
+            assert!(self.undone.is_empty(), "{context}: joined after an undo");
+        }
+        if rig.text() != before {
+            self.texts.truncate(self.now + 1);
+            self.texts.push(rig.text().to_owned());
+            self.now = self.texts.len() - 1;
+        }
+    }
+}
+
 /// Seeded random edits of every kind, compositions included, with undos,
-/// redos and the app's steps between them: each undo lands on an earlier
-/// text the buffer held, each redo on the text it undid, and undoing it
-/// all brings back the first text.
-#[test]
-fn random_edits_undo_to_earlier_texts() {
-    let limits = HistoryLimits {
-        groups: u16::MAX,
-        bytes: u32::MAX,
-    };
+/// redos and the app's steps between them, kept to `limits`, checked as
+/// [`Model`] says. With `all_undone`, undoing it all brings back the
+/// first text; redoing it all, the last.
+fn random_edits(limits: HistoryLimits, all_undone: bool) {
     for seed in 1..=300_u64 {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut below = |n: usize| {
@@ -628,52 +880,21 @@ fn random_edits_undo_to_earlier_texts() {
         let mut rig = Rig::with(&made, seed % 2 == 0, limits);
         // A single line folds its breaks as it takes the text.
         let start = rig.text().to_owned();
-        // The texts the buffer held, the current one's index, and the
-        // indices undos left.
-        let mut texts = vec![start.clone()];
-        let mut now = 0;
-        let mut undone: Vec<usize> = Vec::new();
+        let mut model = Model {
+            texts: vec![start.clone()],
+            now: 0,
+            undone: Vec::new(),
+            composing: None,
+        };
         for step in 0..60 {
             let context = format!("seed {seed} step {step}");
             match below(14) {
-                0 | 1 => match rig.undo() {
-                    Some(_) => {
-                        let back = texts[..now]
-                            .iter()
-                            .rposition(|text| text == rig.text())
-                            .unwrap_or_else(|| panic!("{context}: {:?}", rig.text()));
-                        undone.push(now);
-                        now = back;
-                    }
-                    None => assert!(
-                        rig.history.tops().undo.is_none() || rig.buffer.marked().is_some(),
-                        "{context}"
-                    ),
-                },
-                2 => match rig.redo() {
-                    Some(_) => {
-                        now = undone.pop().expect("a redo follows an undo");
-                        assert_eq!(rig.text(), texts[now], "{context}");
-                    }
-                    None => assert!(
-                        undone.is_empty() || rig.buffer.marked().is_some(),
-                        "{context}"
-                    ),
-                },
+                0 | 1 => model.undo(&mut rig, &context),
+                2 => model.redo(&mut rig, &context),
                 3 => rig.newest += 1,
                 k => {
                     let (edit, kind) = random_edit(k, &rig.buffer, &mut below);
-                    let before = rig.text().to_owned();
-                    let _ = rig.edit(edit, kind);
-                    if rig.history.redo == 0 {
-                        undone.clear();
-                    }
-                    if rig.text() != before {
-                        texts.truncate(now + 1);
-                        texts.push(rig.text().to_owned());
-                        now = texts.len() - 1;
-                        undone.clear();
-                    }
+                    model.edit(&mut rig, edit, kind, &context);
                 }
             }
             rig.check();
@@ -684,10 +905,32 @@ fn random_edits_undo_to_earlier_texts() {
         while rig.undo().is_some() {
             undos += 1;
         }
-        assert_eq!(rig.text(), start, "seed {seed}: all undone");
+        if all_undone {
+            assert_eq!(rig.text(), start, "seed {seed}: all undone");
+        }
         for _ in 0..undos {
             let _ = rig.redo().expect("each undo redoes");
         }
         assert_eq!(rig.text(), last, "seed {seed}: all redone");
     }
+}
+
+#[test]
+fn random_edits_undo_to_earlier_texts() {
+    let limits = HistoryLimits {
+        groups: u16::MAX,
+        bytes: u32::MAX,
+    };
+    random_edits(limits, true);
+}
+
+/// The same within 3 groups and 24 bytes, so eviction and the dead
+/// prefix meet compositions, joins, undos and redos.
+#[test]
+fn random_edits_within_small_limits() {
+    let limits = HistoryLimits {
+        groups: 3,
+        bytes: 24,
+    };
+    random_edits(limits, false);
 }

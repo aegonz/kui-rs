@@ -17,13 +17,18 @@
 //!   widget stamps each new group ([`TextHistory::wants_stamp`],
 //!   [`TextHistory::set_stamp`]) once it has told the app of the change.
 //! - **Compositions.** An input method's composition is one change, kept
-//!   from the first marked text to the commit or the cancel. Its steps
-//!   record nothing and ask for no stamp. A cancel restores the text, so it
-//!   records nothing, unless the composition began over a selection, whose
-//!   deletion it then records.
+//!   from the first marked text to the commit or the cancel, whatever its
+//!   steps replace inside its marked text. Its steps record nothing, ask
+//!   for no stamp and keep what could be redone. A cancel restores the
+//!   text, so it records nothing, unless the composition began over a
+//!   selection, whose deletion it then records. A step that splices
+//!   outside the marked text ends the composition as typed and begins
+//!   another.
 //! - **Bounds.** Past [`HistoryLimits`], the oldest groups go first. Their
-//!   bytes become a dead prefix of the arena, moved out by one copy when
-//!   it passes half the arena, so no keystroke moves the whole history.
+//!   bytes become a dead prefix of the arena, moved out by one copy of the
+//!   live bytes once it passes half the arena: on average a constant cost
+//!   per byte recorded, though the one edit that moves it copies up to the
+//!   byte limit.
 //! - **Undo** puts back the removed bytes and the selection before;
 //!   **redo** the inserted bytes and the selection after. Each checks that
 //!   the text still holds what it replaces and clears the history if not:
@@ -39,6 +44,10 @@ mod tests;
 
 /// What kind of edit a group holds: what may join it, and what an Edit
 /// menu calls it.
+///
+/// A composition's group is [`Self::Typing`] (or [`Self::Delete`], for a
+/// cancel that deleted a selection) whatever kind its steps were recorded
+/// as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UndoKind {
     /// Typed text and committed compositions: a run at the caret is one
@@ -131,12 +140,12 @@ impl Entry {
     }
 
     fn inserted_bytes(&self) -> Range<usize> {
-        let start = (self.bytes + self.removed) as usize;
+        let start = self.bytes as usize + self.removed as usize;
         start..start + self.inserted as usize
     }
 
     const fn end(&self) -> usize {
-        (self.bytes + self.removed + self.inserted) as usize
+        self.bytes as usize + self.removed as usize + self.inserted as usize
     }
 }
 
@@ -181,6 +190,11 @@ impl Copied {
 }
 
 /// One edit buffer's undo history. See the [module](self) for its rules.
+///
+/// Every change to the buffer's text goes through
+/// [`EditBuffer::apply_recorded`], or the holder clears the history after
+/// it: an undo checks only the bytes at its own group's offset, a net for
+/// a missed change, not a proof.
 ///
 /// It allocates nothing until [`Self::reserve_first`] or its first record,
 /// and keeps its capacity through [`Self::clear`].
@@ -253,6 +267,9 @@ impl TextHistory {
     /// selection before it. `None` with nothing to undo, during a
     /// composition, or when the text no longer holds what the group
     /// inserted (the history is then cleared).
+    ///
+    /// `_map` is the caret map [`EditBuffer::apply`] takes; a group keeps
+    /// its selections as offsets, so it is not read yet.
     pub fn undo(
         &mut self,
         buffer: &mut EditBuffer,
@@ -340,6 +357,17 @@ impl TextHistory {
         kind: UndoKind,
         newest: u64,
     ) -> Applied {
+        // A composition the history did not see begin (it was cleared
+        // during it, or the composition began through `apply`): its marked
+        // text was never the user's, so nothing is kept until the mark is
+        // gone, and a change to the text leaves no stale group behind.
+        if self.composing.is_none() && buffer.marked.is_some() {
+            let applied = buffer.apply_to(edit, map, &mut ());
+            if applied.text {
+                self.clear();
+            }
+            return applied;
+        }
         // An edit other than an insert or a composition step commits the
         // composition as it stands before it acts.
         if let Some(pending) = self.composing
@@ -377,9 +405,9 @@ impl TextHistory {
     }
 
     /// A splice that began a composition: keep the bytes it removed, not
-    /// its marked text.
-    fn begin(&mut self, mut copied: Copied, before: Selection) {
-        self.drop_redo(Some(&mut copied));
+    /// its marked text. What could be redone stays until the composition
+    /// ends as a change: its bytes stay before the pending record's.
+    fn begin(&mut self, copied: Copied, before: Selection) {
         self.arena.truncate(copied.bytes + copied.removed);
         self.composing = Some(Pending {
             start: copied.at,
@@ -449,8 +477,12 @@ impl TextHistory {
         newest: u64,
         joins: bool,
     ) {
-        self.drop_redo(Some(&mut copied));
+        self.drop_redo(&mut copied);
         if !(joins && self.join(copied, kind, before, after, newest)) {
+            // Make room first, so the deque never grows past the limit.
+            if self.entries.len() >= usize::from(self.limits.groups.max(1)) {
+                self.drop_oldest();
+            }
             self.entries.push_back(Entry {
                 at: to_u32(copied.at),
                 bytes: to_u32(copied.bytes),
@@ -499,7 +531,7 @@ impl TextHistory {
                     && copied.at == at
                     && at == top_at + top.inserted as usize =>
             {
-                top.inserted += to_u32(copied.inserted);
+                top.inserted = to_u32(top.inserted as usize + copied.inserted);
             }
             (UndoKind::Delete, Joins::Backward | Joins::Either)
                 if copied.inserted == 0
@@ -511,13 +543,13 @@ impl TextHistory {
                 let run = top.bytes as usize..copied.bytes + copied.removed;
                 self.arena[run].rotate_right(copied.removed);
                 top.at = to_u32(copied.at);
-                top.removed += to_u32(copied.removed);
+                top.removed = to_u32(top.removed as usize + copied.removed);
                 self.open = Some(Joins::Backward);
             }
             (UndoKind::Delete, Joins::Forward | Joins::Either)
                 if copied.inserted == 0 && top.inserted == 0 && at == top_at && copied.at == at =>
             {
-                top.removed += to_u32(copied.removed);
+                top.removed = to_u32(top.removed as usize + copied.removed);
                 self.open = Some(Joins::Forward);
             }
             _ => return false,
@@ -528,7 +560,7 @@ impl TextHistory {
 
     /// Drop the undone groups: a new change makes their redo meaningless.
     /// `copied`, at the arena's tail, moves down to where they began.
-    fn drop_redo(&mut self, copied: Option<&mut Copied>) {
+    fn drop_redo(&mut self, copied: &mut Copied) {
         if self.redo == 0 {
             return;
         }
@@ -536,30 +568,27 @@ impl TextHistory {
         let keep = self.entries[first].bytes as usize;
         self.entries.truncate(first);
         self.redo = 0;
-        match copied {
-            Some(copied) => {
-                let len = copied.len();
-                self.arena
-                    .copy_within(copied.bytes..copied.bytes + len, keep);
-                copied.bytes = keep;
-                self.arena.truncate(keep + len);
-            }
-            None => self.arena.truncate(keep),
+        let len = copied.len();
+        self.arena
+            .copy_within(copied.bytes..copied.bytes + len, keep);
+        copied.bytes = keep;
+        self.arena.truncate(keep + len);
+    }
+
+    /// Drop the oldest group: its bytes join the dead prefix.
+    fn drop_oldest(&mut self) {
+        if let Some(oldest) = self.entries.pop_front() {
+            self.dead = oldest.end();
         }
     }
 
-    /// Drop the oldest groups past the limits, keeping the newest; move
-    /// the dead prefix out once it passes half the arena.
+    /// Drop the oldest groups past the byte limit, keeping the newest (the
+    /// group limit holds as each group is pushed); move the dead prefix out
+    /// once it passes half the arena.
     fn evict(&mut self) {
-        let groups = usize::from(self.limits.groups.max(1));
         let bytes = self.limits.bytes as usize;
-        while self.entries.len() > 1
-            && (self.entries.len() > groups || self.arena.len() - self.dead > bytes)
-        {
-            let Some(oldest) = self.entries.pop_front() else {
-                break;
-            };
-            self.dead = oldest.end();
+        while self.entries.len() > 1 && self.arena.len() - self.dead > bytes {
+            self.drop_oldest();
         }
         if self.dead > 0 && self.dead * 2 > self.arena.len() {
             let dead = self.dead;
