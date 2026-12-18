@@ -10,21 +10,20 @@
 //!   all. Its figures are drawn as parts ([`crate::labels::Split`]), so
 //!   it shapes nothing as its ticks change.
 //! - **The category axis** ([`AxisX`]) writes the categories' labels
-//!   under the plot, each centred under its category and whole: where
-//!   they do not fit side by side it shows every k-th, the smallest k
-//!   whose labels clear one another, and never more than
-//!   [`MAX_X_LABELS`]. A day shows its year on the first label shown and
-//!   where the year changes. It reads the label memo and the locale, and
-//!   the data itself only past [`CAT_INLINE`](crate::chart::CAT_INLINE)
-//!   categories.
+//!   under the plot, each centred under its category, kept inside the
+//!   axis, and whole: where they do not fit side by side it shows every
+//!   k-th, the smallest k whose labels clear one another by
+//!   [`X_LABEL_GAP`] where they are drawn (the end labels' shift inside
+//!   the axis counted), and never more than [`MAX_X_LABELS`]. A day shows
+//!   its year on the first label shown and where the year changes. It
+//!   reads the label memo and the locale: never the data, so a write that
+//!   keeps the labels runs it not at all.
 
 use std::cell::RefCell;
-use std::marker::PhantomData;
 
-use kui_core::cells::Local;
 use kui_core::layout::{Align, Align2, Size};
 use kui_core::node::{MountSpec, RecordReserve, SegmentSpec};
-use kui_core::phase::{Body, Lens, MeasureCx, PaintCx, Rd, State, StateId, lane};
+use kui_core::phase::{Body, MeasureCx, PaintCx, Rd, StateId, lane};
 use kui_locale::{DateForm, DateText, Locale};
 use kui_text::StyleId;
 use kui_widgets::{Widget, WidgetProps};
@@ -34,7 +33,7 @@ use crate::labels::{self, Laid, Split, Unit};
 use crate::plot::tick_y;
 use crate::roles::{Role, paint};
 use crate::ticks::MAX_TARGET;
-use crate::{CatLabel, Cats, kinds};
+use crate::{CatLabel, kinds};
 
 /// The most ticks a value axis shows.
 const MAX_Y_LABELS: usize = MAX_TARGET as usize + 1;
@@ -144,25 +143,18 @@ pub const X_LABEL_GAP: f32 = 8.0;
 const X_LABEL_BYTES: u32 = 32;
 
 /// The category axis's node.
-pub(crate) struct AxisX<S> {
-    pub(crate) data: Lens<S, Local<Cats>>,
+#[derive(PartialEq)]
+pub(crate) struct AxisX {
     pub(crate) st: StateId<ChartState>,
     pub(crate) text: StyleId,
 }
 
-impl<S> PartialEq for AxisX<S> {
-    fn eq(&self, other: &Self) -> bool {
-        self.data == other.data && self.st == other.st && self.text == other.text
-    }
-}
-
-impl<S: State> Widget for AxisX<S> {
-    type Body = AxisXBody<S>;
+impl Widget for AxisX {
+    type Body = AxisXBody;
 
     fn spec(&self) -> MountSpec {
         MountSpec {
-            // One more than the most shown: the stride's last label.
-            reserve: RecordReserve::NONE.glyph_run((MAX_X_LABELS as u32 + 1) * X_LABEL_BYTES),
+            reserve: RecordReserve::NONE.glyph_run(MAX_X_LABELS as u32 * X_LABEL_BYTES),
             ..MountSpec::new(kinds::AXIS_X).segment(SegmentSpec {
                 overlay: false,
                 root: false,
@@ -170,57 +162,58 @@ impl<S: State> Widget for AxisX<S> {
         }
     }
 
-    fn make() -> AxisXBody<S> {
+    fn make() -> AxisXBody {
         AxisXBody {
             shown: RefCell::new(XLabels::EMPTY),
-            _data: PhantomData,
         }
     }
 }
 
-/// A shown category label: its category, its text and its width.
+/// A shown category label: where it starts, its text and its width.
 #[derive(Clone, Copy)]
-struct XLabel {
-    cat: u32,
+pub(crate) struct XLabel {
+    pub(crate) x: f32,
     text: DateText,
-    width: f32,
+    #[cfg_attr(
+        not(any(test, feature = "testing")),
+        expect(dead_code, reason = "read by the tests' gap checks")
+    )]
+    pub(crate) width: f32,
 }
 
-/// The labels the axis's Measure chose, for its Paint.
+/// The labels the axis's Measure chose and placed, for its Paint.
 #[derive(Clone, Copy)]
-struct XLabels {
-    labels: [XLabel; MAX_X_LABELS + 1],
+pub(crate) struct XLabels {
+    labels: [XLabel; MAX_X_LABELS],
     count: u8,
-    /// The categories' pitch.
-    pitch: f32,
 }
 
 impl XLabels {
     const EMPTY: Self = Self {
         labels: [XLabel {
-            cat: 0,
+            x: 0.0,
             text: DateText::EMPTY,
             width: 0.0,
-        }; MAX_X_LABELS + 1],
+        }; MAX_X_LABELS],
         count: 0,
-        pitch: 0.0,
     };
+
+    /// The labels shown, left to right.
+    pub(crate) fn shown(&self) -> &[XLabel] {
+        &self.labels[..usize::from(self.count)]
+    }
 }
 
 /// The category axis's body.
-pub(crate) struct AxisXBody<S> {
+pub(crate) struct AxisXBody {
     shown: RefCell<XLabels>,
-    _data: PhantomData<fn(&S)>,
 }
 
-/// The category labels: the memo's, or the data's past
-/// [`CAT_INLINE`](crate::chart::CAT_INLINE).
-fn cat_labels<'f, S: State, L: lane::Lane>(rd: &Rd<'f, L>, axis: &AxisX<S>) -> &'f [CatLabel] {
-    let held = rd.memo(rd.state(axis.st).cat_axis());
-    if held.overflows() {
-        rd.local(rd.field(axis.data)).cats()
-    } else {
-        held.labels()
+impl AxisXBody {
+    /// The labels its last Measure placed.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn placed(&self) -> XLabels {
+        *self.shown.borrow()
     }
 }
 
@@ -241,7 +234,7 @@ const fn year_of(label: &CatLabel) -> Option<i32> {
 }
 
 /// The stride at which `count` labels `widest` wide clear one another at
-/// `pitch` apart: a multiple of `least`.
+/// `pitch` apart, centred: a multiple of `least`.
 fn stride(widest: f32, pitch: f32, least: usize) -> usize {
     if pitch <= 0.0 {
         return usize::MAX;
@@ -250,71 +243,103 @@ fn stride(widest: f32, pitch: f32, least: usize) -> usize {
     need.div_ceil(least).max(1) * least
 }
 
-impl<S: State> Body for AxisXBody<S> {
+/// Where a label `width` wide under category `cat` starts: centred under
+/// it at `pitch` a category, kept inside an axis `axis` wide.
+fn label_x(cat: usize, width: f32, pitch: f32, axis: f32) -> f32 {
+    let centre = (cat as f32 + 0.5) * pitch;
+    (centre - width / 2.0).clamp(0.0, (axis - width).max(0.0))
+}
+
+/// Lays out every `step`-th of the `held` labels (`least` categories
+/// apart) at `pitch` a category, in an axis `axis` wide, into `shown`,
+/// each measured by `measure`. Returns whether each clears the one before
+/// it by [`X_LABEL_GAP`] where it is drawn.
+fn lay(
+    shown: &mut XLabels,
+    held: &[CatLabel],
+    (step, least): (usize, usize),
+    (pitch, axis): (f32, f32),
+    loc: &Locale,
+    mut measure: impl FnMut(&str) -> f32,
+) -> bool {
+    shown.count = 0;
+    let (mut clear, mut right, mut year) = (true, f32::NEG_INFINITY, None);
+    for (j, label) in held.iter().enumerate().step_by(step.max(1)) {
+        let Some(slot) = shown.labels.get_mut(usize::from(shown.count)) else {
+            break;
+        };
+        let this = year_of(label);
+        let text = cat_text(label, j == 0 || this != year, loc);
+        year = this;
+        let width = measure(text.as_str());
+        let x = label_x(j * least, width, pitch, axis);
+        clear &= x >= right + X_LABEL_GAP;
+        right = x + width;
+        *slot = XLabel { x, text, width };
+        shown.count += 1;
+    }
+    clear
+}
+
+impl Body for AxisXBody {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let axis = rd.widget::<AxisX<S>>();
+        let axis = rd.widget::<AxisX>();
         let c = cx.constraints();
-        let labels = cat_labels(rd, &axis.widget);
+        let cats = rd.memo(rd.state(axis.st).cat_axis());
         let loc = rd.locale();
         let mut shown = self.shown.borrow_mut();
         shown.count = 0;
-        let n = labels.len();
+        let (n, held) = (cats.count(), cats.held());
         let width = c.max.width;
-        if n == 0 || width.is_nan() || width <= 0.0 {
+        if held.is_empty() || width.is_nan() || width <= 0.0 {
             return c.constrain(c.max);
         }
         let pitch = width / n as f32;
-        shown.pitch = pitch;
-        // Only every `least`-th label can show; measure those.
-        let least = n.div_ceil(MAX_X_LABELS);
-        let years = year_of(&labels[0]) != year_of(&labels[(n - 1) / least * least]);
+        // Only the held labels, every `least`-th, can show; measure those.
+        let least = cats.least();
+        let years = held.first().map(year_of) != held.last().map(year_of);
         let mut widest = 0.0_f32;
-        for (i, label) in labels.iter().enumerate().step_by(least) {
-            let text = cat_text(label, i == 0 || years, loc);
+        for (j, label) in held.iter().enumerate() {
+            let text = cat_text(label, j == 0 || years, loc);
             widest = widest.max(cx.text(text.as_str(), axis.text).size.width);
         }
-        let k = stride(widest, pitch, least);
-        let mut year = None;
-        for (i, label) in labels.iter().enumerate().step_by(k) {
-            let at = usize::from(shown.count);
-            if at == shown.labels.len() {
-                break;
-            }
-            let this = year_of(label);
-            let text = cat_text(label, i == 0 || this != year, loc);
-            year = this;
-            let width = cx.text(text.as_str(), axis.text).size.width;
-            shown.labels[at] = XLabel {
-                cat: i as u32,
-                text,
-                width,
-            };
-            shown.count += 1;
+        // The least stride whose labels clear one another where they are
+        // drawn: the end labels' shift inside the axis can take a gap the
+        // centred stride counted on. A stride past the last category shows
+        // the first label alone, which always clears.
+        let mut k = stride(widest, pitch, least);
+        let style = axis.text;
+        while !lay(
+            &mut shown,
+            held,
+            (k / least, least),
+            (pitch, width),
+            loc,
+            |text| cx.text(text, style).size.width,
+        ) && k < n
+        {
+            k = k.saturating_add(least);
         }
         c.constrain(c.max)
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        let axis = rd.widget::<AxisX<S>>();
+        let axis = rd.widget::<AxisX>();
         // Measure's reads, so a change of either repaints what it laid out.
-        let _ = cat_labels(rd, &axis.widget);
+        let _ = rd.memo(rd.state(axis.st).cat_axis());
         let _ = rd.locale();
-        let size = cx.size();
         let shown = self.shown.get_mut();
         let ink = paint(axis.look, Role::AxisText);
         let top = Align2::new(Align::Min, Align::Min);
-        for label in &shown.labels[..usize::from(shown.count)] {
-            let centre = (label.cat as f32 + 0.5) * shown.pitch;
-            let max = (size.width - label.width).max(0.0);
-            let x = (centre - label.width / 2.0).clamp(0.0, max);
-            cx.text_str_unbounded([x, X_GAP], label.text.as_str(), axis.text, top, ink);
+        for label in shown.shown() {
+            cx.text_str_unbounded([label.x, X_GAP], label.text.as_str(), axis.text, top, ink);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::stride;
+    use super::{label_x, stride};
 
     #[test]
     fn the_stride_is_the_least_that_clears() {
@@ -326,5 +351,16 @@ mod tests {
         assert_eq!(stride(40.0, 10.0, 2), 6);
         assert_eq!(stride(1.0, 100.0, 3), 3);
         assert_eq!(stride(1.0, 0.0, 1), usize::MAX);
+    }
+
+    #[test]
+    fn a_label_stays_inside_the_axis() {
+        // Centred where it fits.
+        assert_eq!(label_x(1, 20.0, 30.0, 300.0), 35.0);
+        // The first and the last shift inside.
+        assert_eq!(label_x(0, 52.0, 30.0, 300.0), 0.0);
+        assert_eq!(label_x(9, 52.0, 30.0, 300.0), 248.0);
+        // Wider than the axis: at its start.
+        assert_eq!(label_x(0, 400.0, 30.0, 300.0), 0.0);
     }
 }

@@ -178,3 +178,26 @@ fn a_rebind_costs_one_mount() {
         "a rebind allocates a mount's few: {counts:?}"
     );
 }
+
+/// A year of daily bars: a value change allocates nothing once warm (the
+/// category axis does not run; its memo compares the labels it can show).
+#[test]
+fn a_year_of_days_value_change_allocates_nothing() {
+    let from = CivilDate::new(2025, 7, 1).unwrap().days();
+    let days: Vec<CatLabel> = (0..365)
+        .map(|i| CatLabel::Day(CivilDate::from_days(from + i).unwrap()))
+        .collect();
+    let minor: Vec<i64> = (0..365).map(|i| 70_000 + 3_000 * (i % 11)).collect();
+    let mut data = Cats::with_capacity(365, 1);
+    data.set_from(&days, &[CatLabel::text("Spent")], &minor, 2);
+    let theme = &kui_theme_rubber::THEME;
+    let mut load = ChartLoad::with_data(theme, fonts(), Shape::bars(365, 1), None, &data);
+    load.data_step();
+    load.data_step();
+    let n = allocs(|| {
+        for _ in 0..20 {
+            load.data_step();
+        }
+    });
+    assert_eq!(n, 0, "a value change on a year of days");
+}

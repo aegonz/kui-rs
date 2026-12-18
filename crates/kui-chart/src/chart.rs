@@ -30,7 +30,7 @@ use kui_core::phase::{
 use kui_text::StyleId;
 use kui_widgets::{Component, InlineText, Themed, Ui, Widget, WidgetProps};
 
-use crate::axis::{AxisX, AxisY};
+use crate::axis::{AxisX, AxisY, MAX_X_LABELS};
 use crate::kinds;
 use crate::labels::Unit;
 use crate::locale::Currency;
@@ -231,34 +231,36 @@ impl TickSet {
     }
 }
 
-/// The most category labels the label memo holds; past it the category
-/// axis reads the data itself, and runs at every write.
-pub(crate) const CAT_INLINE: usize = 128;
-
-/// The category axis's input: the labels, and how many there are.
-#[derive(Clone, Copy, Debug)]
+/// The category axis's input: how many categories there are, and the
+/// labels it can show. It shows at most [`MAX_X_LABELS`], at a stride that
+/// is a multiple of [`Self::least`], so it holds only the labels at those
+/// multiples: a write that changes no held label changes nothing here.
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct CatAxis {
-    /// How many categories.
-    pub(crate) count: u32,
-    /// The first [`CAT_INLINE`] labels; the rest are not held.
-    labels: [CatLabel; CAT_INLINE],
+    count: u32,
+    held: [CatLabel; MAX_X_LABELS],
 }
 
 impl CatAxis {
-    /// The labels held: all of them unless [`Self::overflows`].
-    pub(crate) fn labels(&self) -> &[CatLabel] {
-        &self.labels[..(self.count as usize).min(CAT_INLINE)]
+    /// How many categories.
+    pub(crate) const fn count(&self) -> usize {
+        self.count as usize
     }
 
-    /// Whether there are more labels than it holds.
-    pub(crate) const fn overflows(&self) -> bool {
-        self.count as usize > CAT_INLINE
+    /// The least stride the axis may show its labels at: one label in
+    /// every `least`, so never more than [`MAX_X_LABELS`].
+    pub(crate) const fn least(&self) -> usize {
+        let least = self.count().div_ceil(MAX_X_LABELS);
+        if least == 0 { 1 } else { least }
     }
-}
 
-impl PartialEq for CatAxis {
-    fn eq(&self, other: &Self) -> bool {
-        self.count == other.count && self.labels() == other.labels()
+    /// The labels held: category `j * least`'s at `j`.
+    pub(crate) fn held(&self) -> &[CatLabel] {
+        let n = self.count();
+        if n == 0 {
+            return &[];
+        }
+        &self.held[..=(n - 1) / self.least()]
     }
 }
 
@@ -315,18 +317,18 @@ fn ticks_of<S: State, const STACKED: bool>(
     }))
 }
 
-/// The category labels.
+/// The category labels the axis can show.
 fn cats_of<S: State>(rd: &Rd<'_, lane::Memo>, st: StateId<ChartState>) -> CatAxis {
-    let data = data_of::<S>(rd, st);
-    let cats = data.cats();
-    let mut labels = [CatLabel::Text(InlineText::new()); CAT_INLINE];
-    for (to, from) in labels.iter_mut().zip(cats) {
+    let cats = data_of::<S>(rd, st).cats();
+    let mut axis = CatAxis {
+        count: u32::try_from(cats.len()).unwrap_or(u32::MAX),
+        held: [CatLabel::Text(InlineText::new()); MAX_X_LABELS],
+    };
+    let least = axis.least();
+    for (to, from) in axis.held.iter_mut().zip(cats.iter().step_by(least)) {
         *to = *from;
     }
-    CatAxis {
-        count: u32::try_from(cats.len()).unwrap_or(u32::MAX),
-        labels,
-    }
+    axis
 }
 
 /// The bars the plot may draw: the data's capacity, or its size past it.
@@ -431,7 +433,6 @@ impl<S: State> Body for FrameBody<S> {
             cap,
         });
         ui.add(AxisX {
-            data: chart.data,
             st,
             text: chart.text,
         });
@@ -458,15 +459,20 @@ impl<S: State> Body for FrameBody<S> {
             return size;
         };
         let axis_h = pad + plot_h + pad;
+        // The value axis takes its labels' width under constraints that do
+        // not follow the chart's width, so a width-only resize keeps its
+        // layout and runs it not at all; the frame gives it at most half
+        // the chart (past that its labels run under the plot).
         let axis_w = cx
             .measure(
                 axis_y,
                 Constraints {
                     min: Size::new(0.0, axis_h),
-                    max: Size::new(size.width / 2.0, axis_h),
+                    max: Size::new(f32::INFINITY, axis_h),
                 },
             )
-            .width;
+            .width
+            .min(size.width / 2.0);
         let plot_w = (size.width - axis_w).max(0.0);
         let plot = cx.next_sibling(axis_y);
         if let Some(plot) = plot {

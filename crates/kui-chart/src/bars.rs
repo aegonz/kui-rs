@@ -12,7 +12,10 @@
 //!   but at 0;
 //! - **grouped**, its amounts stand side by side, each from 0.
 //!
-//! A bar whose snapped height is 0 is left out.
+//! A bar whose snapped height is 0 is left out. A bar with a height is at
+//! least one device pixel wide, however dense the categories: where a
+//! category is under about a pixel and a half, neighbours then touch or
+//! overlap (grouped bars of one category first), but no amount vanishes.
 
 use kui_locale::{Fixed, MAX_SCALE};
 
@@ -97,12 +100,21 @@ fn snap(x: f32, px: f32) -> f32 {
     if px > 0.0 { (x * px).round() / px } else { x }
 }
 
+/// The left and right edges of a bar from `x0` to `x1`, snapped to the
+/// device grid of `px` pixels a point, and at least one pixel apart.
+fn edges(x0: f32, x1: f32, px: f32) -> (f32, f32) {
+    let (a, b) = (snap(x0, px), snap(x1, px));
+    let pixel = if px > 0.0 { 1.0 / px } else { 0.0 };
+    (a, b.max(a + pixel))
+}
+
 /// Gives `bar(rect, stack)` for each bar of `data` in a plot `width`
 /// points wide, through `map`.
 ///
 /// A rect is `[x0, y0, x1, y1]`, top above bottom, on whole device pixels
 /// at `px` pixels a point. Categories are `width / categories` apart, their
-/// bars [`BAR_SHARE`] of that, centred.
+/// bars [`BAR_SHARE`] of that, centred, and each bar at least a pixel
+/// wide.
 pub fn each_bar(
     data: &Cats,
     stacked: bool,
@@ -123,7 +135,7 @@ pub fn each_bar(
         let left = cat as f32 * pitch + (pitch - group) / 2.0;
         let row = data.row(cat);
         if stacked {
-            let (x0, x1) = (snap(left, px), snap(left + group, px));
+            let (x0, x1) = edges(left, left + group, px);
             let (mut up, mut down) = (0_i128, 0_i128);
             let (mut top, mut bottom) = (zero, zero);
             for (stack, &v) in row.iter().enumerate() {
@@ -146,8 +158,11 @@ pub fn each_bar(
         } else {
             let each = group / stacks as f32;
             for (stack, &v) in row.iter().enumerate() {
-                let x0 = snap(left + stack as f32 * each, px);
-                let x1 = snap(left + (stack + 1) as f32 * each, px);
+                let (x0, x1) = edges(
+                    left + stack as f32 * each,
+                    left + (stack + 1) as f32 * each,
+                    px,
+                );
                 let y = map.y(i128::from(v));
                 if y < zero {
                     bar([x0, y, x1, zero], stack);
@@ -269,5 +284,32 @@ mod tests {
         assert!(Map::new(&t, 19, 100.0, 1.0).is_none());
         let one = NiceTicks { count: 1, ..t };
         assert!(Map::new(&one, 2, 100.0, 1.0).is_none());
+    }
+
+    /// Every bar with a height draws at least a device pixel wide, however
+    /// dense the categories: 365 days in 500 points and 1,000 categories in
+    /// 600, at 1x and 2x, stacked and grouped.
+    #[test]
+    fn dense_categories_keep_every_bar() {
+        for (n, width) in [(365_usize, 500.0), (1_000, 600.0)] {
+            let rows: Vec<[i64; 2]> = (0..n).map(|c| [100 + (c % 7) as i64, 50]).collect();
+            let rows: Vec<&[i64]> = rows.iter().map(|r| &r[..]).collect();
+            let data = cats(&rows, 0);
+            for px in [1.0, 2.0] {
+                for stacked in [true, false] {
+                    let out = bars(&data, stacked, width, 200.0, px);
+                    let wide = out.iter().filter(|(r, _)| r[2] > r[0]).count();
+                    assert_eq!(wide, 2 * n, "{n} in {width} at {px}x, stacked {stacked}");
+                    let narrowest = out
+                        .iter()
+                        .map(|(r, _)| r[2] - r[0])
+                        .fold(f32::MAX, f32::min);
+                    assert!(
+                        narrowest * px >= 1.0 - 1e-4,
+                        "a pixel at least: {narrowest}"
+                    );
+                }
+            }
+        }
     }
 }

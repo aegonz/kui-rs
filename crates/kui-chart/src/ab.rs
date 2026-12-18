@@ -10,12 +10,14 @@
 //!   numeric table. Its steps, each asserting what its frame ran, so a
 //!   frame that did less stops the run instead of reading as faster:
 //!   - [`ChartLoad::data_step`] (`chart/bars_96_data`,
-//!     `chart/bars_1000_data`): one amount of the first chart changes by a
-//!     cent, inside the same ticks. Only the plot repaints: no Build,
-//!     Measure, Place or Props, one segment, the background and every bar.
+//!     `chart/bars_1000_data`): one amount of the first chart changes by
+//!     [`STEP`] ($500) and back, inside the same ticks. Only the plot
+//!     repaints: no Build, Measure, Place or Props, one segment, the
+//!     background and every bar.
 //!   - [`ChartLoad::resize_step`] (`chart/resize_drag`): the window widens
 //!     by 4 points a frame, 400 points and back, as a live drag does. The
-//!     charts lay out and their plots and category axes repaint.
+//!     charts lay out and their plots and category axes repaint; their
+//!     value axes, whose height does not change, run not at all.
 //!   - [`ChartLoad::scheme_step`] (`chart/scheme_switch`): the scheme
 //!     flips one way and back. No node runs and no record is written: the
 //!     palette's slots change.
@@ -29,6 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kui_core::cells::Local;
+use kui_core::node::{NodeId, NodeKind};
 use kui_core::phase::{
     BUILD, Config, Lens, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, StateId, TextConfig,
 };
@@ -40,6 +43,8 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::Scheme;
 use kui_widgets::{Component, SchemeId, Theme, Themes, Ui};
 
+use crate::axis::AxisXBody;
+use crate::kinds;
 use crate::labels::{self, Split, Unit};
 use crate::ticks::{MAX_TARGET, nice};
 use crate::{BarChart, CatLabel, Cats, Month, Stack, ValueAxis};
@@ -268,6 +273,8 @@ pub struct ChartLoad {
     /// The window's width now, and the way it is moving.
     width: u32,
     widening: bool,
+    /// The nodes above the charts' frames, which a resize lays out again.
+    above: u64,
 }
 
 /// What [`ChartLoad::data_step`] adds to the first amount and takes away
@@ -361,6 +368,7 @@ impl ChartLoad {
             steps: 0,
             width: shape.size.0,
             widening: true,
+            above: 0,
         };
         load.phases.frame(true, &mut load.delta);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -380,7 +388,60 @@ impl ChartLoad {
         load.delta.reset();
         load.phases.frame(false, &mut load.delta);
         load.delta.reset();
+        load.above = load.above_frames();
         load
+    }
+
+    /// Each mounted node of `kind`, in slot order (mount order, on a
+    /// window that freed no node).
+    fn nodes_of(&self, kind: NodeKind) -> Vec<NodeId> {
+        let nodes = self.phases.nodes();
+        let mut found = Vec::new();
+        let (mut seen, mut index) = (0, 0_u32);
+        while seen < nodes.len() {
+            if let Some(node) = nodes.node_at(index) {
+                seen += 1;
+                if node.kind() == kind {
+                    found.push(node.id());
+                }
+            }
+            index += 1;
+        }
+        found
+    }
+
+    /// How many nodes stand above the charts' frames.
+    fn above_frames(&self) -> u64 {
+        let nodes = self.phases.nodes();
+        let mut above: Vec<NodeId> = Vec::new();
+        for frame in self.nodes_of(kinds::CHART) {
+            let mut at = nodes.node(frame).and_then(|n| n.parent());
+            while let Some(id) = at {
+                if !above.contains(&id) {
+                    above.push(id);
+                }
+                at = nodes.node(id).and_then(|n| n.parent());
+            }
+        }
+        above.len() as u64
+    }
+
+    /// Chart `chart`'s category axis: its width, and where each shown
+    /// label starts and how wide it is, left to right, in points.
+    ///
+    /// # Panics
+    ///
+    /// If there is no chart `chart`.
+    #[must_use]
+    pub fn x_labels(&self, chart: usize) -> (f32, Vec<[f32; 2]>) {
+        let id = self.nodes_of(kinds::AXIS_X)[chart];
+        let width = self.phases.abs_rect(id).map_or(0.0, |r| r[2]);
+        let body = self.phases.body::<AxisXBody>(id).expect("a category axis");
+        let placed = body.placed();
+        (
+            width,
+            placed.shown().iter().map(|l| [l.x, l.width]).collect(),
+        )
     }
 
     /// The window.
@@ -500,8 +561,10 @@ impl ChartLoad {
     ///
     /// # Panics
     ///
-    /// If the frame laid out nothing, or repainted fewer than each chart's
-    /// plot and category axis.
+    /// If the frame laid out other than the nodes above the charts and each
+    /// chart's frame, plot and category axis, or repainted other than each
+    /// chart's plot and category axis and one node above the charts (which
+    /// writes no segment): a value axis never runs.
     #[inline]
     pub fn resize_step(&mut self) -> u64 {
         let (span, by) = DRAG;
@@ -519,13 +582,17 @@ impl ChartLoad {
         self.phases.set_viewport(self.width, self.shape.size.1, 1.0);
         let visits = self.frame();
         let charts = self.shape.charts as u64;
-        assert!(
-            visits.lane(MEASURE) >= charts,
-            "a resize lays out each chart"
+        assert_eq!(
+            visits.lane(MEASURE),
+            self.above + 3 * charts,
+            "a resize lays out the nodes above the charts and each chart's frame, plot and \
+             category axis, never a value axis"
         );
-        assert!(
-            visits.lane(PAINT) >= 2 * charts,
-            "a resize repaints each plot and category axis"
+        assert_eq!(
+            visits.lane(PAINT),
+            2 * charts + 1,
+            "a resize repaints each plot and category axis and one node above the charts, \
+             never a value axis"
         );
         assert!(self.records(KindId::Glyph) > 0, "the category labels");
         visits.lane(PAINT)

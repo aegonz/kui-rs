@@ -30,9 +30,9 @@ use super::compare::WorkloadRun;
 
 /// Ticks and money labels in three locales.
 const TICKS_MONEY: &str = "chart/ticks_money_12";
-/// A cent's change to a 12 × 8 bar chart.
+/// A $500 change to one bar of a 12 × 8 bar chart, and back.
 const BARS_96: &str = "chart/bars_96_data";
-/// A cent's change to a 125 × 8 bar chart.
+/// A $500 change to one bar of a 125 × 8 bar chart, and back.
 const BARS_1000: &str = "chart/bars_1000_data";
 /// A live drag's resize of a 12 × 8 bar chart.
 const RESIZE: &str = "chart/resize_drag";

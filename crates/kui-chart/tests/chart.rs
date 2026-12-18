@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
-use kui_chart::ab::{ChartLoad, Shape, board_cats};
+use kui_chart::ab::{ChartLoad, Shape, amount, board_cats};
 use kui_chart::labels;
 use kui_chart::locale::{CivilDate, DateForm};
-use kui_chart::{CatLabel, Cats, Stack};
+use kui_chart::{CatLabel, Cats, MAX_X_LABELS, Stack, X_LABEL_GAP};
 use kui_core::node::CatalogId;
 use kui_core::phase::{BUILD, MEASURE, PAINT, PLACE, PROPS};
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, KindId, LineRec, Paint, QuadRec};
@@ -367,4 +367,157 @@ fn a_chart_named_over_another_cell_draws_it() {
         0,
         "the old cell has no reader"
     );
+}
+
+/// `n` days from July 1, 2025 (so a year of them crosses New Year), one
+/// stack of $700 to $1,000 a day: past what [`ChartLoad::data_step`]
+/// writes, so its steps keep the ticks.
+fn days(n: usize) -> Cats {
+    let from = CivilDate::new(2025, 7, 1).unwrap().days();
+    let labels: Vec<CatLabel> = (0..n)
+        .map(|i| CatLabel::Day(CivilDate::from_days(from + i as i64).unwrap()))
+        .collect();
+    let minor: Vec<i64> = (0..n).map(|i| 70_000 + 3_000 * (i % 11) as i64).collect();
+    let mut data = Cats::with_capacity(n, 1);
+    data.set_from(&labels, &[CatLabel::text("Spent")], &minor, 2);
+    data
+}
+
+/// No two category labels are drawn closer than [`X_LABEL_GAP`], the end
+/// labels' shift inside the axis included, and each is inside the axis: a
+/// width sweep over 12 months and over a year of days (whose first label
+/// carries the year, so it is the widest and always shifts).
+#[test]
+fn category_labels_clear_one_another_at_every_width() {
+    for data in [board_cats(12, 1), days(365)] {
+        let n = data.cats().len();
+        let mut load = ChartLoad::with_data(&THEME, fonts(), Shape::bars(n, 1), None, &data);
+        for width in (120..=1_400).step_by(9) {
+            load.phases_mut().set_viewport(width, 240, 1.0);
+            load.frame();
+            let (axis, shown) = load.x_labels(0);
+            assert!(
+                !shown.is_empty() && shown.len() <= MAX_X_LABELS,
+                "{n} at {width}: {shown:?}"
+            );
+            for pair in shown.windows(2) {
+                let gap = pair[1][0] - (pair[0][0] + pair[0][1]);
+                assert!(
+                    gap >= X_LABEL_GAP - 1e-3,
+                    "{n} at {width}: a gap of {gap}: {shown:?}"
+                );
+            }
+            for &[x, w] in &shown {
+                assert!(
+                    x >= 0.0 && (x + w <= axis + 1e-3 || shown.len() == 1),
+                    "{n} at {width}: inside {axis}: {shown:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A year of daily bars, mounted: at most [`MAX_X_LABELS`] labels, a
+/// value step repaints the plot alone (the step asserts it: the label
+/// memo holds only the labels the axis can show, so a write that keeps
+/// them runs no axis), and after a data change and a resize it draws as a
+/// fresh mount.
+#[test]
+fn a_year_of_days_draws_as_a_fresh_mount() {
+    let data = days(365);
+    let shape = Shape::bars(365, 1);
+    let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
+    assert!(load.x_labels(0).1.len() <= MAX_X_LABELS);
+    for _ in 0..4 {
+        assert_eq!(load.data_step(), 1);
+    }
+    let changed = scaled(&data, 2, 0);
+    write(&mut load, &changed);
+    load.frame();
+    let fresh = ChartLoad::with_data(&THEME, fonts(), shape, None, &changed);
+    assert_eq!(drawn(&load), drawn(&fresh));
+    load.phases_mut().set_viewport(900, 300, 1.0);
+    load.frame();
+    load.phases_mut().set_viewport(640, 240, 1.0);
+    load.frame();
+    assert_eq!(drawn(&load), drawn(&fresh));
+    assert_eq!(load.x_labels(0).1, fresh.x_labels(0).1);
+}
+
+/// A one-cent change moves no bar a pixel: the plot's Paint runs alone,
+/// equals what is stored, and writes no segment (why the timing rows step
+/// by $500: a step that wrote nothing would time nothing).
+#[test]
+fn a_cent_s_change_paints_the_plot_and_writes_nothing() {
+    let mut load = ChartLoad::new(&THEME, fonts(), Shape::bars(12, 8), None);
+    for step in 0..4_i64 {
+        let v = amount(0, 0) + 1 - (step & 1);
+        load.write(0, move |c| c.set_one(0, 0, v));
+        let visits = load.frame();
+        assert_eq!(
+            [BUILD, MEASURE, PLACE, PROPS, PAINT].map(|lane| visits.lane(lane)),
+            [0, 0, 0, 0, 1],
+            "step {step}: the plot's Paint alone"
+        );
+        assert!(
+            load.delta().segments().is_empty(),
+            "step {step}: nothing written"
+        );
+    }
+}
+
+/// The edges, mounted and written: no categories, one, all zeros, all
+/// negatives, and a window 0 points tall. None panics, and each draws as
+/// a fresh mount over the same data.
+#[test]
+fn edge_data_draws_as_a_fresh_mount() {
+    let base = board_cats(12, 2);
+    let edges = [
+        ("empty", Cats::with_capacity(12, 2)),
+        ("one category", board_cats(1, 2)),
+        ("all zeros", scaled(&base, 0, 0)),
+        ("all negatives", scaled(&base, -1, 0)),
+    ];
+    let shape = Shape::bars(12, 2);
+    for (name, data) in &edges {
+        let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+        write(&mut load, data);
+        load.frame();
+        let fresh = ChartLoad::with_data(&THEME, fonts(), shape, None, data);
+        assert_eq!(drawn(&load), drawn(&fresh), "{name}");
+    }
+    // A window 0 points tall, written to, then given its height back.
+    let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+    load.phases_mut().set_viewport(640, 0, 1.0);
+    load.frame();
+    let last = scaled(&base, 3, 0);
+    write(&mut load, &last);
+    load.frame();
+    load.phases_mut().set_viewport(640, 240, 1.0);
+    load.frame();
+    let fresh = ChartLoad::with_data(&THEME, fonts(), shape, None, &last);
+    assert_eq!(drawn(&load), drawn(&fresh), "after a 0-point height");
+}
+
+/// A width-only resize drag never runs a value axis (the step asserts the
+/// exact visits: the value axis's constraints do not follow the width).
+#[test]
+fn a_width_only_drag_runs_no_value_axis() {
+    let mut load = ChartLoad::new(&THEME, fonts(), Shape::board(2), None);
+    for _ in 0..20 {
+        assert_eq!(
+            load.resize_step(),
+            5,
+            "two plots, two category axes and a node above them"
+        );
+        let parts = written_parts(&load);
+        assert!(!parts.contains(&3), "no value axis wrote: {parts:?}");
+        // The one more Paint is a node above the charts: it writes nothing.
+        let nodes = load.phases().nodes();
+        let others = (load.delta().segments().iter())
+            .filter_map(|w| nodes.node_at(w.id.index()))
+            .filter(|n| n.kind().catalog() != CatalogId::CHART)
+            .count();
+        assert_eq!(others, 0, "only chart parts wrote");
+    }
 }

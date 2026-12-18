@@ -237,6 +237,8 @@ table/resize_drag_text_100k (advisory: each frame cuts the names in view at a wi
 never seen and shapes each cut, which allocates (a name that fits keeps its shape); \
 table/resize_drag_100k gates the table's share)\n\
 data/resort_100k\ndata/merge_ticks_300_100k\ndata/burst_3000_1m\ndata/totals_only_1m\n\
+chart/ticks_money_12\nchart/bars_96_data\nchart/bars_1000_data\nchart/resize_drag\n\
+chart/scheme_switch\nchart/locale_switch\n\
 render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\n\
 render/quads_145k_churn_held\nrender/quads_145k_class_flip\nrender/list_2k_scroll\n\
 render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
