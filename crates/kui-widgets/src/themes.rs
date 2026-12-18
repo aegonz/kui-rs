@@ -3,6 +3,7 @@
 //! [`Themes`], which the crate exports.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use kui_core::anim::{Curve, MotionMode};
@@ -14,7 +15,8 @@ use crate::catalog::{Catalog, WIDGETS};
 use crate::feel::{Feel, Part};
 use crate::look::{Look, Scope, Theme};
 use crate::theme::{
-    ACCENT_TOKENS, APP_SLOTS, AccentBlock, CHROME_TOKENS, ChromeBlock, FIXED_SLOTS, Palette, Scheme,
+    ACCENT_TOKENS, APP_SLOTS, AccentBlock, CHROME_TOKENS, CatalogColours, ChromeBlock, ColourSpec,
+    EXTENSION_SLOTS, FIXED_SLOTS, Palette, Ref, Rule, Scheme, Token, mix, opaque_entry, solve_for,
 };
 use crate::widget::{Component, Root};
 
@@ -183,6 +185,74 @@ struct Registry {
     fixed: Vec<Fixed>,
     /// The first slot no fixed block holds.
     next: u16,
+    /// The registered catalogs' colours: each catalog's first slot in the
+    /// extension block, by catalog id; `NO_COLOURS` for one with none or
+    /// not registered. Every scope is made with it.
+    colour_base: [u16; 256],
+    /// The extension block's length: the registered catalogs' colours,
+    /// from [`FIXED_SLOTS`].
+    ext_len: u16,
+    /// Whether a registered colour falls back to an accent token (a root's,
+    /// or a mix's token operand): a palette switch then rewrites the
+    /// extension. Schemes' own values are not looked at, so it errs on
+    /// rewriting.
+    ext_follows_palette: bool,
+}
+
+/// A catalog's base in [`Registry::colour_base`] when the window keeps no
+/// colours of it.
+pub(crate) const NO_COLOURS: u16 = u16::MAX;
+
+/// The extension block's layout for `catalogs` (catalog 0 first, then in
+/// registration order): each catalog's base, the block's length, and
+/// whether it follows the palette ([`Registry::ext_follows_palette`]).
+///
+/// # Panics
+///
+/// When the catalogs declare more than [`EXTENSION_SLOTS`] colours in all.
+fn lay_out_colours(catalogs: &[&'static Catalog]) -> ([u16; 256], u16, bool) {
+    let mut base = [NO_COLOURS; 256];
+    let (mut len, mut follows) = (0_usize, false);
+    for catalog in catalogs {
+        let colours = catalog.colours();
+        if colours.is_empty() {
+            continue;
+        }
+        assert!(
+            len + colours.len() <= usize::from(EXTENSION_SLOTS),
+            "the window's catalogs declare more than {EXTENSION_SLOTS} colours: catalog {:?} \
+             does not fit",
+            catalog.name()
+        );
+        base[usize::from(catalog.id().get())] =
+            FIXED_SLOTS + u16::try_from(len).expect("below EXTENSION_SLOTS");
+        len += colours.len();
+        follows |= colours.iter().any(ColourSpec::reaches_accent);
+    }
+    (
+        base,
+        u16::try_from(len).expect("below EXTENSION_SLOTS"),
+        follows,
+    )
+}
+
+/// Warn, in a debug build, of `scheme`'s values for a catalog the window
+/// did not register: they are ignored.
+fn warn_unregistered_values(scheme: &Scheme, catalogs: &[&'static Catalog]) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    for values in scheme.catalogs() {
+        if !catalogs.iter().any(|&c| std::ptr::eq(c, values.catalog())) {
+            eprintln!(
+                "kui-widgets: scheme {:?} gives values for catalog {:?} (0x{:02X}), which the \
+                 window did not register (or met at another address): they are ignored",
+                scheme.name,
+                values.catalog().name(),
+                values.catalog().id().get()
+            );
+        }
+    }
 }
 
 /// Compile-time guarantee that every fixed block below [`APP_SLOTS`] fits in a
@@ -268,6 +338,59 @@ impl Registry {
         }
     }
 
+    /// Fill `out` with the extension block's entries under the window's
+    /// scheme and palette, whose ambient blocks are `chrome` and `accent`,
+    /// and return its length: each registered catalog's colours in order.
+    /// A colour takes the scheme's value for it, else a root its token's
+    /// entry (bit-equal to the token's slot) and a mix its operands' blend;
+    /// roots first, so a mix may name a root declared after it. Allocates
+    /// nothing.
+    fn write_extension_entries(
+        &self,
+        chrome: &[PaletteEntry; CHROME_TOKENS],
+        accent: &[PaletteEntry; ACCENT_TOKENS],
+        out: &mut [PaletteEntry; EXTENSION_SLOTS as usize],
+    ) -> usize {
+        let scheme = self.scheme();
+        let palette = &self.palettes[usize::from(self.palette.0)];
+        let token_entry = |token: Token| {
+            if token.is_accent() {
+                accent[token as usize - CHROME_TOKENS]
+            } else {
+                chrome[token as usize]
+            }
+        };
+        let mut at = 0;
+        for &catalog in self.catalogs.iter() {
+            let specs = catalog.colours();
+            if specs.is_empty() {
+                continue;
+            }
+            let values = scheme.catalog_values(catalog).map(CatalogColours::values);
+            let given = |i: usize| values.and_then(|values| values[i]);
+            let block = &mut out[at..at + specs.len()];
+            for (i, spec) in specs.iter().enumerate() {
+                block[i] = match (spec.rule(), given(i)) {
+                    (Rule::Root(token), Some(value)) => solve_for(token, value, scheme, palette),
+                    (Rule::Root(token), None) => token_entry(token),
+                    (Rule::Mix { .. }, Some(value)) => opaque_entry(value),
+                    (Rule::Mix { .. }, None) => continue,
+                };
+            }
+            for (i, spec) in specs.iter().enumerate() {
+                if let (Rule::Mix { of, with, percent }, None) = (spec.rule(), given(i)) {
+                    let operand = |r: Ref| match r {
+                        Ref::Token(token) => token_entry(token),
+                        Ref::Local(j) => block[usize::from(j)],
+                    };
+                    block[i] = mix(operand(of), percent, operand(with));
+                }
+            }
+            at += specs.len();
+        }
+        at
+    }
+
     /// The accent entries of `palette` solved under `under`, `None` naming the
     /// window's palette.
     fn accent_entries(
@@ -292,6 +415,10 @@ impl Registry {
         } else {
             false
         };
+        debug_assert!(
+            self.fixed.len() <= 64,
+            "a fixed block's bit is below 64: each takes at least ACCENT_TOKENS slots"
+        );
         let (mut chrome_mask, mut accent_mask) = (0_u64, 0_u64);
         for (i, fixed) in self.fixed.iter().enumerate() {
             match *fixed {
@@ -353,7 +480,8 @@ impl Registry {
 /// **Switches.** A scheme or palette switch is a palette write: a
 /// scheme switch writes the ambient chrome and accent blocks, a palette
 /// switch the ambient accent block, and each also writes the fixed
-/// accent blocks that follow its axis. Neither re-records anything or
+/// accent blocks that follow its axis.
+/// Neither re-records anything or
 /// runs a lane; the next frame publishes the range and the renderer
 /// repaints whole. A feel
 /// switch writes the cells of each scope that follows the window's feel,
@@ -361,6 +489,17 @@ impl Registry {
 /// address, a layout by value; [`crate::Scope`]): Paint re-runs on the
 /// readers of a changed recipe, Measure on the readers of a changed
 /// layout, and nothing else runs.
+///
+/// **Catalog colours.** The registered catalogs' colours
+/// ([`Catalog::with_colours`]) live in the extension block, right after
+/// the ambient accent block, in registration order; the fixed blocks start
+/// after it. A scheme switch writes it after the accent block, and a
+/// palette switch too when a colour falls back to an accent token. Each
+/// colour is the scheme's value for it, else its root's token or its mix,
+/// resolved on every switch. A body reads one with [`Look::colour`]. The
+/// catalog list is frozen at install, so every scope keeps its window's
+/// slot table for good; a window installs once, and keeps its themes
+/// ([`Self::of_window`]).
 ///
 /// **Where from.** Each switch takes a [`ThemeWrite`]: the app's lease, a
 /// handler's (`cx.lease()`), or a reducer's [`ActionCx`], so a button's
@@ -420,26 +559,32 @@ impl Themes {
     pub const SCHEME_FADE: Duration = Duration::from_millis(180);
 
     /// Install `theme` with catalog 0 and `catalogs` registered
-    /// ([`Theme::install_with`]).
+    /// ([`Theme::install_with`]), keeping the handle as the window's
+    /// `Themes` ([`Self::of_window`]). A window installs once: a second
+    /// install stops a debug build, and a release build hands back the
+    /// first install's themes, unchanged.
     pub(crate) fn install(
         theme: &Theme,
         lease: &mut Lease<'_>,
         catalogs: &[&'static Catalog],
     ) -> Self {
+        if let Some(first) = Self::of_window(lease) {
+            return second_install(first);
+        }
         let catalogs = register(catalogs);
         let feel = theme.feel();
         assert_fits(feel);
         assert_covers(feel, &catalogs);
+        let (colour_base, ext_len, ext_follows_palette) = lay_out_colours(&catalogs);
         let scheme = theme.scheme();
+        warn_unregistered_values(&scheme, &catalogs);
         let scheme_entries = scheme.entries();
         let palette = theme.palette();
+        let accent = palette.entries(&scheme);
         write(lease, ChromeBlock::AMBIENT.base(), &scheme_entries);
-        write(
-            lease,
-            AccentBlock::AMBIENT.base(),
-            &palette.entries(&scheme),
-        );
-        let root = lease.insert_state(|cx| Scope::new(cx, feel, Arc::clone(&catalogs)));
+        write(lease, AccentBlock::AMBIENT.base(), &accent);
+        let root =
+            lease.insert_state(|cx| Scope::new(cx, feel, Arc::clone(&catalogs), &colour_base));
         let reg = Registry {
             schemes: vec![scheme],
             scheme_entries: vec![scheme_entries],
@@ -456,12 +601,60 @@ impl Themes {
                 feel: None,
             }],
             fixed: Vec::new(),
-            next: FIXED_SLOTS,
+            next: FIXED_SLOTS + ext_len,
+            colour_base,
+            ext_len,
+            ext_follows_palette,
         };
         let state = lease.insert_state(|_| ThemeState {
             reg: Untracked::new(reg),
         });
-        Self { state, root }
+        let themes = Self { state, root };
+        if ext_len > 0 {
+            themes.write_extension(lease, &scheme_entries, &accent, Duration::ZERO);
+        }
+        // A window full of other types refuses it (a debug build stops):
+        // the themes work, but a second install is not caught.
+        let _ = lease.set_window_state(themes);
+        themes
+    }
+
+    /// The window's themes, kept by its install ([`Theme::install`]):
+    /// how a handler finds them without being handed them.
+    ///
+    /// `None` before an install, and once the themes were removed
+    /// ([`Lease::remove_state`] of [`Self::state`]): the window may then
+    /// install again, and keeps the new themes. The removed themes' scopes
+    /// keep their colour slots, so unmount what they drew first: under a
+    /// new install with other catalogs their colours would read other
+    /// colours' slots. Code that takes or replaces the window's `Themes`
+    /// value itself ([`Lease::take_window_state`]) also hides the install
+    /// from the second-install check.
+    #[must_use]
+    pub fn of_window(lease: &Lease<'_>) -> Option<Self> {
+        lease
+            .window_state::<Self>()
+            .copied()
+            .filter(|themes| lease.state(themes.state).is_some())
+    }
+
+    /// Write (or cross-fade) the extension block: the registered catalogs'
+    /// colours under the window's scheme and palette, whose ambient blocks
+    /// are `chrome` and `accent`. Out of line: a window with no catalog
+    /// colours never calls it.
+    #[inline(never)]
+    fn write_extension(
+        self,
+        w: &mut impl ThemeWrite,
+        chrome: &[PaletteEntry; CHROME_TOKENS],
+        accent: &[PaletteEntry; ACCENT_TOKENS],
+        duration: Duration,
+    ) {
+        let mut entries = [PaletteEntry { rgba: [0.0; 4] }; EXTENSION_SLOTS as usize];
+        let len = self.with(w, |reg| {
+            reg.write_extension_entries(chrome, accent, &mut entries)
+        });
+        write_or_fade(w, FIXED_SLOTS, &entries[..len], duration);
     }
 
     /// The root scope's look with the ambient blocks, which [`Self::root`]
@@ -509,7 +702,10 @@ impl Themes {
     ///
     /// When the window's themes were removed.
     pub fn add_scheme(self, w: &mut impl ThemeWrite, scheme: Scheme) -> SchemeId {
-        self.with(w, |reg| SchemeId(id(reg.intern_scheme(&scheme))))
+        self.with(w, |reg| {
+            warn_unregistered_values(&scheme, &reg.catalogs);
+            SchemeId(id(reg.intern_scheme(&scheme)))
+        })
     }
 
     /// Register `palette`; registered already (an equal one), its id.
@@ -659,22 +855,25 @@ impl Themes {
         scheme: SchemeId,
         duration_override: Option<Duration>,
     ) -> bool {
-        let Some((chrome, accent, duration)) = self.try_with(w, |reg| {
+        let mut chrome = [PaletteEntry { rgba: [0.0; 4] }; CHROME_TOKENS];
+        let mut accent = [PaletteEntry { rgba: [0.0; 4] }; ACCENT_TOKENS];
+        let Some((duration, ext)) = self.try_with(w, |reg| {
             if usize::from(scheme.0) >= reg.schemes.len() || reg.scheme == scheme {
                 return None;
             }
             let duration = duration_override.unwrap_or(reg.crossfade);
             reg.scheme = scheme;
-            Some((
-                reg.chrome_entries(scheme),
-                reg.accent_entries(None, AccentUnder::Window),
-                duration,
-            ))
+            chrome = reg.chrome_entries(scheme);
+            accent = reg.accent_entries(None, AccentUnder::Window);
+            Some((duration, reg.ext_len > 0))
         }) else {
             return false;
         };
         write_or_fade(w, ChromeBlock::AMBIENT.base(), &chrome, duration);
         write_or_fade(w, AccentBlock::AMBIENT.base(), &accent, duration);
+        if ext {
+            self.write_extension(w, &chrome, &accent, duration);
+        }
         self.rewrite_following(w, Axis::Scheme, duration);
         true
     }
@@ -706,17 +905,23 @@ impl Themes {
         palette: PaletteId,
         duration_override: Option<Duration>,
     ) -> bool {
-        let Some((accent, duration)) = self.try_with(w, |reg| {
+        let mut accent = [PaletteEntry { rgba: [0.0; 4] }; ACCENT_TOKENS];
+        let Some((duration, ext)) = self.try_with(w, |reg| {
             if usize::from(palette.0) >= reg.palettes.len() || reg.palette == palette {
                 return None;
             }
             let duration = duration_override.unwrap_or(reg.crossfade);
             reg.palette = palette;
-            Some((reg.accent_entries(None, AccentUnder::Window), duration))
+            accent = reg.accent_entries(None, AccentUnder::Window);
+            Some((duration, reg.ext_follows_palette))
         }) else {
             return false;
         };
         write_or_fade(w, AccentBlock::AMBIENT.base(), &accent, duration);
+        if ext {
+            let chrome = self.with(w, |reg| reg.chrome_entries(reg.scheme));
+            self.write_extension(w, &chrome, &accent, duration);
+        }
         self.rewrite_following(w, Axis::Palette, duration);
         true
     }
@@ -775,12 +980,12 @@ impl Themes {
     /// For a feel id not registered, or when the window's themes were
     /// removed.
     pub fn add_scope(self, lease: &mut Lease<'_>, feel: Option<FeelId>) -> Look {
-        let (held, catalogs) = self.with(lease, |reg| {
+        let (held, catalogs, colour_base) = self.with(lease, |reg| {
             let id = feel.unwrap_or(reg.feel);
             let held = *reg.feels.get(usize::from(id.0)).expect("a registered feel");
-            (held, Arc::clone(&reg.catalogs))
+            (held, Arc::clone(&reg.catalogs), reg.colour_base)
         });
-        let id = lease.insert_state(|cx| Scope::new(cx, held, catalogs));
+        let id = lease.insert_state(|cx| Scope::new(cx, held, catalogs, &colour_base));
         self.with(lease, |reg| reg.scopes.push(Scoped { id, feel }));
         Look::of(id)
     }
@@ -1105,6 +1310,35 @@ fn assert_fits(feel: &Feel) {
     );
 }
 
+/// Whether a release build logged a second install.
+static SECOND_INSTALL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// A second install in a window: a debug build stops; a release build
+/// logs the first and keeps the first install's themes. A second registry
+/// would lay the catalogs' colour slots again under the first one's
+/// scopes.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::manual_assert,
+    reason = "a debug build stops here; a release build goes on with the first install's themes"
+)]
+fn second_install(first: Themes) -> Themes {
+    if cfg!(debug_assertions) {
+        panic!(
+            "a window installs its theme once: a second install would make a second registry \
+             over the same palette blocks (Themes::of_window finds the first)"
+        );
+    }
+    if !SECOND_INSTALL_LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "kui-widgets: a window installed its theme twice; the second install is ignored, \
+             its catalogs are not registered (add a scope with Themes::add_scope instead)"
+        );
+    }
+    first
+}
+
 /// The window's catalog list: catalog 0, then `catalogs` in order, each
 /// static once.
 ///
@@ -1238,4 +1472,100 @@ fn intern<T: PartialEq>(list: &mut Vec<T>, value: T) -> usize {
 /// A registry index as an id.
 fn id(index: usize) -> u16 {
     u16::try_from(index).expect("fewer than 2^16 registered")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kui_core::anim::Curve;
+    use kui_core::node::CatalogId;
+    use kui_core::phase::{Config, Lease, Marks, Phases, StateId};
+    use kui_records::{PaletteEntry, PaletteRangeError};
+
+    use super::{ThemeWrite, sealed};
+    use crate::catalog::Catalog;
+    use crate::probe;
+    use crate::theme::{ACCENT_TOKENS, AccentBlock, ColourSpec, FIXED_SLOTS, Ref, Srgb, Token};
+
+    /// A lease that notes the slots each write or cross-fade starts at,
+    /// and how many, before it passes them on.
+    struct Noted<'a, 'l> {
+        lease: &'a mut Lease<'l>,
+        writes: Vec<(u16, usize)>,
+    }
+
+    impl sealed::Sealed for Noted<'_, '_> {}
+
+    impl ThemeWrite for Noted<'_, '_> {
+        fn update<S: Send + 'static, R>(
+            &mut self,
+            id: StateId<S>,
+            write: impl FnOnce(&mut S, &mut Marks) -> R,
+        ) -> Option<R> {
+            self.lease.update(id, write)
+        }
+
+        fn write_palette(
+            &mut self,
+            first: u16,
+            entries: &[PaletteEntry],
+        ) -> Result<(), PaletteRangeError> {
+            self.writes.push((first, entries.len()));
+            self.lease.set_palette(first, entries)
+        }
+
+        fn fade_palette(
+            &mut self,
+            first: u16,
+            to: &[PaletteEntry],
+            duration: Duration,
+            curve: Curve,
+        ) -> Result<(), PaletteRangeError> {
+            self.writes.push((first, to.len()));
+            self.lease.fade_palette(first, to, duration, curve)
+        }
+    }
+
+    /// Chrome colours only: a palette switch leaves them.
+    static CHROME_COLOURS: [ColourSpec; 2] = [
+        ColourSpec::token("ink", Token::Text),
+        ColourSpec::mixed("soft", Ref::Local(0), 40, Ref::Token(Token::Bg)),
+    ];
+    static CHROME_ONLY: Catalog =
+        Catalog::new(CatalogId::app(40), "chrome only", &[], &[]).with_colours(&CHROME_COLOURS);
+
+    /// The same, with the mix over an accent token: it follows the palette.
+    static TINT_COLOURS: [ColourSpec; 2] = [
+        ColourSpec::token("ink", Token::Text),
+        ColourSpec::mixed("tint", Ref::Local(0), 40, Ref::Token(Token::Accent)),
+    ];
+    static TINT: Catalog =
+        Catalog::new(CatalogId::app(41), "tint", &[], &[]).with_colours(&TINT_COLOURS);
+
+    /// A palette switch writes the extension only when a colour reaches an
+    /// accent token. Writing a chrome-only extension again would publish
+    /// nothing (its values are the same), so only the writes show it.
+    #[test]
+    fn a_palette_switch_writes_the_extension_only_when_it_follows() {
+        let teal = probe::PALETTE
+            .derive("teal")
+            .with(Token::Accent, Srgb::hex(0x00_99_88));
+        let accent = (AccentBlock::AMBIENT.base(), ACCENT_TOKENS);
+        for (catalog, want) in [
+            (&CHROME_ONLY, vec![accent]),
+            (&TINT, vec![accent, (FIXED_SLOTS, 2)]),
+        ] {
+            let mut phases = Phases::new(Config::default(), || {}, ());
+            let mut lease = phases.lease();
+            let themes = probe::THEME.install_with(&mut lease, &[catalog]);
+            let id = themes.add_palette(&mut lease, teal);
+            let mut noted = Noted {
+                lease: &mut lease,
+                writes: Vec::new(),
+            };
+            assert!(themes.set_palette(&mut noted, id));
+            assert_eq!(noted.writes, want, "{}", catalog.name());
+        }
+    }
 }

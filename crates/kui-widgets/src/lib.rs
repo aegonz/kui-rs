@@ -286,8 +286,8 @@ pub use label::{DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelSlot, LabelValue
 #[doc(hidden)]
 pub use label::{LabelCell, LabelLens, LabelSource};
 pub use look::{
-    GlyphsRef, LayoutRef, Look, Mute, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps,
-    unregistered_reads,
+    ColourBase, GlyphsRef, LayoutRef, Look, Mute, RecipeRef, Scope, Theme, Themed, WidgetInput,
+    WidgetProps, unregistered_reads,
 };
 pub use notice::{EmptyView, NOTICE_HEIGHT, NOTICE_INSETS, Notice, notice_ink};
 pub use numfield::{
@@ -329,7 +329,7 @@ pub use surface::{
     chassis_clip_box,
 };
 pub use text::{InlineText, InlineTextFull, Text};
-pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token, Tone};
+pub use theme::{AccentBlock, ChromeBlock, Colour, Palette, Scheme, Token, Tone};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
 pub use tip::{TIP_DELAY, TIP_MAX_WIDTH, TIP_WARM, Tip, TipHost, TipHostBody};
 pub use toast::{

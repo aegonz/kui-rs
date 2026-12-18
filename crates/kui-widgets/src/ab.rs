@@ -21,13 +21,15 @@ use kui_core::anim::{Activity, Curve as FxCurve};
 use kui_core::cells::Local;
 use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp, WheelPhase};
 use kui_core::layout::{Axis, Size, SizedBox};
-use kui_core::node::{CatalogId, MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{CatalogId, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::{
     Action, BUILD, Body, Config, MEASURE, Marks, Memo, PAINT, PLACE, PROPS, PaintCx, Phases, Rd,
     SEMANTICS, StateId, TextConfig, lane,
 };
 use kui_core::visits::Visits;
-use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, PaletteEntry, PresentTime, RowWrite};
+use kui_records::{
+    DeltaCapacity, FrameDelta, GlyphRec, KindId, PaletteEntry, PresentTime, RowWrite,
+};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_types::icon::IconId;
 
@@ -41,14 +43,54 @@ use crate::fx::{Ambient, AmbientKind, Anchor, Blend, EffectSet, Emitter, Sprite,
 use crate::look::{Theme, WidgetProps};
 use crate::panels;
 use crate::probe;
-use crate::theme::{ACCENT_TOKENS, CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token};
-use crate::themes::{FeelId, SchemeId, Themes};
+use crate::theme::{
+    ACCENT_TOKENS, AccentBlock, CHROME_TOKENS, ChromeBlock, Colour, ColourSpec, Ref, Scheme, Srgb,
+    Token,
+};
+use crate::themes::{FeelId, PaletteId, SchemeId, Themes};
 use crate::{
     BusyBar, Button, ButtonBody, Component, Icon, IconSize, Lay, OwnCx, Root, ScrollAxes,
     ScrollState, Spinner, Ui, Widget,
 };
 
 pub use crate::field::ab::FieldTypeLoad;
+
+/// The chart catalog's colour shape, under the test id.
+///
+/// Eight series roots, their soft mixes at 24 % over the plot background,
+/// over, under, target, forecast, and the plot background, declared last.
+/// The colour rows and kui-widgets' tests register it; kui-chart declares
+/// its own.
+pub static CHART_SHAPE: Catalog =
+    Catalog::new(CatalogId::TEST, "chart shape", &[], &[]).with_colours(&CHART_SHAPE_COLOURS);
+
+/// [`CHART_SHAPE`]'s soft series' percent.
+const CHART_SOFT: u8 = 24;
+
+/// [`CHART_SHAPE`]'s colours.
+static CHART_SHAPE_COLOURS: [ColourSpec; 21] = [
+    ColourSpec::token("series.0", Token::Accent),
+    ColourSpec::token("series.1", Token::Warning),
+    ColourSpec::token("series.2", Token::ChartMean),
+    ColourSpec::token("series.3", Token::AccentLo),
+    ColourSpec::token("series.4", Token::Success),
+    ColourSpec::token("series.5", Token::Danger),
+    ColourSpec::token("series.6", Token::SuccessLo),
+    ColourSpec::token("series.7", Token::DangerLo),
+    ColourSpec::mixed("series_soft.0", Ref::Local(0), CHART_SOFT, Ref::Local(20)),
+    ColourSpec::mixed("series_soft.1", Ref::Local(1), CHART_SOFT, Ref::Local(20)),
+    ColourSpec::mixed("series_soft.2", Ref::Local(2), CHART_SOFT, Ref::Local(20)),
+    ColourSpec::mixed("series_soft.3", Ref::Local(3), CHART_SOFT, Ref::Local(20)),
+    ColourSpec::mixed("series_soft.4", Ref::Local(4), CHART_SOFT, Ref::Local(20)),
+    ColourSpec::mixed("series_soft.5", Ref::Local(5), CHART_SOFT, Ref::Local(20)),
+    ColourSpec::mixed("series_soft.6", Ref::Local(6), CHART_SOFT, Ref::Local(20)),
+    ColourSpec::mixed("series_soft.7", Ref::Local(7), CHART_SOFT, Ref::Local(20)),
+    ColourSpec::token("over", Token::Danger),
+    ColourSpec::token("under", Token::Success),
+    ColourSpec::token("target", Token::Warning),
+    ColourSpec::token("forecast", Token::Muted),
+    ColourSpec::token("plot_bg", Token::Bg),
+];
 
 /// The keys on a [`ThemeLoad`]'s board.
 pub const KEYS: usize = 1_000;
@@ -105,8 +147,15 @@ pub enum ThemeStep {
     /// differs in the Primary key alone. Paint runs on the 100 Primary keys.
     Override,
     /// `widgets/scheme_switch_1k`: the window's scheme. No lane runs; the
-    /// palette publishes both ambient blocks.
+    /// palette publishes both ambient blocks (and the extension block, with
+    /// catalog colours: `widgets/scheme_switch_ext_1k`).
     Scheme,
+    /// `widgets/palette_switch_1k`: the window's palette, between the
+    /// installed one and one with another accent. No lane runs; the palette
+    /// publishes the ambient accent block (and the extension block when a
+    /// catalog colour falls back to an accent token:
+    /// `widgets/palette_switch_ext_1k`).
+    Palette,
 }
 
 /// A board of [`KEYS`] keys in rows of 40 under the window's theme, one
@@ -118,9 +167,14 @@ pub struct ThemeLoad {
     step: ThemeStep,
     feel: FeelId,
     scheme: SchemeId,
-    /// Whether the window holds the other feel or scheme.
+    palette: PaletteId,
+    /// The extension entries a scheme switch writes after both ambient
+    /// blocks, and a palette switch after the accent block.
+    ext: (usize, usize),
+    /// Whether the window holds the other feel, scheme or palette.
     flipped: bool,
-    /// The background's entry the last scheme frame published.
+    /// The watched entry the last palette frame published: the
+    /// background's on a scheme switch, the accent's on a palette switch.
     bg: PaletteEntry,
     /// Node-owned resting chassis rows emitted by the first frame's `Props`
     /// pass, replayed alongside `Phases::replay` in [`Self::replay`].
@@ -161,6 +215,36 @@ impl ThemeLoad {
         other_feel: &'static Feel,
         other_scheme: Scheme,
     ) -> Self {
+        Self::with_catalogs(
+            step,
+            width,
+            height,
+            scale,
+            theme,
+            other_feel,
+            other_scheme,
+            &[],
+        )
+    }
+
+    /// [`Self::with_theme`] with `catalogs` registered: [`CHART_SHAPE`]'s
+    /// colours make every scheme switch write the extension block, and every
+    /// palette switch too (its series fall back to accent tokens).
+    #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "with_theme's arguments, which base's workloads call, and the catalogs"
+    )]
+    pub fn with_catalogs(
+        step: ThemeStep,
+        width: u32,
+        height: u32,
+        scale: f32,
+        theme: Theme,
+        other_feel: &'static Feel,
+        other_scheme: Scheme,
+        catalogs: &[&'static Catalog],
+    ) -> Self {
         let config = Config {
             nodes: 2 * KEYS,
             rows: 3 * KEYS + 64,
@@ -168,13 +252,23 @@ impl ThemeLoad {
         };
         let mut unrooted = Phases::unrooted(config, || {}, |_| {});
         unrooted.set_viewport(width, height, scale);
-        let (themes, feel, scheme) = {
+        let (themes, feel, scheme, palette) = {
             let mut lease = unrooted.lease();
-            let themes = theme.install(&mut lease);
+            let themes = theme.install_with(&mut lease, catalogs);
             let feel = themes.add_feel(&mut lease, other_feel);
             let scheme = themes.add_scheme(&mut lease, other_scheme);
-            (themes, feel, scheme)
+            let other_palette = theme
+                .palette()
+                .derive("ab other accent")
+                .with(Token::Accent, Srgb::hex(0x00_99_88));
+            let palette = themes.add_palette(&mut lease, other_palette);
+            (themes, feel, scheme, palette)
         };
+        let colours: usize = catalogs.iter().map(|c| c.colours().len()).sum();
+        let follows = catalogs
+            .iter()
+            .flat_map(|c| c.colours())
+            .any(ColourSpec::reaches_accent);
         let phases = unrooted.root(themes.root(Board));
         let mut load = Self {
             phases,
@@ -183,6 +277,8 @@ impl ThemeLoad {
             step,
             feel,
             scheme,
+            palette,
+            ext: (colours, if follows { colours } else { 0 }),
             flipped: false,
             bg: PaletteEntry { rgba: [0.0; 4] },
             initial_rows: Vec::new(),
@@ -206,7 +302,7 @@ impl ThemeLoad {
     pub fn frame(&mut self) -> u64 {
         self.switch();
         let visits = run(&mut self.phases, &mut self.delta);
-        check(self.step, &mut self.bg, visits, &self.delta);
+        check(self.step, self.ext, &mut self.bg, visits, &self.delta);
         self.delta.reset();
         fold(visits)
     }
@@ -233,7 +329,7 @@ impl ThemeLoad {
     pub fn frame_into(&mut self, delta: &mut FrameDelta) {
         self.switch();
         let visits = run(&mut self.phases, delta);
-        check(self.step, &mut self.bg, visits, delta);
+        check(self.step, self.ext, &mut self.bg, visits, delta);
     }
 
     /// Switch the step's axis one way or back.
@@ -257,6 +353,14 @@ impl ThemeLoad {
                 };
                 self.themes.set_scheme(&mut lease, scheme)
             }
+            ThemeStep::Palette => {
+                let palette = if self.flipped {
+                    self.palette
+                } else {
+                    PaletteId::INSTALLED
+                };
+                self.themes.set_palette(&mut lease, palette)
+            }
         };
         assert!(changed, "every frame switches");
         assert!(self.phases.wants_frame(), "a switch asks for a frame");
@@ -271,13 +375,19 @@ fn run(phases: &mut Phases, delta: &mut FrameDelta) -> Visits {
 }
 
 /// A [`ThemeLoad`] frame's positive controls, on what it visited and the
-/// delta it recorded; `bg` is the background the last scheme frame
-/// published.
-fn check(step: ThemeStep, bg: &mut PaletteEntry, visits: Visits, delta: &FrameDelta) {
+/// delta it recorded; `ext` the extension entries a scheme and a palette
+/// switch write; `bg` the watched entry the last palette frame published.
+fn check(
+    step: ThemeStep,
+    (ext_scheme, ext_palette): (usize, usize),
+    bg: &mut PaletteEntry,
+    visits: Visits,
+    delta: &FrameDelta,
+) {
     let painted = match step {
         ThemeStep::Feel => KEYS,
         ThemeStep::Override => PRIMARY_KEYS,
-        ThemeStep::Scheme => 0,
+        ThemeStep::Scheme | ThemeStep::Palette => 0,
     };
     assert_eq!(
         visits.lane(PAINT),
@@ -291,23 +401,28 @@ fn check(step: ThemeStep, bg: &mut PaletteEntry, visits: Visits, delta: &FrameDe
         "each repaint writes other records"
     );
     let writes = delta.palette_writes();
-    if step == ThemeStep::Scheme {
-        assert_eq!(writes.len(), 1, "one palette range");
-        let write = &writes[0];
-        assert_eq!(
-            (write.first, write.count as usize),
-            (
-                u32::from(ChromeBlock::AMBIENT.base()),
-                CHROME_TOKENS + ACCENT_TOKENS
-            ),
-            "both ambient blocks"
-        );
-        let entry = delta.palette_entries(write)[Token::Bg as usize];
-        assert_ne!(entry, *bg, "the published range differs");
-        *bg = entry;
-    } else {
-        assert!(writes.is_empty(), "a feel switch writes no palette");
-    }
+    let (first, count, watched) = match step {
+        ThemeStep::Feel | ThemeStep::Override => {
+            assert!(writes.is_empty(), "a feel switch writes no palette");
+            return;
+        }
+        ThemeStep::Scheme => (
+            ChromeBlock::AMBIENT.base(),
+            CHROME_TOKENS + ACCENT_TOKENS + ext_scheme,
+            Token::Bg as usize,
+        ),
+        ThemeStep::Palette => (AccentBlock::AMBIENT.base(), ACCENT_TOKENS + ext_palette, 0),
+    };
+    assert_eq!(writes.len(), 1, "one palette range");
+    let write = &writes[0];
+    assert_eq!(
+        (write.first, write.count as usize),
+        (u32::from(first), count),
+        "the ambient blocks the switch writes, and the extension"
+    );
+    let entry = delta.palette_entries(write)[watched];
+    assert_ne!(entry, *bg, "the published range differs");
+    *bg = entry;
 }
 
 /// The board: [`KEYS`] keys in 25 rows of 40, about 1,356 by 846
@@ -2429,6 +2544,223 @@ impl DeclaredPartPaintLoad {
             KEYS as u64,
             "declared_part_paint repaints every tile"
         );
+        self.delta.reset();
+        fold(visits)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `widgets/colour_paint_1k`, `widgets/colour_base_paint_1k` and
+// `widgets/colour_token_paint_1k`: 1,000 tiles repainted by one cell flip,
+// painting catalog colours (or, for comparison, tokens).
+// ---------------------------------------------------------------------------
+
+/// [`CHART_SHAPE`]'s eight series.
+const CHART_SERIES: [Colour; 8] = [
+    CHART_SHAPE.colour(0),
+    CHART_SHAPE.colour(1),
+    CHART_SHAPE.colour(2),
+    CHART_SHAPE.colour(3),
+    CHART_SHAPE.colour(4),
+    CHART_SHAPE.colour(5),
+    CHART_SHAPE.colour(6),
+    CHART_SHAPE.colour(7),
+];
+
+/// What a [`ColourPaintLoad`]'s tiles paint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColourArm {
+    /// `widgets/colour_paint_1k`: one catalog colour, read with
+    /// [`crate::Look::colour`].
+    One,
+    /// `widgets/colour_base_paint_1k`: eight, through one
+    /// [`crate::Look::colours`].
+    Eight,
+    /// `widgets/colour_token_paint_1k`: the same tile as [`Self::One`]
+    /// painting a token with [`crate::Look::paint`] (no state read), for
+    /// comparison.
+    Token,
+}
+
+impl ColourArm {
+    /// The rects each tile fills.
+    const fn quads(self) -> u32 {
+        match self {
+            Self::One | Self::Token => 1,
+            Self::Eight => 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ColourTile {
+    arm: ColourArm,
+    lit: StateId<Lit>,
+}
+
+struct ColourTileBody;
+
+impl Body for ColourTileBody {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let t = rd.widget::<ColourTile>();
+        let on = usize::from(*rd.local(&rd.state(t.lit).on));
+        let size = cx.size();
+        match t.arm {
+            ColourArm::One => {
+                let paint = t.look.colour(rd, CHART_SERIES[on]);
+                cx.fill_rect([0.0, 0.0, size.width, size.height], paint);
+            }
+            ColourArm::Token => {
+                let paint = t.look.paint([Token::Accent, Token::Warning][on]);
+                cx.fill_rect([0.0, 0.0, size.width, size.height], paint);
+            }
+            ColourArm::Eight => {
+                let base = t.look.colours(rd, CHART_SHAPE.id());
+                let step = size.width / 8.0;
+                for (k, x) in (0..8_u8).map(|k| (usize::from(k), f32::from(k) * step)) {
+                    let paint = base.paint(CHART_SERIES[(k + on) % 8]);
+                    cx.fill_rect([x, 0.0, x + step, size.height], paint);
+                }
+            }
+        }
+    }
+}
+
+impl Widget for ColourTile {
+    type Body = ColourTileBody;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            reserve: RecordReserve::NONE.records(KindId::Quad, self.arm.quads()),
+            ..MountSpec::new(NodeKind::of(CatalogId::TEST, 250)).segment(SegmentSpec {
+                overlay: false,
+                root: false,
+            })
+        }
+    }
+
+    fn make() -> ColourTileBody {
+        ColourTileBody
+    }
+}
+
+#[derive(PartialEq)]
+struct ColourBoard {
+    arm: ColourArm,
+    lit: StateId<Lit>,
+}
+
+impl Component for ColourBoard {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let fixed = SizedBox::fixed(Size::new(48.0, 32.0));
+        let tile = ColourTile {
+            arm: self.arm,
+            lit: self.lit,
+        };
+        ui.column().gap(2.0).show(|ui| {
+            for r in 0..KEYS / ROW {
+                ui.row().gap(2.0).key(r as u64).show(|ui| {
+                    for c in 0..ROW {
+                        ui.sized(fixed).key(c as u64).show(|ui| {
+                            ui.add(tile);
+                        });
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// `widgets/colour_paint_1k`, `widgets/colour_base_paint_1k` and
+/// `widgets/colour_token_paint_1k`: [`KEYS`] tiles painting catalog colours.
+///
+/// The tiles paint [`CHART_SHAPE`]'s colours (or the tokens its first two
+/// series fall back to), all repainted by one cell flip per frame (the
+/// series shift by one).
+///
+/// A colour read is one state lookup with no edge and an add
+/// ([`crate::Look::colour`]): `colour_paint_1k` less
+/// `colour_token_paint_1k`, the same tile painting a token
+/// ([`crate::Look::paint`]), is what a colour read costs over a token
+/// read. The eight-colour arm
+/// takes one [`crate::Look::colours`] for its eight paints. The catalog is
+/// registered with the window.
+pub struct ColourPaintLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    lit: StateId<Lit>,
+    on: bool,
+}
+
+impl ColourPaintLoad {
+    /// The board painting `arm`'s colours, past its first frame.
+    ///
+    /// # Panics
+    ///
+    /// When the first frame did not paint every tile.
+    #[must_use]
+    pub fn new(arm: ColourArm) -> Self {
+        let config = Config {
+            nodes: KEYS * 2 + 256,
+            rows: 64,
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(VIEW.0, VIEW.1, 1.0);
+        let (themes, lit) = {
+            let mut lease = unrooted.lease();
+            let themes = probe::THEME.install_with(&mut lease, &[&CHART_SHAPE]);
+            let lit = lease.insert_state(|cx| Lit {
+                on: cx.local(false),
+            });
+            (themes, lit)
+        };
+        let mut phases = unrooted.root(themes.root(ColourBoard { arm, lit }));
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 512 << 10,
+            segments: KEYS + 64,
+            runs: KEYS * 2 + 128,
+            edits: KEYS + 64,
+            ids: KEYS + 64,
+        });
+        let first = run(&mut phases, &mut delta);
+        assert!(first.lane(PAINT) >= KEYS as u64, "every tile painted");
+        delta.reset();
+        Self {
+            phases,
+            delta,
+            lit,
+            on: false,
+        }
+    }
+
+    /// One frame: the cell flips and every tile repaints in the next
+    /// series.
+    ///
+    /// # Panics
+    ///
+    /// When a lane other than Paint ran, a tile did not repaint, or one
+    /// wrote no other records.
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        self.on = !self.on;
+        let on = self.on;
+        self.phases
+            .lease()
+            .update(self.lit, |lit, marks| lit.on.set(marks, on));
+        let visits = run(&mut self.phases, &mut self.delta);
+        assert_eq!(
+            visits.lane(PAINT),
+            KEYS as u64,
+            "colour_paint repaints every tile"
+        );
+        assert_eq!(visits.nodes_visited(), KEYS as u64, "no other lane runs");
+        assert_eq!(
+            self.delta.segments().len(),
+            KEYS,
+            "each repaint writes other records"
+        );
+        assert!(self.delta.palette_writes().is_empty(), "no palette write");
         self.delta.reset();
         fold(visits)
     }

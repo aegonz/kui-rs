@@ -24,6 +24,9 @@
 use kui_records::{Paint, PaletteEntry};
 use kui_types::{Color, srgb_to_linear, srgb8_to_linear};
 
+use kui_core::node::CatalogId;
+
+use crate::catalog::Catalog;
 use crate::feel::Finish;
 
 /// A colour role and state: what a widget draws with, resolved through
@@ -437,6 +440,8 @@ pub struct Scheme {
     /// its dark or light row from this polarity.
     dark: bool,
     chrome: [Srgb; CHROME_TOKENS],
+    /// Its values for catalogs' colours ([`Self::with_catalog`]).
+    catalogs: [Option<&'static CatalogColours>; SCHEME_CATALOGS],
 }
 
 impl Scheme {
@@ -450,7 +455,90 @@ impl Scheme {
     #[must_use]
     pub const fn new(name: &'static str, dark: bool, chrome: [Srgb; CHROME_TOKENS]) -> Self {
         check_block(&chrome, 0);
-        Self { name, dark, chrome }
+        Self {
+            name,
+            dark,
+            chrome,
+            catalogs: [None; SCHEME_CATALOGS],
+        }
+    }
+
+    /// This scheme with `values` for one catalog's colours
+    /// ([`crate::catalog::Catalog::with_colours`]); a colour it gives no
+    /// value takes its root's token or its mix.
+    ///
+    /// The window finds the values by the catalog's address: `values` must
+    /// name the same `static` the window registers. Values for another
+    /// catalog value with the same id are ignored (a debug build says so
+    /// at install).
+    ///
+    /// # Panics
+    ///
+    /// When the scheme already holds values for that catalog, or for
+    /// [`SCHEME_CATALOGS`] catalogs: a `const` or `static` scheme does not
+    /// build.
+    ///
+    /// ```compile_fail,E0080
+    /// # use kui_core::node::CatalogId;
+    /// # use kui_widgets::catalog::Catalog;
+    /// # use kui_widgets::theme::{CatalogColours, ColourSpec, Scheme, Srgb, Token};
+    /// # static COLOURS: [ColourSpec; 1] = [ColourSpec::token("line", Token::Accent)];
+    /// # static CHART: Catalog = Catalog::new(CatalogId::app(9), "chart", &[], &[]).with_colours(&COLOURS);
+    /// # static DARK: CatalogColours = CatalogColours::new(&CHART, &[None]);
+    /// // The same catalog's values twice.
+    /// static S: Scheme = kui_widgets::probe::SCHEME.with_catalog(&DARK).with_catalog(&DARK);
+    /// ```
+    ///
+    /// ```compile_fail,E0080
+    /// # use kui_core::node::CatalogId;
+    /// # use kui_widgets::catalog::Catalog;
+    /// # use kui_widgets::theme::{CatalogColours, ColourSpec, Scheme, Srgb, Token};
+    /// # static COLOURS: [ColourSpec; 1] = [ColourSpec::token("line", Token::Accent)];
+    /// # macro_rules! catalogs {
+    /// #     ($($c:ident $v:ident $id:literal),*) => {$(
+    /// #         static $c: Catalog = Catalog::new(CatalogId::app($id), "c", &[], &[]).with_colours(&COLOURS);
+    /// #         static $v: CatalogColours = CatalogColours::new(&$c, &[None]);
+    /// #     )*};
+    /// # }
+    /// # catalogs!(C1 V1 1, C2 V2 2, C3 V3 3, C4 V4 4, C5 V5 5, C6 V6 6, C7 V7 7, C8 V8 8, C9 V9 9);
+    /// // Nine catalogs' values.
+    /// static S: Scheme = kui_widgets::probe::SCHEME
+    ///     .with_catalog(&V1).with_catalog(&V2).with_catalog(&V3)
+    ///     .with_catalog(&V4).with_catalog(&V5).with_catalog(&V6)
+    ///     .with_catalog(&V7).with_catalog(&V8).with_catalog(&V9);
+    /// ```
+    #[must_use]
+    pub const fn with_catalog(mut self, values: &'static CatalogColours) -> Self {
+        let id = values.catalog.id().get();
+        let mut i = 0;
+        while i < SCHEME_CATALOGS {
+            match self.catalogs[i] {
+                Some(held) => assert!(
+                    held.catalog.id().get() != id,
+                    "a scheme holds one catalog's values once"
+                ),
+                None => {
+                    self.catalogs[i] = Some(values);
+                    return self;
+                }
+            }
+            i += 1;
+        }
+        panic!("a scheme holds values for at most 8 catalogs")
+    }
+
+    /// Its values for catalog `catalog` (the same static), if it holds any.
+    pub(crate) fn catalog_values(&self, catalog: &Catalog) -> Option<&'static CatalogColours> {
+        self.catalogs
+            .iter()
+            .flatten()
+            .copied()
+            .find(|values| std::ptr::eq(values.catalog, catalog))
+    }
+
+    /// Its catalogs' values, in the order given.
+    pub(crate) fn catalogs(&self) -> impl Iterator<Item = &'static CatalogColours> + '_ {
+        self.catalogs.iter().flatten().copied()
     }
 
     /// Whether this scheme is dark (`true`) or light (`false`).
@@ -995,6 +1083,359 @@ const _: () = {
     }
 };
 
+/// The palette entry of `value` given for `token` under `scheme` and
+/// `palette`: solved as the scheme and palette solve the token's own value,
+/// against its [`Token::backdrop`].
+pub(crate) fn solve_for(
+    token: Token,
+    value: Srgb,
+    scheme: &Scheme,
+    palette: &Palette,
+) -> PaletteEntry {
+    if value.is_opaque() {
+        return entry(value, value);
+    }
+    let backdrop = token.backdrop();
+    let under = if backdrop.is_accent() {
+        palette.block(scheme)[acc(backdrop)]
+    } else {
+        scheme.chrome[backdrop as usize]
+    };
+    entry(value, under)
+}
+
+/// The palette entry of opaque `value` (a mix's value is opaque).
+pub(crate) fn opaque_entry(value: Srgb) -> PaletteEntry {
+    debug_assert!(value.is_opaque(), "a mix's value is opaque");
+    entry(value, value)
+}
+
+/// `of` at `percent` over `with` (both opaque), in linear light: what the
+/// GPU draws for `of` at palette alpha `alpha8(percent)` over `with`.
+#[must_use]
+pub(crate) fn mix(of: PaletteEntry, percent: u8, with: PaletteEntry) -> PaletteEntry {
+    let a = f32::from(alpha8(percent)) / 255.0;
+    let [r, g, b, _]: [f32; 4] = std::array::from_fn(|i| a * of.rgba[i] + (1.0 - a) * with.rgba[i]);
+    PaletteEntry {
+        rgba: [r, g, b, 1.0],
+    }
+}
+
+/// How many catalogs' values a scheme holds ([`Scheme::with_catalog`]).
+pub const SCHEME_CATALOGS: usize = 8;
+
+/// A mix operand ([`ColourSpec::mixed`]): a core token, or a root colour of
+/// the same catalog by its local index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Ref {
+    /// A core token: its value in the window's scheme and palette.
+    Token(Token),
+    /// The catalog's colour at this local index, a root.
+    Local(u8),
+}
+
+/// What a catalog colour is when a scheme gives it no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rule {
+    /// Its token's value.
+    Root(Token),
+    /// `of` at `percent` over `with`, in linear light.
+    Mix { of: Ref, with: Ref, percent: u8 },
+}
+
+/// One colour a catalog declares ([`crate::catalog::Catalog::with_colours`]).
+///
+/// A root takes a core token's value when a scheme gives it none; a mix
+/// blends two opaque operands. A root never names another colour and a
+/// mix never names a mix, so values resolve in two passes whatever the
+/// order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColourSpec {
+    name: &'static str,
+    rule: Rule,
+}
+
+impl ColourSpec {
+    /// A root named `name`: `token`'s value when a scheme gives none. A
+    /// scheme's value for it keeps the token's opacity class.
+    ///
+    /// # Panics
+    ///
+    /// For [`Token::Clear`]: a `const` or `static` catalog does not build.
+    #[must_use]
+    pub const fn token(name: &'static str, token: Token) -> Self {
+        assert!(
+            !matches!(token, Token::Clear),
+            "a colour's token is not Clear"
+        );
+        Self {
+            name,
+            rule: Rule::Root(token),
+        }
+    }
+
+    /// A mix named `name`: `of` at `percent` % over `with`, in linear
+    /// light, as the GPU draws `of` at alpha `percent` % of 255 (rounded)
+    /// over `with`. A scheme may give it a value of its own (opaque).
+    ///
+    /// ```compile_fail,E0080
+    /// use kui_widgets::theme::{ColourSpec, Ref, Token};
+    /// // A translucent token operand: a mix is opaque, its operands too.
+    /// static SOFT: ColourSpec = ColourSpec::mixed("soft", Ref::Token(Token::AccentSoft), 24, Ref::Token(Token::Bg));
+    /// ```
+    ///
+    /// ```compile_fail,E0080
+    /// use kui_widgets::theme::{ColourSpec, Ref, Token};
+    /// // A percent above 100.
+    /// static SOFT: ColourSpec = ColourSpec::mixed("soft", Ref::Token(Token::Accent), 101, Ref::Token(Token::Bg));
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// When `percent` is above 100 or a token operand is translucent
+    /// ([`Token::is_opaque`]); a `Local` operand is checked by
+    /// [`crate::catalog::Catalog::with_colours`].
+    #[must_use]
+    pub const fn mixed(name: &'static str, of: Ref, percent: u8, with: Ref) -> Self {
+        assert!(percent <= 100, "a mix's percent is 0-100");
+        assert!(
+            ref_token_opaque(of) && ref_token_opaque(with),
+            "a mix's token operands are opaque"
+        );
+        Self {
+            name,
+            rule: Rule::Mix { of, with, percent },
+        }
+    }
+
+    /// Its name.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// What it is when a scheme gives it no value.
+    pub(crate) const fn rule(&self) -> Rule {
+        self.rule
+    }
+
+    /// Whether it falls back to an accent token (a root's, or a mix's
+    /// token operand): a palette switch then changes it.
+    pub(crate) const fn reaches_accent(&self) -> bool {
+        match self.rule {
+            Rule::Root(token) => token.is_accent(),
+            Rule::Mix { of, with, .. } => ref_is_accent(of) || ref_is_accent(with),
+        }
+    }
+
+    /// Whether its values are opaque: a mix's always, a root's as its
+    /// token's.
+    pub(crate) const fn is_opaque(&self) -> bool {
+        match self.rule {
+            Rule::Root(token) => token.is_opaque(),
+            Rule::Mix { .. } => true,
+        }
+    }
+}
+
+/// Whether `r` is an accent token.
+const fn ref_is_accent(r: Ref) -> bool {
+    matches!(r, Ref::Token(token) if token.is_accent())
+}
+
+/// Whether `r` is a `Local`, or an opaque token.
+const fn ref_token_opaque(r: Ref) -> bool {
+    match r {
+        Ref::Token(token) => token.is_opaque(),
+        Ref::Local(_) => true,
+    }
+}
+
+/// A mix's percent as a palette alpha: `round(percent * 255 / 100)`. One
+/// function for the mix and the fallback, so the two agree exactly.
+#[must_use]
+pub(crate) const fn alpha8(percent: u8) -> u8 {
+    ((percent as u32 * 255 + 50) / 100) as u8
+}
+
+/// One catalog colour, its fallback resolved when the handle is made
+/// ([`crate::catalog::Catalog::colour`]).
+///
+/// Where no extension holds it (a fixed scope, a sealed look), it draws
+/// `token` at `alpha`. 6 bytes, no pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Colour {
+    catalog: CatalogId,
+    local: u8,
+    alpha: u8,
+    token: Token,
+}
+
+impl Colour {
+    pub(crate) const fn new(catalog: CatalogId, local: u8, token: Token, alpha: u8) -> Self {
+        Self {
+            catalog,
+            local,
+            alpha,
+            token,
+        }
+    }
+
+    /// Its catalog.
+    #[must_use]
+    pub const fn catalog(self) -> CatalogId {
+        self.catalog
+    }
+
+    /// Its local index in its catalog.
+    #[must_use]
+    pub const fn local(self) -> u8 {
+        self.local
+    }
+
+    /// The token it draws where no extension holds it: a root's own, a
+    /// mix's `of` operand's root token.
+    #[must_use]
+    pub const fn token(self) -> Token {
+        self.token
+    }
+
+    /// The alpha it draws that token at: 255 for a root, a mix's percent
+    /// of 255 (rounded) for a mix.
+    #[must_use]
+    pub const fn alpha(self) -> u8 {
+        self.alpha
+    }
+}
+
+/// A scheme's values for one catalog's colours, by local index; `None`
+/// takes the root's token or the mix ([`Scheme::with_catalog`]).
+///
+/// The catalog is the same `static` the window registers: the window finds
+/// the values by its address.
+///
+/// ```
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::catalog::Catalog;
+/// use kui_widgets::theme::{CatalogColours, ColourSpec, Srgb, Token};
+/// static COLOURS: [ColourSpec; 2] = [
+///     ColourSpec::token("line", Token::Accent),
+///     ColourSpec::token("grid", Token::ChartGrid),
+/// ];
+/// static CHART: Catalog = Catalog::new(CatalogId::app(9), "chart", &[], &[]).with_colours(&COLOURS);
+/// static DARK: CatalogColours = CatalogColours::new(&CHART, &[Some(Srgb::hex(0x336699)), None]);
+/// assert_eq!(DARK.values().len(), 2);
+/// ```
+///
+/// Each value is checked when the constant is built:
+///
+/// ```compile_fail,E0080
+/// # use kui_core::node::CatalogId;
+/// # use kui_widgets::catalog::Catalog;
+/// # use kui_widgets::theme::{CatalogColours, ColourSpec, Srgb, Token};
+/// # static COLOURS: [ColourSpec; 2] = [
+/// #     ColourSpec::token("line", Token::Accent),
+/// #     ColourSpec::token("grid", Token::ChartGrid),
+/// # ];
+/// # static CHART: Catalog = Catalog::new(CatalogId::app(9), "chart", &[], &[]).with_colours(&COLOURS);
+/// // One value short.
+/// static DARK: CatalogColours = CatalogColours::new(&CHART, &[Some(Srgb::hex(0x336699))]);
+/// ```
+///
+/// ```compile_fail,E0080
+/// # use kui_core::node::CatalogId;
+/// # use kui_widgets::catalog::Catalog;
+/// # use kui_widgets::theme::{CatalogColours, ColourSpec, Srgb, Token};
+/// # static COLOURS: [ColourSpec; 2] = [
+/// #     ColourSpec::token("line", Token::Accent),
+/// #     ColourSpec::token("grid", Token::ChartGrid),
+/// # ];
+/// # static CHART: Catalog = Catalog::new(CatalogId::app(9), "chart", &[], &[]).with_colours(&COLOURS);
+/// // An opaque value for a translucent root.
+/// static DARK: CatalogColours = CatalogColours::new(&CHART, &[None, Some(Srgb::hex(0x336699))]);
+/// ```
+///
+/// ```compile_fail,E0080
+/// # use kui_core::node::CatalogId;
+/// # use kui_widgets::catalog::Catalog;
+/// # use kui_widgets::theme::{CatalogColours, ColourSpec, Srgb, Token};
+/// # static COLOURS: [ColourSpec; 2] = [
+/// #     ColourSpec::token("line", Token::Accent),
+/// #     ColourSpec::token("grid", Token::ChartGrid),
+/// # ];
+/// # static CHART: Catalog = Catalog::new(CatalogId::app(9), "chart", &[], &[]).with_colours(&COLOURS);
+/// // An alpha above 1, for the opaque root.
+/// static DARK: CatalogColours = CatalogColours::new(&CHART, &[Some(Srgb::rgba(1, 2, 3, 1.5)), None]);
+/// ```
+#[derive(Clone, Copy)]
+pub struct CatalogColours {
+    catalog: &'static Catalog,
+    values: &'static [Option<Srgb>],
+}
+
+impl CatalogColours {
+    /// `values` for `catalog`'s colours, one per colour by local index.
+    ///
+    /// # Panics
+    ///
+    /// When `values` is not one per colour, a value's alpha is outside
+    /// 0-1, or a value breaks its colour's opacity class (a root's token's;
+    /// a mix's is opaque): a `const` or `static` does not build.
+    #[must_use]
+    pub const fn new(catalog: &'static Catalog, values: &'static [Option<Srgb>]) -> Self {
+        let specs = catalog.colours();
+        assert!(
+            values.len() == specs.len(),
+            "a catalog's values are one per colour, by local index"
+        );
+        let mut i = 0;
+        while i < values.len() {
+            if let Some(v) = values[i] {
+                assert!(v.alpha >= 0.0 && v.alpha <= 1.0, "a value's alpha is 0-1");
+                assert!(
+                    v.is_opaque() == specs[i].is_opaque(),
+                    "a value breaks its colour's opacity class"
+                );
+            }
+            i += 1;
+        }
+        Self { catalog, values }
+    }
+
+    /// Its catalog.
+    #[must_use]
+    pub const fn catalog(&self) -> &'static Catalog {
+        self.catalog
+    }
+
+    /// Its values, by local index.
+    #[must_use]
+    pub const fn values(&self) -> &'static [Option<Srgb>] {
+        self.values
+    }
+}
+
+impl PartialEq for CatalogColours {
+    /// The same values, or equal values for the same catalog (the same
+    /// static, as the window finds them): schemes are told apart by value.
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+            || (std::ptr::eq(self.catalog, other.catalog) && self.values == other.values)
+    }
+}
+
+impl std::fmt::Debug for CatalogColours {
+    /// The catalog's name and id, not the whole catalog: a scheme's text
+    /// stays the same when the catalog's parts change.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogColours")
+            .field("catalog", &self.catalog.name())
+            .field("id", &self.catalog.id())
+            .field("values", &self.values)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1090,6 +1531,17 @@ mod tests {
         }
         chrome[Token::WarningHi as usize] = Srgb::UNSET;
         let _ = Scheme::new("MissingWarningHi", true, chrome);
+    }
+
+    /// A mix's alpha rounds its percent of 255 to the nearest: truncation
+    /// would give 2 and 127 here.
+    #[test]
+    fn alpha8_rounds() {
+        assert_eq!(
+            [0, 1, 24, 50, 100].map(alpha8),
+            [0, 3, 61, 128, 255],
+            "round(percent * 255 / 100)"
+        );
     }
 
     #[test]

@@ -24,7 +24,7 @@ use kui_records::{KindId, Paint, QuadRec, QuadVariant, RowIndex, flags as rec};
 use kui_types::Color;
 use kui_widgets::theme::{CHROME_TOKENS, Srgb};
 use kui_widgets::{
-    Button, Component, Finish, Interaction, Look, Part, Root, State, Theme, Token, Ui,
+    Button, Component, Finish, Interaction, Look, Part, Root, State, Theme, Themes, Token, Ui,
 };
 
 const THEME: Theme = kui_widgets::probe::THEME;
@@ -471,11 +471,12 @@ fn setting_the_roots_look_rebuilds_only_on_a_change() {
     assert_eq!(w.frame().lane(BUILD), 0, "the same look");
     let again = {
         let mut lease = w.phases.lease();
-        let again = THEME.install(&mut lease).look();
+        let themes = Themes::of_window(&lease).expect("installed");
+        let again = themes.add_scope(&mut lease, None);
         assert!(Root::<common::Screen>::set_look(&mut lease, again));
         again
     };
-    assert_ne!(again, before, "a second install is a new scope");
+    assert_ne!(again, before, "a new scope is a new look");
     assert!(
         w.frame().lane(BUILD) >= 1,
         "the control: a new look rebuilds"
@@ -519,7 +520,11 @@ fn an_overlay_root_takes_a_look() {
         before
     ));
     assert_eq!(w.frame().lane(BUILD), 0, "the same look");
-    let again = THEME.install(&mut w.phases.lease()).look();
+    let again = {
+        let mut lease = w.phases.lease();
+        let themes = Themes::of_window(&lease).expect("installed");
+        themes.add_scope(&mut lease, None)
+    };
     assert!(Root::<Menu>::set_look_of(
         &mut w.phases.lease(),
         overlay,

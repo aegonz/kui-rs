@@ -864,3 +864,66 @@ fn feel_switch_generic_allocates_nothing_and_same_feel_visits_zero() {
     let (same_allocs, same_visits) = allocations(|| load.same_feel_frame());
     assert_eq!((same_allocs, same_visits), (0, Visits::default()));
 }
+
+/// A window with the chart shape's colours: a scheme or palette switch,
+/// instant or faded, writes the extension block too, and a warm one
+/// allocates nothing (the extension resolves into a stack array).
+#[test]
+fn switches_allocate_nothing_with_colours() {
+    let theme = kui_widgets::probe::THEME;
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(200, 100, 1.0);
+    let (themes, slate, teal) = {
+        let mut lease = unrooted.lease();
+        let themes = theme.install_with(&mut lease, &[&kui_widgets::ab::CHART_SHAPE]);
+        let slate = kui_widgets::probe::SCHEME
+            .derive("slate")
+            .with(Token::Bg, Srgb::hex(0x20_24_2a));
+        let teal = kui_widgets::probe::PALETTE
+            .derive("teal")
+            .with(Token::Accent, Srgb::hex(0x00_99_88));
+        (
+            themes,
+            themes.add_scheme(&mut lease, slate),
+            themes.add_palette(&mut lease, teal),
+        )
+    };
+    let mut phases = unrooted.root(themes.root(Item(1)));
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    let fade = std::time::Duration::from_millis(180);
+    let mut round = |phases: &mut Phases| {
+        let mut published = 0;
+        let mut step =
+            |phases: &mut Phases, switch: &dyn Fn(&mut kui_core::phase::Lease<'_>) -> bool| {
+                assert!(switch(&mut phases.lease()), "each step switches");
+                phases.frame(false, &mut delta);
+                published += delta.palette_writes().len();
+                delta.reset();
+            };
+        step(phases, &|lease| themes.set_scheme(lease, slate));
+        step(phases, &|lease| {
+            themes.set_scheme(lease, SchemeId::INSTALLED)
+        });
+        step(phases, &|lease| themes.set_palette(lease, teal));
+        step(phases, &|lease| {
+            themes.set_palette(lease, PaletteId::INSTALLED)
+        });
+        step(phases, &|lease| {
+            themes.switch_scheme_over(lease, slate, fade)
+        });
+        step(phases, &|lease| {
+            themes.switch_scheme_over(lease, SchemeId::INSTALLED, fade)
+        });
+        step(phases, &|lease| {
+            themes.switch_palette_over(lease, teal, fade)
+        });
+        step(phases, &|lease| {
+            themes.switch_palette_over(lease, PaletteId::INSTALLED, fade)
+        });
+        published
+    };
+    round(&mut phases);
+    let (allocs, published) = allocations(|| round(&mut phases));
+    assert_eq!(allocs, 0, "warm switches with catalog colours");
+    assert_eq!(published, 8, "each switch's frame publishes the palette");
+}

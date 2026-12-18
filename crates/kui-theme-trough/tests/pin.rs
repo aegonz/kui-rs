@@ -16,7 +16,7 @@ use kui_theme_trough::{
 use kui_widgets::{Feel, Finish, Part, panels, probe};
 
 /// The hash of [`dump`]'s text.
-const PIN: u64 = 0xFFA8_F3EC_F809_C13F;
+const PIN: u64 = 0xF3F6_7893_F621_1883;
 
 /// FNV-1a, 64 bits.
 const fn fnv1a(bytes: &[u8]) -> u64 {

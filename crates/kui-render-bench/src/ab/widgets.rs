@@ -12,6 +12,19 @@
 //!   Primary key alone differs: Paint re-runs on the 100 Primary keys.
 //! - `widgets/scheme_switch_1k`: the window's scheme: one palette range of
 //!   both ambient blocks, and no lane runs.
+//! - `widgets/scheme_switch_ext_1k`: the same with the chart shape's 21
+//!   catalog colours registered: the range runs on through the extension
+//!   block (135 entries against 114), and no lane runs.
+//! - `widgets/palette_switch_1k` and `widgets/palette_switch_ext_1k`: the
+//!   window's palette: the ambient accent block (17 entries), then with the
+//!   chart shape the extension too (17 + 21), and no lane runs.
+//! - `widgets/colour_paint_1k` and `widgets/colour_base_paint_1k`: 1,000
+//!   tiles repainted by one cell flip, each painting one catalog colour
+//!   (`Look::colour`) or eight through one `Look::colours`: a colour read
+//!   is a state lookup with no edge and an add.
+//! - `widgets/colour_token_paint_1k`: the one-colour tiles painting a
+//!   token (`Look::paint`) instead, for comparison: the difference is what
+//!   a colour read costs over a token read.
 //! - `widgets/reconcile_10k_equal`: `core/reconcile_10k_equal`
 //!   through the builder: a root component's view names 10,000 keyed
 //!   leaves with `Ui::key(..).add`, all equal, so what the builder adds
@@ -57,11 +70,11 @@
 use std::hint::black_box;
 use std::sync::Arc;
 
-use kui_widgets::ab::FieldTypeLoad;
 use kui_widgets::ab::{
-    AppRootInputLoad, BuilderLoad, BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad,
-    FeelSwitchPartsLoad, IconPaintLoad, ReleaseEaseLoad, RoomPaintLoad, SchemeFadeLoad,
-    SchemeFadeStep, SpinnerLoad, ThemeLoad, ThemeStep,
+    AppRootInputLoad, BuilderLoad, BusyBarLoad, CHART_SHAPE, ColourArm, ColourPaintLoad,
+    DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, FieldTypeLoad, IconPaintLoad,
+    ReleaseEaseLoad, RoomPaintLoad, SchemeFadeLoad, SchemeFadeStep, SpinnerLoad, ThemeLoad,
+    ThemeStep,
 };
 use kui_widgets::list::ab::{ListLoad, ListStep};
 use kui_widgets::menu::ab::MenuHoverLoad;
@@ -74,6 +87,21 @@ const THEMES: &[(&str, ThemeStep)] = &[
     ("widgets/feel_switch_1k", ThemeStep::Feel),
     ("widgets/feel_override_1k", ThemeStep::Override),
     ("widgets/scheme_switch_1k", ThemeStep::Scheme),
+];
+
+/// The theme switches with catalog colours, and the palette switch: name,
+/// step, and whether the chart shape's colours are registered.
+const COLOUR_THEMES: &[(&str, ThemeStep, bool)] = &[
+    ("widgets/scheme_switch_ext_1k", ThemeStep::Scheme, true),
+    ("widgets/palette_switch_1k", ThemeStep::Palette, false),
+    ("widgets/palette_switch_ext_1k", ThemeStep::Palette, true),
+];
+
+/// Catalog colours painted by 1,000 tiles: name and arm.
+const COLOURS: &[(&str, ColourArm)] = &[
+    ("widgets/colour_paint_1k", ColourArm::One),
+    ("widgets/colour_base_paint_1k", ColourArm::Eight),
+    ("widgets/colour_token_paint_1k", ColourArm::Token),
 ];
 
 /// The builder's reconcile workload.
@@ -169,6 +197,12 @@ pub const NAMES: &[&str] = &[
     MENUS[0].0,
     MENUS[1].0,
     APP_ROOT_INPUT,
+    COLOUR_THEMES[0].0,
+    COLOUR_THEMES[1].0,
+    COLOUR_THEMES[2].0,
+    COLOURS[0].0,
+    COLOURS[1].0,
+    COLOURS[2].0,
     LISTS[0].0,
     LISTS[1].0,
     LISTS[2].0,
@@ -195,21 +229,6 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == RELEASE_EASE {
         let mut load = ReleaseEaseLoad::new();
-        return measure(name, advisory, |_| {
-            black_box(load.frame());
-        });
-    }
-    if name == SCHEME_FADE_START || name == SCHEME_FADE_FRAME {
-        let step = if name == SCHEME_FADE_START {
-            SchemeFadeStep::Start
-        } else {
-            SchemeFadeStep::Frame
-        };
-        let mut load = SchemeFadeLoad::with_theme(
-            step,
-            kui_theme_rubber::THEME,
-            crate::scenes::widgets::NIGHT,
-        );
         return measure(name, advisory, |_| {
             black_box(load.frame());
         });
@@ -274,6 +293,30 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
             black_box(load.frame());
         });
     }
+    if let Some(run) = run_colour(name, advisory) {
+        return run;
+    }
+    run_theme(name, advisory)
+}
+
+/// Run the theme-switch and scheme-fade workloads (`SCHEME_FADE_*`,
+/// `FEEL_SWITCH_*`, [`THEMES`]).
+fn run_theme(name: &str, advisory: bool) -> WorkloadRun {
+    if name == SCHEME_FADE_START || name == SCHEME_FADE_FRAME {
+        let step = if name == SCHEME_FADE_START {
+            SchemeFadeStep::Start
+        } else {
+            SchemeFadeStep::Frame
+        };
+        let mut load = SchemeFadeLoad::with_theme(
+            step,
+            kui_theme_rubber::THEME,
+            crate::scenes::widgets::NIGHT,
+        );
+        return measure(name, advisory, |_| {
+            black_box(load.frame());
+        });
+    }
     if name == FEEL_SWITCH_PARTS || name == FEEL_SWITCH_GENERIC {
         let mut load = if name == FEEL_SWITCH_PARTS {
             FeelSwitchPartsLoad::new()
@@ -307,9 +350,36 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     })
 }
 
+/// Run the catalog colour workload `name` (in [`COLOURS`] or
+/// [`COLOUR_THEMES`]); `None` for any other name.
+fn run_colour(name: &str, advisory: bool) -> Option<WorkloadRun> {
+    if let Some(&(_, arm)) = COLOURS.iter().find(|workload| workload.0 == name) {
+        let mut load = ColourPaintLoad::new(arm);
+        return Some(measure(name, advisory, |_| {
+            black_box(load.frame());
+        }));
+    }
+    let &(_, step, colours) = COLOUR_THEMES.iter().find(|workload| workload.0 == name)?;
+    let catalogs: &[&'static kui_widgets::catalog::Catalog] =
+        if colours { &[&CHART_SHAPE] } else { &[] };
+    let mut load = ThemeLoad::with_catalogs(
+        step,
+        2_048,
+        2_048,
+        1.0,
+        kui_theme_rubber::THEME,
+        &crate::scenes::widgets::SWITCH,
+        crate::scenes::widgets::NIGHT,
+        catalogs,
+    );
+    Some(measure(name, advisory, |_| {
+        black_box(load.frame());
+    }))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DECLARED, LISTS, MENUS, NAMES, THEMES};
+    use super::{COLOUR_THEMES, COLOURS, DECLARED, LISTS, MENUS, NAMES, THEMES};
 
     /// Every theme and declared-part row is listed in [`NAMES`] exactly
     /// once, as `cells`' tables are.
@@ -321,6 +391,8 @@ mod tests {
             .chain(DECLARED.iter().map(|w| w.0))
             .chain(LISTS.iter().map(|w| w.0))
             .chain(MENUS.iter().map(|w| w.0))
+            .chain(COLOUR_THEMES.iter().map(|w| w.0))
+            .chain(COLOURS.iter().map(|w| w.0))
         {
             let listed = NAMES.iter().filter(|&&listed| listed == name).count();
             assert_eq!(listed, 1, "{name} is listed {listed} times in NAMES");

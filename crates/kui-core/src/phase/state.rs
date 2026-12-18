@@ -46,6 +46,8 @@ pub trait State: Send + 'static {
 /// - [`Local`], [`Latest`] and [`Shared`], whose reads record their edges;
 /// - [`Memo`], made with the state ([`StateCx::memo`]), whose reads do too;
 /// - [`Untracked`], read only with a lease or through `&mut`;
+/// - [`Frozen`], set when the state is made and never written, read with
+///   no edge;
 /// - a nested `state!` struct;
 /// - `[T; N]` and `Box<[T]>` of these, fixed when the state is inserted.
 ///   A list that changes is a `Local<Vec<_>>`: a `Vec` of cells could be
@@ -143,6 +145,7 @@ tracked! {
     [T: Words] Latest<T>;
     [T] Shared<T>;
     [T] Untracked<T>;
+    [T: Plain] Frozen<T>;
     [T: Tracked, const N: usize] [T; N];
     [T: Tracked] Box<[T]>;
 }
@@ -956,6 +959,79 @@ impl<T> fmt::Debug for Untracked<T> {
     }
 }
 
+/// Plain data a [`Frozen`] field may hold: the integer types, `bool`, and
+/// fixed arrays of them. No reference, pointer or cell, so nothing in it
+/// can change behind its state's back.
+///
+/// Sealed: only kui-core implements it.
+pub trait Plain: plain_seal::Seal + Copy + Send + Sync + 'static {}
+
+/// The seal on [`Plain`], in a private module: no other crate can name
+/// it, so none can implement [`Plain`] (`state!` never needs to).
+mod plain_seal {
+    pub trait Seal {}
+}
+
+macro_rules! plain {
+    ($($ty:ty),*) => {$(
+        impl plain_seal::Seal for $ty {}
+        impl Plain for $ty {}
+    )*};
+}
+
+plain!(
+    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, bool
+);
+
+impl<T: Plain, const N: usize> plain_seal::Seal for [T; N] {}
+impl<T: Plain, const N: usize> Plain for [T; N] {}
+
+/// A state's field set when the state is made ([`StateCx::frozen`]) and
+/// never written: a phase reads it through its state with no edge, since
+/// nothing can change it.
+///
+/// It has no setter, no `get_mut` and no `Default`, and holds only
+/// [`Plain`] data. A value that changes is a cell. The type does not stop
+/// the state's own module from replacing the whole field through `&mut`
+/// (an update, or a field lens): never do that, since its readers keep no
+/// edge and would not run again.
+///
+/// ```
+/// # use kui_core::cells::Local;
+/// # use kui_core::phase::{Config, Frozen, Phases};
+/// kui_core::state! { struct Bases { base: Frozen<[u16; 4]>, rows: Local<u32> } }
+/// let mut phases = Phases::new(Config::default(), || {}, ());
+/// let mut lease = phases.lease();
+/// let st = lease.insert_state(|cx| Bases {
+///     base: cx.frozen([1, 2, 3, 4]),
+///     rows: cx.local(0),
+/// });
+/// assert_eq!(lease.state(st).expect("inserted").base.get()[2], 3);
+/// ```
+///
+/// Only a state's constructor makes one:
+///
+/// ```compile_fail,E0423
+/// # use kui_core::phase::Frozen;
+/// let _ = Frozen([1_u16; 4]);
+/// ```
+pub struct Frozen<T: Plain>(T);
+
+impl<T: Plain> Frozen<T> {
+    /// The value, in any phase, recording no edge: it never changes.
+    #[inline]
+    #[must_use]
+    pub const fn get(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Plain + fmt::Debug> fmt::Debug for Frozen<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Frozen").field(&self.0).finish()
+    }
+}
+
 /// A state of type `S` in a window ([`super::Lease::insert_state`]). It is
 /// `Copy` and names its state only as a type; a removed state's id reads
 /// nothing.
@@ -1168,6 +1244,16 @@ impl<S: Send + 'static> StateCx<'_, S> {
         let src = self.sources.take();
         self.lists.locals.push(src);
         Local::tracked(value, src)
+    }
+
+    /// A field holding `value` for the state's life ([`Frozen`]): read with
+    /// no edge, never written. It takes no source id.
+    #[allow(
+        clippy::unused_self,
+        reason = "only a state's constructor holds a `StateCx`, so only it makes one"
+    )]
+    pub const fn frozen<T: Plain>(&self, value: T) -> Frozen<T> {
+        Frozen(value)
     }
 
     /// A memo of `f` over the state: computed when first read, and again

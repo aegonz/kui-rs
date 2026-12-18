@@ -68,6 +68,7 @@ use kui_core::node::CatalogId;
 use kui_types::icon::IconSet;
 
 use crate::feel::{FINISHES, Finish, Layout, PARTS, Part};
+use crate::theme::{Colour, ColourSpec, Ref, Rule, alpha8};
 
 /// A part's id: its catalog and its index in the catalog (its local
 /// index). It packs as catalog `<< 8 |` local ([`Self::get`]).
@@ -783,6 +784,7 @@ pub struct Catalog {
     kinds: &'static [(u8, &'static str)],
     parts: &'static [PartSpec],
     icons: &'static [&'static IconSet],
+    colours: &'static [ColourSpec],
 }
 
 impl Catalog {
@@ -866,6 +868,7 @@ impl Catalog {
             kinds,
             parts,
             icons: &[],
+            colours: &[],
         }
     }
 
@@ -876,6 +879,132 @@ impl Catalog {
     pub const fn with_icons(mut self, sets: &'static [&'static IconSet]) -> Self {
         self.icons = sets;
         self
+    }
+
+    /// This catalog with colours `colours` of its own, by local index: a
+    /// window that registers it keeps their values in its palette, and its
+    /// widgets read them with [`crate::Look::colour`].
+    ///
+    /// ```
+    /// use kui_core::node::CatalogId;
+    /// use kui_widgets::catalog::Catalog;
+    /// use kui_widgets::theme::{Colour, ColourSpec, Ref, Token};
+    ///
+    /// static COLOURS: [ColourSpec; 3] = [
+    ///     ColourSpec::token("line", Token::Accent),
+    ///     ColourSpec::mixed("line_soft", Ref::Local(0), 24, Ref::Local(2)),
+    ///     ColourSpec::token("plot_bg", Token::Bg),
+    /// ];
+    /// static CHART: Catalog = Catalog::new(CatalogId::app(9), "chart", &[], &[]).with_colours(&COLOURS);
+    /// const LINE_SOFT: Colour = CHART.colour(1);
+    /// assert_eq!(LINE_SOFT.token(), Token::Accent);
+    /// assert_eq!(LINE_SOFT.alpha(), 61);
+    /// ```
+    ///
+    /// A mix names roots only, of opaque tokens:
+    ///
+    /// ```compile_fail,E0080
+    /// use kui_core::node::CatalogId;
+    /// use kui_widgets::catalog::Catalog;
+    /// use kui_widgets::theme::{ColourSpec, Ref, Token};
+    /// static COLOURS: [ColourSpec; 3] = [
+    ///     ColourSpec::token("line", Token::Accent),
+    ///     ColourSpec::mixed("soft", Ref::Local(0), 24, Ref::Token(Token::Bg)),
+    ///     ColourSpec::mixed("softer", Ref::Local(1), 50, Ref::Token(Token::Bg)),
+    /// ];
+    /// static CHART: Catalog = Catalog::new(CatalogId::app(9), "chart", &[], &[]).with_colours(&COLOURS);
+    /// ```
+    ///
+    /// ```compile_fail,E0080
+    /// use kui_core::node::CatalogId;
+    /// use kui_widgets::catalog::Catalog;
+    /// use kui_widgets::theme::{ColourSpec, Ref, Token};
+    /// // A mix naming itself.
+    /// static COLOURS: [ColourSpec; 1] = [ColourSpec::mixed("soft", Ref::Local(0), 24, Ref::Token(Token::Bg))];
+    /// static CHART: Catalog = Catalog::new(CatalogId::app(9), "chart", &[], &[]).with_colours(&COLOURS);
+    /// ```
+    ///
+    /// ```compile_fail,E0080
+    /// use kui_core::node::CatalogId;
+    /// use kui_widgets::catalog::Catalog;
+    /// use kui_widgets::theme::{ColourSpec, Ref, Token};
+    /// // A root of a translucent token as a mix operand.
+    /// static COLOURS: [ColourSpec; 2] = [
+    ///     ColourSpec::token("glow", Token::AccentGlow),
+    ///     ColourSpec::mixed("soft", Ref::Local(0), 24, Ref::Token(Token::Bg)),
+    /// ];
+    /// static CHART: Catalog = Catalog::new(CatalogId::app(9), "chart", &[], &[]).with_colours(&COLOURS);
+    /// ```
+    ///
+    /// ```compile_fail,E0080
+    /// use kui_core::node::CatalogId;
+    /// use kui_widgets::catalog::Catalog;
+    /// use kui_widgets::theme::{ColourSpec, Token};
+    /// // Two colours of one name.
+    /// static COLOURS: [ColourSpec; 2] = [
+    ///     ColourSpec::token("line", Token::Accent),
+    ///     ColourSpec::token("line", Token::Warning),
+    /// ];
+    /// static CHART: Catalog = Catalog::new(CatalogId::app(9), "chart", &[], &[]).with_colours(&COLOURS);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// When the catalog has more than 256 colours, two share a name, or a
+    /// mix's `Local` operand is out of range, is not a root, or is a root of
+    /// a translucent token: a `const` or `static` catalog does not build.
+    #[must_use]
+    pub const fn with_colours(mut self, colours: &'static [ColourSpec]) -> Self {
+        assert!(
+            colours.len() <= 256,
+            "a catalog holds at most 256 colours (local indices 0-255)"
+        );
+        assert!(
+            colour_names_distinct(colours),
+            "two of a catalog's colours share a name"
+        );
+        assert!(
+            mix_operands_are_opaque_roots(colours),
+            "a mix's local operand is a root of the catalog, of an opaque token"
+        );
+        self.colours = colours;
+        self
+    }
+
+    /// Its colours, by local index ([`Self::with_colours`]).
+    #[must_use]
+    pub const fn colours(&self) -> &'static [ColourSpec] {
+        self.colours
+    }
+
+    /// Its colour at local index `local`, with the token and alpha it draws
+    /// where no extension holds it (a fixed scope, a sealed look): a root's
+    /// token at full alpha, or a mix's `of` root's token at its percent.
+    ///
+    /// # Panics
+    ///
+    /// When the catalog has no colour `local` (at compile time in a
+    /// `const`).
+    #[must_use]
+    pub const fn colour(&self, local: u8) -> Colour {
+        assert!(
+            (local as usize) < self.colours.len(),
+            "the catalog has no colour at that local index"
+        );
+        let (token, alpha) = match self.colours[local as usize].rule() {
+            Rule::Root(token) => (token, u8::MAX),
+            Rule::Mix { of, percent, .. } => {
+                let token = match of {
+                    Ref::Token(token) => token,
+                    Ref::Local(j) => match self.colours[j as usize].rule() {
+                        Rule::Root(token) => token,
+                        Rule::Mix { .. } => panic!("a mix's operand is a root"),
+                    },
+                };
+                (token, alpha8(percent))
+            }
+        };
+        Colour::new(self.id, local, token, alpha)
     }
 
     /// Its icon sets ([`Self::with_icons`]).
@@ -1124,6 +1253,66 @@ const fn kind_names_distinct(kinds: &[(u8, &str)]) -> bool {
         i += 1;
     }
     true
+}
+
+/// Whether `a` and `b` are the same string, at compile time.
+const fn str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether no two of `colours` share a name.
+const fn colour_names_distinct(colours: &[ColourSpec]) -> bool {
+    let mut i = 0;
+    while i < colours.len() {
+        let mut j = i + 1;
+        while j < colours.len() {
+            if str_eq(colours[i].name(), colours[j].name()) {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether each mix's `Local` operands name roots of `colours` whose
+/// tokens are opaque: no mix of a mix, no self reference, no translucent
+/// operand (a token operand's opacity is [`ColourSpec::mixed`]'s check).
+const fn mix_operands_are_opaque_roots(colours: &[ColourSpec]) -> bool {
+    let mut i = 0;
+    while i < colours.len() {
+        if let Rule::Mix { of, with, .. } = colours[i].rule()
+            && !(local_is_opaque_root(colours, of) && local_is_opaque_root(colours, with))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `r` is a token, or a `Local` naming a root of `colours` whose
+/// token is opaque.
+const fn local_is_opaque_root(colours: &[ColourSpec], r: Ref) -> bool {
+    match r {
+        Ref::Token(_) => true,
+        Ref::Local(j) => {
+            (j as usize) < colours.len()
+                && matches!(colours[j as usize].rule(), Rule::Root(token) if token.is_opaque())
+        }
+    }
 }
 
 const _: () = assert!(FINISHES <= 8, "a FinishSet holds one bit per finish");

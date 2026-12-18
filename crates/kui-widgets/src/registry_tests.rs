@@ -1082,3 +1082,102 @@ fn sealed_required_part_release_draws_kernel() {
 fn a_look_of_another_catalog_under_a_registered_id_panics() {
     let _w = Window::new(&TWIN_STYLING, &[&APP], Board::of(&[]));
 }
+
+thread_local! {
+    /// Every colour reader's paint, in order.
+    static COLOURED: RefCell<Vec<kui_records::Paint>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A node that paints one catalog colour through its look, recording the
+/// paint, and draws nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ColourReader {
+    colour: crate::Colour,
+}
+
+struct ColourReaderBody;
+
+impl Body for ColourReaderBody {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
+        let w = rd.widget::<ColourReader>();
+        let paint = w.look.colour(rd, w.colour);
+        COLOURED.with_borrow_mut(|coloured| coloured.push(paint));
+    }
+}
+
+impl Widget for ColourReader {
+    type Body = ColourReaderBody;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec::new(NodeKind::of(CatalogId::TEST, 235)).segment(SegmentSpec {
+            overlay: false,
+            root: false,
+        })
+    }
+
+    fn make() -> ColourReaderBody {
+        ColourReaderBody
+    }
+}
+
+/// One colour reader, of the chart shape's first series.
+#[derive(PartialEq)]
+struct ColourBoard;
+
+impl Component for ColourBoard {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.add(ColourReader {
+            colour: crate::ab::CHART_SHAPE.colour(0),
+        });
+    }
+}
+
+/// A window of the colour reader with `catalogs` registered, past its
+/// first frame.
+fn colour_window(catalogs: &[&'static Catalog]) -> Phases {
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(64, 64, 1.0);
+    let themes = probe::THEME.install_with(&mut unrooted.lease(), catalogs);
+    let mut phases = unrooted.root(themes.root(ColourBoard));
+    let mut delta = FrameDelta::new();
+    phases.frame(true, &mut delta);
+    phases
+}
+
+/// A colour of a catalog the window did not register, read in an ambient
+/// scope, stops a debug build, as a part of one does.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "its catalog is not registered")]
+fn unregistered_colour_debug_panics() {
+    let _phases = colour_window(&[]);
+}
+
+/// A release build draws the colour's fallback (its token in the look's
+/// blocks) and counts the read; a registered catalog's colour draws its
+/// extension slot and counts nothing.
+#[test]
+fn unregistered_colour_release_counts_and_falls_back() {
+    RELEASE_UNREGISTERED.set(true);
+    let here = UNREGISTERED_HERE.get();
+    let _phases = colour_window(&[]);
+    RELEASE_UNREGISTERED.set(false);
+    assert_eq!(UNREGISTERED_HERE.get() - here, 1, "the read counts");
+    let accent = crate::theme::AccentBlock::AMBIENT.base();
+    assert_eq!(
+        COLOURED.with_borrow_mut(std::mem::take),
+        [kui_records::Paint::slot(accent)],
+        "series 0 falls back to Accent"
+    );
+    let _phases = colour_window(&[&crate::ab::CHART_SHAPE]);
+    assert_eq!(
+        UNREGISTERED_HERE.get() - here,
+        1,
+        "a registered read counts nothing"
+    );
+    assert_eq!(
+        COLOURED.with_borrow_mut(std::mem::take),
+        [kui_records::Paint::slot(crate::theme::FIXED_SLOTS)],
+        "the extension's first slot"
+    );
+}

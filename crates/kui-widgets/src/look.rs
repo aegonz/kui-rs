@@ -16,9 +16,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kui_core::cells::Local;
+use kui_core::node::CatalogId;
 use kui_core::phase::{
-    CursorCx, EventCx, Lease, Marks, Rd, StateCx, StateId, TextConfig, TextInputCx, Untracked,
-    lane::Lane,
+    CursorCx, EventCx, Frozen, Lease, Marks, Rd, StateCx, StateId, TextConfig, TextInputCx,
+    Untracked, lane::Lane,
 };
 use kui_records::Paint;
 use kui_text::{DeclaredStyles, FontLibrary, TextStyle};
@@ -29,8 +30,8 @@ use crate::feel::{
     EMPTY, FINISHES, Feel, Finish, Layout, Part, PopupMetrics, Recipe, RowSource, ScrollMetrics,
 };
 use crate::icon::{Glyph, GlyphRoles, IconSize};
-use crate::theme::{self, AccentBlock, ChromeBlock, Palette, Scheme, Token};
-use crate::themes::Themes;
+use crate::theme::{self, AccentBlock, ChromeBlock, Colour, Palette, Scheme, Token};
+use crate::themes::{NO_COLOURS, Themes};
 
 /// Per-layer opt-out bitflags carried on [`Look`].
 ///
@@ -163,6 +164,11 @@ kui_core::state! {
         /// The window's registered catalogs, catalog 0 first: the parts
         /// [`Scope::hold`] walks.
         catalogs: Untracked<Arc<[&'static Catalog]>>,
+        /// Each catalog's first slot in the window's extension block, by
+        /// catalog id (`u16::MAX`: none): the window's, set when the scope
+        /// is made. The catalog list is frozen at install, so it never
+        /// changes, and a read records no edge ([`Look::colours`]).
+        colour_base: Frozen<[u16; 256]>,
     }
 }
 
@@ -171,19 +177,23 @@ kui_core::state! {
 /// ([`Scope::recipe`]).
 static UNREGISTERED_READS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the first unregistered read was logged.
+/// Whether the first unregistered part read was logged.
 static UNREGISTERED_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the first unregistered colour read was logged.
+static UNREGISTERED_COLOUR_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the first sealed stand-in read was logged.
 static SEALED_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// How many times a scope read a part of an unregistered catalog, or a
-/// sealed feel a required part it does not style.
+/// How many times a scope read a part or a colour of an unregistered
+/// catalog, or a sealed feel a required part it does not style.
 ///
-/// Such a read draws the part's fallback or stand-in. A debug build stops
-/// at the first instead; a release build counts them here and logs the
-/// first of each kind. Only the drawing falls back: the part's effects and
-/// press motion still follow the held feel's row for it.
+/// Such a read draws the part's fallback or stand-in, or the colour's
+/// fallback token. A debug build stops at the first instead; a release build
+/// counts them here and logs the first of each kind. Only the drawing falls
+/// back: the part's effects and press motion still follow the held feel's row
+/// for it.
 #[must_use]
 pub fn unregistered_reads() -> u64 {
     UNREGISTERED_READS.load(Ordering::Relaxed)
@@ -232,6 +242,28 @@ fn unregistered(part: Part) {
         eprintln!(
             "kui-widgets: part {part:?} of catalog 0x{catalog:02X} is drawn, but its catalog is \
              not registered; it draws its fallback (`App::catalog` registers it)"
+        );
+    }
+}
+
+/// Note a colour read of catalog `catalog`, which the window did not
+/// register, in an ambient scope: stop in a debug build, else count it and
+/// log the first, as for a part of an unregistered catalog.
+#[cold]
+#[inline(never)]
+fn unregistered_colours(catalog: CatalogId) {
+    let catalog = catalog.get();
+    assert!(
+        !stops_on_unregistered(),
+        "a colour of catalog 0x{catalog:02X} is drawn, but its catalog is not registered (or \
+         declares no colours): add it with `App::catalog` (or `Theme::install_with`)"
+    );
+    count_unregistered();
+    if !UNREGISTERED_COLOUR_LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "kui-widgets: a colour of catalog 0x{catalog:02X} is drawn, but its catalog is not \
+             registered (or declares no colours); it draws its fallback token (`App::catalog` \
+             registers it)"
         );
     }
 }
@@ -319,6 +351,7 @@ impl Scope {
         cx: &mut StateCx<'_, Self>,
         feel: &'static Feel,
         catalogs: Arc<[&'static Catalog]>,
+        colour_base: &[u16; 256],
     ) -> Self {
         let mut paint: [Box<[Local<RecipeRef>]>; 256] = std::array::from_fn(|_| Box::default());
         let mut layouts: [Box<[Local<LayoutRef>]>; 256] = std::array::from_fn(|_| Box::default());
@@ -344,6 +377,7 @@ impl Scope {
             glyphs: cx.local(GlyphsRef(feel.glyphs())),
             held_feel: Untracked::new(feel),
             catalogs: Untracked::new(catalogs),
+            colour_base: cx.frozen(*colour_base),
         }
     }
 
@@ -981,6 +1015,117 @@ impl Look {
     pub const fn paint(self, token: Token) -> Paint {
         theme::paint(token, self.chrome(), self.accent())
     }
+
+    /// Where this look draws catalog `catalog`'s colours, for a body that
+    /// paints several: one state read, with no edge, then const adds
+    /// ([`ColourBase::paint`]). A scheme or palette switch rewrites the
+    /// slots, so nothing re-runs.
+    ///
+    /// A scope look with the ambient blocks draws the window's extension
+    /// slots. A look with a fixed block, a sealed look, or a bare one draws
+    /// each colour's fallback: its token in the look's own blocks, at its
+    /// alpha. An ambient scope reading a catalog the window did not register
+    /// stops a debug build; a release build counts it
+    /// ([`unregistered_reads`]), logs the first, and draws the fallback.
+    #[inline]
+    #[must_use]
+    pub fn colours<L: Lane>(self, rd: &Rd<'_, L>, catalog: CatalogId) -> ColourBase {
+        let base = match self.source {
+            Source::Scope {
+                id,
+                chrome: ChromeBlock::AMBIENT,
+                accent: AccentBlock::AMBIENT,
+                ..
+            } => match rd.state(id).colour_base.get()[usize::from(catalog.get())] {
+                NO_COLOURS => {
+                    unregistered_colours(catalog);
+                    Base::Unregistered
+                }
+                slot => Base::Slot(slot),
+            },
+            _ => Base::NoExtension,
+        };
+        ColourBase {
+            base,
+            catalog,
+            chrome: self.chrome(),
+            accent: self.accent(),
+        }
+    }
+
+    /// Colour `colour` in this look ([`Self::colours`]'s, for one colour).
+    #[inline]
+    #[must_use]
+    pub fn colour<L: Lane>(self, rd: &Rd<'_, L>, colour: Colour) -> Paint {
+        self.colours(rd, colour.catalog()).paint(colour)
+    }
+}
+
+/// Where one look draws one catalog's colours ([`Look::colours`]): the
+/// window's extension slots, or each colour's fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColourBase {
+    base: Base,
+    catalog: CatalogId,
+    chrome: ChromeBlock,
+    accent: AccentBlock,
+}
+
+/// A [`ColourBase`]'s three states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Base {
+    /// An ambient scope of a window that registered the catalog: its first
+    /// extension slot.
+    Slot(u16),
+    /// A look with a fixed block, a sealed look or a bare one: no extension
+    /// of its own, so the fallback.
+    NoExtension,
+    /// An ambient scope of a window that did not register the catalog: the
+    /// fallback, after the unregistered read is noted.
+    Unregistered,
+}
+
+impl ColourBase {
+    /// Colour `colour`: its extension slot, or its fallback token at its
+    /// alpha.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, for a colour of another catalog than the base's.
+    #[must_use]
+    pub const fn paint(self, colour: Colour) -> Paint {
+        self.paint_at(colour, u8::MAX)
+    }
+
+    /// Colour `colour` at alpha `alpha` more: the alphas multiply, so a
+    /// fallback mix keeps its percent under a dim.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, for a colour of another catalog than the base's.
+    #[must_use]
+    pub const fn paint_at(self, colour: Colour, alpha: u8) -> Paint {
+        debug_assert!(
+            colour.catalog().get() == self.catalog.get(),
+            "a colour is painted through its own catalog's base"
+        );
+        match self.base {
+            Base::Slot(base) => Paint::Palette {
+                slot: base + colour.local() as u16,
+                alpha,
+            },
+            Base::NoExtension | Base::Unregistered => {
+                let slot = match theme::paint(colour.token(), self.chrome, self.accent) {
+                    Paint::Palette { slot, .. } => slot,
+                    Paint::Literal(_) => unreachable!(),
+                };
+                Paint::Palette {
+                    slot,
+                    alpha: ((colour.alpha() as u32 * alpha as u32 + 127) / 255) as u8,
+                }
+            }
+        }
+    }
 }
 
 /// A widget's props as the builder binds them: the widget and the look it
@@ -1150,22 +1295,31 @@ impl Theme {
 
     /// Install it in a window, once, with catalog 0 and `catalogs`
     /// registered: write the chrome and accent blocks into the palette,
+    /// and the catalogs' colours after them ([`Catalog::with_colours`]),
     /// insert the root scope (its cells cover every registered catalog's
     /// parts), and register the scheme, palette and feel as the window's
-    /// first ([`Themes`]). The root's look is [`Themes::look`], which
+    /// first ([`Themes`]), which the window keeps ([`Themes::of_window`]).
+    /// The root's look is [`Themes::look`], which
     /// [`crate::Root::set_look`] gives the window's root; the handle
-    /// registers more and switches them. A second install would make a
-    /// second registry over the same ambient blocks. The catalog list is
-    /// frozen here: a part of a catalog not listed stops a debug build
-    /// when drawn. `kui::App` installs with the app's catalogs
-    /// (`App::catalog`).
+    /// registers more and switches them. The catalog list is frozen here:
+    /// a part or colour of a catalog not listed stops a debug build when
+    /// drawn, and every scope keeps the colours' slots for good.
+    /// `kui::App` installs with the app's catalogs (`App::catalog`).
     ///
     /// # Panics
     ///
     /// When the feel does not fit ([`Feel::fits`]), lacks a required part
-    /// of a listed catalog, or two listed catalogs (catalog 0 included)
-    /// share an id. Never for the built-in blocks, which fit below
-    /// [`theme::APP_SLOTS`].
+    /// of a listed catalog, two listed catalogs (catalog 0 included)
+    /// share an id, or the catalogs declare more than 256 colours in all.
+    /// In a debug build, when the window installed a theme already: a
+    /// second registry would lay the catalogs' colour slots again under the
+    /// first one's scopes (a release build logs it and hands back the
+    /// first install's themes). For a second look in the same window, add
+    /// a scope to the first install's themes instead
+    /// (`Themes::of_window(..)`, then [`Themes::add_scope`]). A window whose
+    /// themes were removed installs again; unmount what their scopes drew
+    /// first ([`Themes::of_window`]). Never for the built-in blocks, which
+    /// fit below [`theme::APP_SLOTS`].
     pub fn install_with(&self, lease: &mut Lease<'_>, catalogs: &[&'static Catalog]) -> Themes {
         Themes::install(self, lease, catalogs)
     }

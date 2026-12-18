@@ -96,7 +96,9 @@ pub(super) use PopupMutant as Planted;
 pub const MAX_HEARD: usize = 8;
 
 /// The values a window keeps, one a type ([`Lease::set_window_state`]).
-pub const MAX_WINDOW_STATES: usize = 4;
+/// Framework services take some of them: kui-widgets' tooltip host and its
+/// installed theme (`Themes`) each keep one.
+pub const MAX_WINDOW_STATES: usize = 8;
 
 /// The mutants' names, which compile to nothing without the feature.
 #[cfg(not(feature = "mutants"))]

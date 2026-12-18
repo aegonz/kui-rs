@@ -216,6 +216,8 @@ widgets/field_type_2k\n\
 widgets/icon_paint_1k\n\
 widgets/menu_hover_40\nwidgets/menu_hover_256\n\
 widgets/app_root_input\n\
+widgets/scheme_switch_ext_1k\nwidgets/palette_switch_1k\nwidgets/palette_switch_ext_1k\n\
+widgets/colour_paint_1k\nwidgets/colour_base_paint_1k\nwidgets/colour_token_paint_1k\n\
 list/scroll_in_window_1k\nlist/scroll_in_window_100k\nlist/scroll_in_window_10m\n\
 list/step_1k\nlist/step_100k\nlist/step_10m\n\
 list/jump_1k\nlist/jump_100k\nlist/jump_10m\nlist/fling_100k\n\
@@ -587,6 +589,12 @@ fn the_widgets_workloads_allocate_nothing_once_warm() {
             "widgets/menu_hover_40",
             "widgets/menu_hover_256",
             "widgets/app_root_input",
+            "widgets/scheme_switch_ext_1k",
+            "widgets/palette_switch_1k",
+            "widgets/palette_switch_ext_1k",
+            "widgets/colour_paint_1k",
+            "widgets/colour_base_paint_1k",
+            "widgets/colour_token_paint_1k",
         ]
     );
     for run in &runs {

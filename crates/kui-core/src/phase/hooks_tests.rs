@@ -639,17 +639,37 @@ fn a_window_keeps_one_value_a_type() {
     );
 }
 
-/// A fifth type is refused: handed back in a release build, a stop in a
-/// debug one.
-#[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "one a type"))]
-fn a_fifth_window_value_type_is_refused() {
-    let mut w = Win::new();
-    let mut lease = w.phases.lease();
+/// Keep eight values of eight types in the window: the most it keeps.
+fn keep_eight_types(lease: &mut Lease<'_>) {
     assert!(matches!(lease.set_window_state(1_u8), Ok(None)));
     assert!(matches!(lease.set_window_state(1_u16), Ok(None)));
     assert!(matches!(lease.set_window_state(1_u32), Ok(None)));
     assert!(matches!(lease.set_window_state(1_u64), Ok(None)));
+    assert!(matches!(lease.set_window_state(1_u128), Ok(None)));
+    assert!(matches!(lease.set_window_state(1_i16), Ok(None)));
+    assert!(matches!(lease.set_window_state(1_i32), Ok(None)));
+    assert!(matches!(lease.set_window_state(1_i64), Ok(None)));
+}
+
+/// A window keeps eight types, framework services (the tooltip host, the
+/// theme) among them: none is refused.
+#[test]
+fn a_window_keeps_eight_value_types() {
+    let mut w = Win::new();
+    let mut lease = w.phases.lease();
+    keep_eight_types(&mut lease);
+    assert_eq!(lease.window_state::<u8>(), Some(&1));
+    assert_eq!(lease.window_state::<i64>(), Some(&1));
+}
+
+/// A ninth type is refused: handed back in a release build, a stop in a
+/// debug one.
+#[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "one a type"))]
+fn a_ninth_window_value_type_is_refused() {
+    let mut w = Win::new();
+    let mut lease = w.phases.lease();
+    keep_eight_types(&mut lease);
     assert!(matches!(lease.set_window_state(1_i8), Err(1)));
     assert_eq!(lease.window_state::<i8>(), None);
 }

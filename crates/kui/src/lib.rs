@@ -458,6 +458,9 @@ pub mod prelude {
         Scroll, ScrollAxes, ScrollState, Skeleton, Spacer, Spinner, Surface, Text, TextField,
         Theme, Toggle, Token, Tone, Tracks,
     };
+    // A catalog's colour, which a body paints with `Look::colour`
+    // (kui-widgets); its spec and values are `kui::theme`'s.
+    pub use kui_widgets::Colour;
     // A request's value, or what stands in its place while there is none,
     // and its status line (kui-widgets; its `Loading` choice is named from
     // there, too general a name for every app's scope).
@@ -483,12 +486,14 @@ pub mod prelude {
 ///
 /// Beside [`Theme`](prelude::Theme) and [`Token`](prelude::Token): its
 /// schemes, palettes and feels, their ids, the handle that registers and
-/// switches them, the fixed blocks and the scope looks (kui-widgets).
+/// switches them, the fixed blocks and the scope looks, and catalogs'
+/// colours: their specs, a scheme's values for them, and where a look
+/// draws them (kui-widgets).
 pub mod theme {
-    pub use kui_widgets::theme::Srgb;
+    pub use kui_widgets::theme::{CatalogColours, ColourSpec, Ref, Srgb};
     pub use kui_widgets::{
-        AccentBlock, ChromeBlock, Feel, FeelId, Look, Palette, PaletteId, Scheme, SchemeId, Theme,
-        Themes,
+        AccentBlock, ChromeBlock, ColourBase, Feel, FeelId, Look, Palette, PaletteId, Scheme,
+        SchemeId, Theme, Themes,
     };
     // A feel's icons: the set each glyph role draws from, and its weights
     // (kui-widgets, kui-types).
