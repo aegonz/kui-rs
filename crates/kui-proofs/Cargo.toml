@@ -31,6 +31,8 @@ document_types = [
 # `kui-app/testing`, `kui-render/testing`, or `kui-host/testing`.
 [dependencies]
 kui-app = { workspace = true, features = ["metrics"] }
+# The chart gallery's bar charts (`charts_gallery`).
+kui-chart.workspace = true
 kui-core.workspace = true
 kui-counters.workspace = true
 kui-frame.workspace = true
@@ -71,4 +73,9 @@ test = true
 [[bin]]
 name = "controls_gallery"
 path = "src/bin/controls_gallery.rs"
+test = true
+
+[[bin]]
+name = "charts_gallery"
+path = "src/bin/charts_gallery.rs"
 test = true

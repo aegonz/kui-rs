@@ -1625,6 +1625,7 @@ version = "1.0.0-alpha.2"
 dependencies = [
  "block2 0.6.2",
  "kui-app",
+ "kui-chart",
  "kui-core",
  "kui-counters",
  "kui-frame",

@@ -126,6 +126,13 @@ pub const fn series_with(k: u8, over_under: bool) -> (Token, u8) {
     }
 }
 
+/// Series `k`'s paint in `look`, from the ramp [`series_with`] picks.
+#[must_use]
+pub const fn series_paint(look: Look, k: u8, over_under: bool) -> Paint {
+    let (token, alpha) = series_with(k, over_under);
+    with_alpha(look.paint(token), alpha)
+}
+
 /// `role`'s paint in `look`: a palette slot, at the role's alpha.
 #[must_use]
 pub const fn paint(look: Look, role: Role) -> Paint {

@@ -19,7 +19,8 @@
 //!   every tick is whole.
 //!
 //! - **Charts** draw them: [`BarChart`] (categories × stacks as bars over a
-//!   value axis and a category axis), in palette colours by meaning
+//!   value axis and a category axis, upright or across, with target lines
+//!   and a legend that hides stacks), in palette colours by meaning
 //!   ([`roles`]), with every value label drawn from the numeric table
 //!   ([`labels::Split`]), so a chart shapes no value text.
 //!
@@ -39,6 +40,7 @@ mod chart;
 mod data;
 mod kinds;
 pub mod labels;
+mod legend;
 mod plot;
 pub mod roles;
 pub mod ticks;
@@ -46,7 +48,9 @@ pub mod ticks;
 pub use axis::{MAX_X_LABELS, X_LABEL_GAP};
 pub use chart::{BarChart, DEFAULT_SIZE, Stack, ValueAxis};
 pub use data::{CatLabel, Cats, LABEL_MAX, Month, Slices};
-pub use roles::{Role, paint};
+pub use legend::{Legend, MAX_ENTRIES, SWATCH};
+pub use plot::TARGET_WIDTH;
+pub use roles::{Role, paint, series_paint};
 
 /// The locale types kui-chart's API names, for an app that names only the
 /// `kui` facade.

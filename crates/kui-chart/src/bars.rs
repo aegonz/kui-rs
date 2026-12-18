@@ -1,36 +1,42 @@
 //! Bars as rectangles: where each category's bars go in a plot, on the
 //! device grid.
 //!
-//! [`Map`] turns an exact amount into a height in the plot, once per tick
-//! set (the powers of ten are taken when it is made, not per bar).
-//! [`each_bar`] walks a [`Cats`] and gives each bar's rectangle, snapped to
-//! whole device pixels:
-//! - **stacked**, a category's positive amounts stack up from 0 and its
-//!   negative ones down from 0, each in stack order. Each edge is the
-//!   snapped height of an exact running sum, so two neighbours share their
-//!   edge (no gap pixel, no overlap), and the two directions never meet
-//!   but at 0;
+//! [`Map`] turns an exact amount into a position along the value axis,
+//! once per tick set (the powers of ten are taken when it is made, not per
+//! bar): from the plot's top on a vertical chart, from its left on a
+//! horizontal one. [`each_bar`] walks a [`Cats`] and gives each bar's
+//! rectangle, snapped to whole device pixels:
+//! - **stacked**, a category's positive amounts stack away from 0 and its
+//!   negative ones the other way, each in stack order. Each edge is the
+//!   snapped position of an exact running sum, so two neighbours share
+//!   their edge (no gap pixel, no overlap), and the two directions never
+//!   meet but at 0;
 //! - **grouped**, its amounts stand side by side, each from 0.
 //!
-//! A bar whose snapped height is 0 is left out. A bar with a height is at
-//! least one device pixel wide, however dense the categories: where a
+//! A hidden stack ([`Bars::hidden`]) draws nothing and adds to no sum; a
+//! bar whose snapped length is 0 is left out. A bar with a length is at
+//! least one device pixel across, however dense the categories: where a
 //! category is under about a pixel and a half, neighbours then touch or
 //! overlap (grouped bars of one category first), but no amount vanishes.
-//! A bar held to its pixel grows right, but at the plot's right edge it
-//! grows left, so no bar draws past the plot.
+//! A bar held to its pixel grows along the category axis, but at the
+//! plot's far edge it grows back, so no bar draws past the plot.
+//! [`each_target`] gives each category's target line across its group.
 
 use kui_locale::{Fixed, MAX_SCALE};
 
 use crate::Cats;
+use crate::data::shown;
 use crate::ticks::NiceTicks;
 
 /// The share of a category's pitch its bars take; the rest is the gap,
 /// half on each side.
 pub const BAR_SHARE: f32 = 0.7;
 
-/// The map from an exact amount to a height in a plot `height` points tall
-/// at `scale` device pixels a point, for one tick set: the lowest tick at
-/// the bottom, the highest at the top.
+/// The map from an exact amount to a position along a plot's value axis.
+///
+/// The axis is `length` points long at `scale` device pixels a point, for
+/// one tick set: the lowest tick at the bottom (or the left,
+/// [`Self::rightward`]), the highest at the top (the right).
 #[derive(Clone, Copy, Debug)]
 pub struct Map {
     /// The lowest tick at the common scale.
@@ -40,16 +46,19 @@ pub struct Map {
     /// What an amount at the data's scale is multiplied by to reach the
     /// common scale.
     up: i128,
-    height: f64,
+    length: f64,
     scale: f64,
+    /// Whether the lowest tick is at the far end (a vertical axis: its
+    /// positions run down from the top).
+    flip: bool,
 }
 
 impl Map {
-    /// The map for `ticks` over data at `scale` decimals; `None` when
-    /// either has no number (a scale past `MAX_SCALE`) or the ticks have
-    /// no span.
+    /// The map for `ticks` over data at `scale` decimals on a vertical axis;
+    /// `None` when either has no number (a scale past `MAX_SCALE`) or the
+    /// ticks have no span.
     #[must_use]
-    pub fn new(ticks: &NiceTicks, data_scale: u8, height: f32, px: f32) -> Option<Self> {
+    pub fn new(ticks: &NiceTicks, data_scale: u8, length: f32, px: f32) -> Option<Self> {
         if data_scale > MAX_SCALE || ticks.decimals > MAX_SCALE || ticks.count < 2 {
             return None;
         }
@@ -66,24 +75,32 @@ impl Map {
             first,
             span: span as f64,
             up: pow(data_scale),
-            height: f64::from(height),
+            length: f64::from(length),
             scale: f64::from(px.max(f32::MIN_POSITIVE)),
+            flip: true,
         })
     }
 
-    /// The height of amount `raw` (digits at the data's scale), from the
-    /// plot's top, snapped to the device grid.
+    /// The same map on a horizontal axis: the lowest tick at the left.
     #[must_use]
-    pub fn y(&self, raw: i128) -> f32 {
-        let at = raw.saturating_mul(self.up).saturating_sub(self.first) as f64 / self.span;
-        let y = self.height * (1.0 - at);
-        ((y * self.scale).round() / self.scale) as f32
+    pub const fn rightward(mut self) -> Self {
+        self.flip = false;
+        self
     }
 
-    /// [`Self::y`] for an exact amount at any scale; `None` for one with no
+    /// The position of amount `raw` (digits at the data's scale) along the
+    /// axis, from the plot's top (or left), snapped to the device grid.
+    #[must_use]
+    pub fn at(&self, raw: i128) -> f32 {
+        let at = raw.saturating_mul(self.up).saturating_sub(self.first) as f64 / self.span;
+        let pos = self.length * if self.flip { 1.0 - at } else { at };
+        ((pos * self.scale).round() / self.scale) as f32
+    }
+
+    /// [`Self::at`] for an exact amount at any scale; `None` for one with no
     /// number.
     #[must_use]
-    pub fn y_of(&self, v: Fixed, data_scale: u8) -> Option<f32> {
+    pub fn at_of(&self, v: Fixed, data_scale: u8) -> Option<f32> {
         if v.scale > MAX_SCALE || data_scale > MAX_SCALE {
             return None;
         }
@@ -93,8 +110,32 @@ impl Map {
         } else {
             i128::from(v.raw) / 10_i128.pow(u32::from(v.scale - data_scale))
         };
-        Some(self.y(raw))
+        Some(self.at(raw))
     }
+}
+
+/// How [`each_bar`] lays the bars out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Bars {
+    /// Stacked, else grouped.
+    pub stacked: bool,
+    /// The stacks left out: stack `k` when bit `k` is set (stacks past 15
+    /// always show).
+    pub hidden: u16,
+    /// The value axis runs across (bars grow rightward), else up.
+    pub horizontal: bool,
+}
+
+/// One bar: its rectangle (`[x0, y0, x1, y1]`, on whole device pixels),
+/// its category and its stack.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Bar {
+    /// Its rectangle in the plot.
+    pub rect: [f32; 4],
+    /// Its category.
+    pub cat: usize,
+    /// Its stack.
+    pub stack: usize,
 }
 
 /// `x` snapped to the device grid of `px` pixels a point.
@@ -102,18 +143,17 @@ fn snap(x: f32, px: f32) -> f32 {
     if px > 0.0 { (x * px).round() / px } else { x }
 }
 
-/// The left and right edges of a bar from `x0` to `x1`, snapped to the
-/// device grid of `px` pixels a point, at least one pixel apart, and never
-/// past the plot's last whole pixel before `end`: a bar held to its pixel
-/// grows right from `x0`, or left from that last pixel where growing right
-/// would pass it.
-fn edges(x0: f32, x1: f32, end: f32, px: f32) -> (f32, f32) {
+/// The two edges of a bar across from `c0` to `c1`, snapped to the device
+/// grid of `px` pixels a point, at least one pixel apart, and never past the
+/// plot's last whole pixel before `end`: a bar held to its pixel grows from
+/// `c0`, or back from that last pixel where growing would pass it.
+fn edges(c0: f32, c1: f32, end: f32, px: f32) -> (f32, f32) {
     if px <= 0.0 {
-        return (x0, x1);
+        return (c0, c1);
     }
     let pixel = 1.0 / px;
     let last = (end * px).floor() / px;
-    let (a, b) = (snap(x0, px), snap(x1, px).min(last));
+    let (a, b) = (snap(c0, px), snap(c1, px).min(last));
     if b - a >= pixel {
         (a, b)
     } else if a + pixel <= last {
@@ -123,69 +163,117 @@ fn edges(x0: f32, x1: f32, end: f32, px: f32) -> (f32, f32) {
     }
 }
 
-/// Gives `bar(rect, stack)` for each bar of `data` in a plot `width`
-/// points wide, through `map`.
+/// Category `cat` of `cats`' group along the cross axis `cross` long (the
+/// plot's width, or its height on a horizontal chart): its two ends, not
+/// snapped. Categories run left to right, or top to bottom.
+#[must_use]
+pub fn group(cat: usize, cats: usize, cross: f32) -> (f32, f32) {
+    let pitch = cross / cats.max(1) as f32;
+    let width = pitch * BAR_SHARE;
+    let start = cat as f32 * pitch + (pitch - width) / 2.0;
+    (start, start + width)
+}
+
+/// The rectangle from `a` to `b` along the value axis and `c0` to `c1`
+/// across it.
+fn rect(a: f32, b: f32, c0: f32, c1: f32, horizontal: bool) -> [f32; 4] {
+    let (v0, v1) = (a.min(b), a.max(b));
+    if horizontal {
+        [v0, c0, v1, c1]
+    } else {
+        [c0, v0, c1, v1]
+    }
+}
+
+/// Gives a [`Bar`] for each bar of `data` laid out as `how` in a plot
+/// `cross` points across its categories, through `map`.
 ///
-/// A rect is `[x0, y0, x1, y1]`, top above bottom, on whole device pixels
-/// at `px` pixels a point. Categories are `width / categories` apart, their
-/// bars [`BAR_SHARE`] of that, centred, and each bar at least a pixel
-/// wide and inside the plot.
-pub fn each_bar(
-    data: &Cats,
-    stacked: bool,
-    map: &Map,
-    width: f32,
-    px: f32,
-    mut bar: impl FnMut([f32; 4], usize),
-) {
+/// Categories are `cross / categories` apart, their bars [`BAR_SHARE`] of
+/// that, centred. Every edge is on whole device pixels at `px` pixels a
+/// point, and each bar at least a pixel across and inside the plot.
+pub fn each_bar(data: &Cats, how: Bars, map: &Map, cross: f32, px: f32, mut bar: impl FnMut(Bar)) {
     let cats = data.cats().len();
     let stacks = data.stacks().len();
-    if cats == 0 || stacks == 0 || width <= 0.0 {
+    if cats == 0 || stacks == 0 || cross <= 0.0 {
         return;
     }
-    let pitch = width / cats as f32;
-    let group = pitch * BAR_SHARE;
-    let zero = map.y(0);
+    let zero = map.at(0);
+    let mut put = |a: f32, b: f32, c0: f32, c1: f32, cat: usize, stack: usize| {
+        if a != b {
+            let rect = rect(a, b, c0, c1, how.horizontal);
+            bar(Bar { rect, cat, stack });
+        }
+    };
     for cat in 0..cats {
-        let left = cat as f32 * pitch + (pitch - group) / 2.0;
+        let (start, end) = group(cat, cats, cross);
         let row = data.row(cat);
-        if stacked {
-            let (x0, x1) = edges(left, left + group, width, px);
+        if how.stacked {
+            let (c0, c1) = edges(start, end, cross, px);
             let (mut up, mut down) = (0_i128, 0_i128);
-            let (mut top, mut bottom) = (zero, zero);
+            let (mut far, mut near) = (zero, zero);
             for (stack, &v) in row.iter().enumerate() {
+                if !shown(stack, how.hidden) {
+                    continue;
+                }
                 if v >= 0 {
                     up += i128::from(v);
-                    let y = map.y(up);
-                    if y < top {
-                        bar([x0, y, x1, top], stack);
-                    }
-                    top = y;
+                    let to = map.at(up);
+                    put(far, to, c0, c1, cat, stack);
+                    far = to;
                 } else {
                     down += i128::from(v);
-                    let y = map.y(down);
-                    if y > bottom {
-                        bar([x0, bottom, x1, y], stack);
-                    }
-                    bottom = y;
+                    let to = map.at(down);
+                    put(near, to, c0, c1, cat, stack);
+                    near = to;
                 }
             }
         } else {
-            let each = group / stacks as f32;
+            // A hidden stack keeps its slot, so the others stay put.
+            let each = (end - start) / stacks as f32;
             for (stack, &v) in row.iter().enumerate() {
-                let (x0, x1) = edges(
-                    left + stack as f32 * each,
-                    left + (stack + 1) as f32 * each,
-                    width,
+                if !shown(stack, how.hidden) {
+                    continue;
+                }
+                let (c0, c1) = edges(
+                    start + stack as f32 * each,
+                    start + (stack + 1) as f32 * each,
+                    cross,
                     px,
                 );
-                let y = map.y(i128::from(v));
-                if y < zero {
-                    bar([x0, y, x1, zero], stack);
-                } else if y > zero {
-                    bar([x0, zero, x1, y], stack);
-                }
+                put(zero, map.at(i128::from(v)), c0, c1, cat, stack);
             }
+        }
+    }
+}
+
+/// Gives each category's target line, `line(cat, a, b)`.
+///
+/// Each runs from end `a` to `b` across its group, at its amount in
+/// `target`'s first stack: for the first `cats` categories `target` holds,
+/// through `map` (made for data at `data_scale` decimals). The ends are not
+/// snapped: a target line is a stroke drawn where it falls.
+pub fn each_target(
+    target: &Cats,
+    data_scale: u8,
+    cats: usize,
+    map: &Map,
+    cross: f32,
+    horizontal: bool,
+    mut line: impl FnMut(usize, [f32; 2], [f32; 2]),
+) {
+    let held = target.cats().len().min(cats);
+    for cat in 0..held {
+        let Some(v) = target.value(cat, 0) else {
+            continue;
+        };
+        let Some(at) = map.at_of(v, data_scale) else {
+            continue;
+        };
+        let (c0, c1) = group(cat, cats, cross);
+        if horizontal {
+            line(cat, [at, c0], [at, c1]);
+        } else {
+            line(cat, [c0, at], [c1, at]);
         }
     }
 }
@@ -218,7 +306,11 @@ mod tests {
         let ticks = nice(lo, hi, 6, true);
         let map = Map::new(&ticks, data.scale(), height, px).unwrap();
         let mut out = Vec::new();
-        each_bar(data, stacked, &map, width, px, |r, s| out.push((r, s)));
+        let how = Bars {
+            stacked,
+            ..Bars::default()
+        };
+        each_bar(data, how, &map, width, px, |b| out.push((b.rect, b.stack)));
         out
     }
 
@@ -263,7 +355,7 @@ mod tests {
         let out = bars(&data, true, 100.0, 200.0, 1.0);
         let (lo, hi) = data.extent(true);
         let map = Map::new(&nice(lo, hi, 6, true), 0, 200.0, 1.0).unwrap();
-        let zero = map.y(0);
+        let zero = map.at(0);
         let ups: Vec<_> = out.iter().filter(|(_, s)| s % 2 == 0).collect();
         let downs: Vec<_> = out.iter().filter(|(_, s)| s % 2 == 1).collect();
         assert_eq!((ups.len(), downs.len()), (2, 2));
@@ -272,9 +364,9 @@ mod tests {
         // The two positives stack: 500 then 400 on top, 900 in all.
         assert_eq!(ups[0].0[3], zero);
         assert_eq!(ups[1].0[3], ups[0].0[1]);
-        assert_eq!(ups[1].0[1], map.y(900));
+        assert_eq!(ups[1].0[1], map.at(900));
         assert_eq!(downs[1].0[1], downs[0].0[3]);
-        assert_eq!(downs[1].0[3], map.y(-500));
+        assert_eq!(downs[1].0[3], map.at(-500));
     }
 
     #[test]
@@ -291,12 +383,12 @@ mod tests {
     fn the_map_takes_the_ticks_ends_to_the_plot_s_edges() {
         let t = nice(Fixed::new(0, 2), Fixed::new(123_456, 2), 5, true);
         let map = Map::new(&t, 2, 100.0, 2.0).unwrap();
-        assert_eq!(map.y(0), 100.0, "the first tick, 0, at the bottom");
+        assert_eq!(map.at(0), 100.0, "the first tick, 0, at the bottom");
         assert_eq!(t.first.raw, 0);
         let top = i128::from(t.last().raw) * 10_i128.pow(u32::from(2 - t.decimals));
-        assert_eq!(map.y(top), 0.0);
-        assert_eq!(map.y_of(t.last(), 2), Some(0.0));
-        assert_eq!(map.y_of(Fixed::new(1, 19), 2), None, "no number");
+        assert_eq!(map.at(top), 0.0);
+        assert_eq!(map.at_of(t.last(), 2), Some(0.0));
+        assert_eq!(map.at_of(Fixed::new(1, 19), 2), None, "no number");
         assert!(Map::new(&t, 19, 100.0, 1.0).is_none());
         let one = NiceTicks { count: 1, ..t };
         assert!(Map::new(&one, 2, 100.0, 1.0).is_none());
@@ -356,6 +448,27 @@ mod tests {
                         "{n} in {width} at {px}x, stacked {stacked}: {r:?}"
                     );
                 }
+                // Horizontal, the categories run down: no bar passes the
+                // plot's bottom.
+                let (lo, hi) = data.extent(stacked);
+                let map = Map::new(&nice(lo, hi, 6, true), 0, 300.0, px)
+                    .unwrap()
+                    .rightward();
+                let how = Bars {
+                    stacked,
+                    horizontal: true,
+                    ..Bars::default()
+                };
+                let mut across = 0;
+                each_bar(&data, how, &map, width, px, |b| {
+                    across += 1;
+                    let r = b.rect;
+                    assert!(
+                        r[1] >= 0.0 && r[3] <= width && r[3] - r[1] >= 1.0 / px - 1e-4,
+                        "horizontal, {n} in {width} at {px}x, stacked {stacked}: {r:?}"
+                    );
+                });
+                assert_eq!(across, 8 * n);
             }
         }
     }

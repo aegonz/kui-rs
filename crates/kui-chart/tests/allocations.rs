@@ -230,3 +230,78 @@ fn a_year_of_days_resize_drag_allocates_nothing_once_warm() {
     });
     assert_eq!(n, 0, "a live resize drag over a year of days, once warm");
 }
+
+/// Under a legend of toggles: a value change builds nothing (the legend
+/// reads the stacks' names through their memo; the step asserts 0 Build)
+/// and allocates nothing, and a press, once warm, allocates nothing (the
+/// names' shared texts are kept).
+#[test]
+fn a_legend_s_value_change_and_press_allocate_nothing_once_warm() {
+    let theme = &kui_theme_rubber::THEME;
+    let shape = Shape {
+        legend: Some(kui_chart::Legend::toggles()),
+        ..Shape::bars(12, 8)
+    };
+    let mut load = ChartLoad::new(theme, fonts(), shape, None);
+    for _ in 0..4 {
+        load.data_step();
+    }
+    let n = allocs(|| {
+        for _ in 0..20 {
+            load.data_step();
+        }
+    });
+    assert_eq!(n, 0, "a value change under a legend");
+    let at = load.toggles()[1];
+    for _ in 0..4 {
+        load.click(at);
+        load.frame();
+    }
+    let n = allocs(|| {
+        for _ in 0..10 {
+            load.click(at);
+            load.frame();
+        }
+    });
+    assert_eq!(n, 0, "a press, once warm");
+}
+
+/// A rebind under a legend of toggles: a mount's allocations, the same
+/// every time (the legend's entries and their names mount afresh). Prints
+/// the thread's instructions a rebind: a release run gives the number the
+/// notes quote.
+#[test]
+fn a_rebind_under_a_legend_costs_one_mount() {
+    let theme = &kui_theme_rubber::THEME;
+    let shape = Shape {
+        legend: Some(kui_chart::Legend::toggles()),
+        ..Shape::board(2)
+    };
+    let mut load = ChartLoad::new(theme, fonts(), shape, None);
+    for cell in [1, 0, 1, 0] {
+        load.pick(cell);
+        load.frame();
+    }
+    let (mut counts, mut instructions) = (Vec::new(), Vec::new());
+    for cell in [1, 0, 1, 0, 1, 0] {
+        let start = kui_counters::cpu::CpuReading::start();
+        let n = allocs(|| {
+            load.pick(cell);
+            load.frame();
+        });
+        let spent = kui_counters::cpu::CpuReading::end().since(start);
+        counts.push(n);
+        instructions.push(spent.thread_instructions);
+    }
+    eprintln!(
+        "a_rebind_under_a_legend_costs_one_mount: allocations {counts:?}, \
+         thread instructions {instructions:?}"
+    );
+    assert!(counts.iter().all(|&n| n == counts[0]), "{counts:?}");
+    assert!(counts[0] <= REBIND_LEGEND_ALLOCS, "{counts:?}");
+}
+
+/// The most allocations a rebind under an 8-entry legend makes (11
+/// measured: the frame's and the legend's entries and their names, mounted
+/// afresh).
+const REBIND_LEGEND_ALLOCS: u64 = 12;

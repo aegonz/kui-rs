@@ -169,13 +169,28 @@ impl Cats {
     /// negative amounts (at most 0) and of its positive ones (at least 0).
     #[must_use]
     pub fn stack_sums(&self, cat: usize) -> (i128, i128) {
-        self.row(cat).iter().fold((0, 0), |(down, up), &v| {
+        self.stack_sums_shown(cat, 0)
+    }
+
+    /// [`Self::stack_sums`] of the stacks `hidden` leaves shown: stack `k`
+    /// is hidden when bit `k` is set (stacks past 15 are always shown).
+    #[must_use]
+    pub fn stack_sums_shown(&self, cat: usize, hidden: u16) -> (i128, i128) {
+        let add = |(down, up): (i128, i128), v: i64| {
             if v < 0 {
                 (down + i128::from(v), up)
             } else {
                 (down, up + i128::from(v))
             }
-        })
+        };
+        let row = self.row(cat).iter();
+        if hidden == 0 {
+            row.fold((0, 0), |sums, &v| add(sums, v))
+        } else {
+            (row.enumerate())
+                .filter(|&(k, _)| shown(k, hidden))
+                .fold((0, 0), |sums, (_, &v)| add(sums, v))
+        }
     }
 
     /// The lowest and highest the chart draws, at [`Self::scale`]: the
@@ -184,18 +199,32 @@ impl Cats {
     /// a sum past `i64` saturates.
     #[must_use]
     pub fn extent(&self, stacked: bool) -> (Fixed, Fixed) {
-        let (lo, hi) = if self.values.is_empty() {
+        self.extent_shown(stacked, 0)
+    }
+
+    /// [`Self::extent`] of the stacks `hidden` leaves shown (see
+    /// [`Self::stack_sums_shown`]); both 0 when none is.
+    #[must_use]
+    pub fn extent_shown(&self, stacked: bool, hidden: u16) -> (Fixed, Fixed) {
+        let n = self.stacks.len();
+        let any = (0..n).any(|k| shown(k, hidden));
+        let (lo, hi) = if self.values.is_empty() || !any {
             (0, 0)
         } else if stacked {
             (0..self.cats.len())
-                .map(|cat| self.stack_sums(cat))
+                .map(|cat| self.stack_sums_shown(cat, hidden))
                 .fold((0, 0), |(lo, hi), (down, up)| (down.min(lo), up.max(hi)))
         } else {
-            self.values
-                .iter()
-                .fold((i128::MAX, i128::MIN), |(lo, hi), &v| {
-                    (lo.min(i128::from(v)), hi.max(i128::from(v)))
-                })
+            let wider =
+                |(lo, hi): (i128, i128), v: i64| (lo.min(i128::from(v)), hi.max(i128::from(v)));
+            let all = (i128::MAX, i128::MIN);
+            if hidden == 0 {
+                self.values.iter().fold(all, |ends, &v| wider(ends, v))
+            } else {
+                (self.values.iter().enumerate())
+                    .filter(|&(i, _)| shown(i % n, hidden))
+                    .fold(all, |ends, (_, &v)| wider(ends, v))
+            }
         };
         (
             Fixed::new(saturate(lo), self.scale),
@@ -208,6 +237,12 @@ impl Cats {
         (cat < self.cats.len() && stack < self.stacks.len())
             .then(|| cat * self.stacks.len() + stack)
     }
+}
+
+/// Whether stack `k` is shown under the hidden mask `hidden`.
+#[must_use]
+pub(crate) const fn shown(k: usize, hidden: u16) -> bool {
+    k >= 16 || hidden & (1 << k) == 0
 }
 
 /// `v` held to `i64`.
@@ -277,5 +312,30 @@ mod tests {
         );
         assert_eq!(big.stack_sums(0), (0, 2 * i128::from(i64::MAX)));
         assert_eq!(big.extent(true).1, Fixed::new(i64::MAX, 0));
+    }
+
+    /// A hidden stack adds to no extent, stacked or grouped; with every
+    /// stack hidden both ends are 0.
+    #[test]
+    fn hidden_stacks_leave_the_extents() {
+        let mut c = Cats::with_capacity(2, 3);
+        c.set_from(
+            &names(&["a", "b"]),
+            &names(&["x", "y", "z"]),
+            &[5, -3, 4, -10, 2, -1],
+            0,
+        );
+        let f = |raw| Fixed::new(raw, 0);
+        // y hidden: a is 5 and 4, b is -10 and -1.
+        assert_eq!(c.stack_sums_shown(0, 0b010), (0, 9));
+        assert_eq!(c.stack_sums_shown(1, 0b010), (-11, 0));
+        assert_eq!(c.extent_shown(true, 0b010), (f(-11), f(9)));
+        assert_eq!(c.extent_shown(false, 0b010), (f(-10), f(5)));
+        // x hidden: the grouped ends are y's and z's alone.
+        assert_eq!(c.extent_shown(false, 0b001), (f(-3), f(4)));
+        assert_eq!(c.extent_shown(true, 0b001), (f(-3), f(4)));
+        assert_eq!(c.extent_shown(false, 0b111), (f(0), f(0)));
+        assert_eq!(c.extent_shown(true, 0), c.extent(true));
+        assert_eq!(c.extent_shown(false, 0), c.extent(false));
     }
 }

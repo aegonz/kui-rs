@@ -31,9 +31,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kui_core::cells::Local;
+use kui_core::input::{Button, Input, Modifiers, Pending, Point, Stamp};
 use kui_core::node::{NodeId, NodeKind};
 use kui_core::phase::{
-    BUILD, Config, Lens, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, StateId, TextConfig,
+    Action, BUILD, Config, Lens, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, StateId, TextConfig,
 };
 use kui_core::visits::Visits;
 use kui_locale::testing::fixture;
@@ -41,13 +42,14 @@ use kui_locale::{Currency, Fixed, Locale};
 use kui_records::{DeltaCapacity, FrameDelta, KindId};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::Scheme;
-use kui_widgets::{Component, SchemeId, Theme, Themes, Ui};
+use kui_widgets::{Component, SchemeId, Theme, Themes, ToggleBody, Ui};
 
 use crate::axis::AxisXBody;
+use crate::chart::ChartState;
 use crate::kinds;
 use crate::labels::{self, Split, Unit};
 use crate::ticks::{MAX_TARGET, nice};
-use crate::{BarChart, CatLabel, Cats, Month, Stack, ValueAxis};
+use crate::{BarChart, CatLabel, Cats, Legend, Month, Stack, ValueAxis};
 
 /// The locale `id`, from kui-locale's captured fixtures.
 #[must_use]
@@ -192,6 +194,14 @@ pub struct Shape {
     pub axis: ValueAxis,
     /// The window's size, in points at scale 1.
     pub size: (u32, u32),
+    /// The board cell each chart takes its targets from, if any.
+    pub target: Option<u8>,
+    /// Over and under in their own colours.
+    pub over_under: bool,
+    /// Bars that grow rightward.
+    pub horizontal: bool,
+    /// A legend under each chart.
+    pub legend: Option<Legend>,
 }
 
 impl Shape {
@@ -206,6 +216,10 @@ impl Shape {
             stack: Stack::Stacked,
             axis: ValueAxis::money(Currency::code(*b"USD")),
             size: (640, 240),
+            target: None,
+            over_under: false,
+            horizontal: false,
+            legend: None,
         }
     }
 
@@ -236,13 +250,23 @@ impl Component for Screen {
         ui.column().show(|ui| {
             for i in 0..self.shape.charts {
                 let cell = if i == 0 { pick } else { i };
+                let shape = self.shape;
+                let mut chart = BarChart::new(Board::lens(self.board, cell))
+                    .stack(shape.stack)
+                    .value_axis(shape.axis)
+                    .over_under(shape.over_under)
+                    .styles(self.figures, self.text);
+                if let Some(target) = shape.target {
+                    chart = chart.target(Board::lens(self.board, usize::from(target)));
+                }
+                if shape.horizontal {
+                    chart = chart.horizontal();
+                }
+                if let Some(legend) = shape.legend {
+                    chart = chart.legend(legend);
+                }
                 ui.keyed(i as u64, |ui| {
-                    ui.add(
-                        BarChart::new(Board::lens(self.board, cell))
-                            .stack(self.shape.stack)
-                            .value_axis(self.shape.axis)
-                            .styles(self.figures, self.text),
-                    );
+                    ui.add(chart);
                 });
             }
         });
@@ -275,6 +299,9 @@ pub struct ChartLoad {
     widening: bool,
     /// The nodes above the charts' frames, which a resize lays out again.
     above: u64,
+    /// The input a click hands the window, kept so a warm click allocates
+    /// nothing.
+    pending: Pending,
 }
 
 /// What [`ChartLoad::data_step`] adds to the first amount and takes away
@@ -369,6 +396,7 @@ impl ChartLoad {
             width: shape.size.0,
             widening: true,
             above: 0,
+            pending: Pending::new(),
         };
         load.phases.frame(true, &mut load.delta);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -426,8 +454,9 @@ impl ChartLoad {
         above.len() as u64
     }
 
-    /// Chart `chart`'s category axis: its width, and where each shown
-    /// label starts and how wide it is, left to right, in points.
+    /// Chart `chart`'s category axis: its length (its width, or its height
+    /// down a horizontal chart's left), and where each shown label starts
+    /// along it and how long it is along it, in order, in points.
     ///
     /// # Panics
     ///
@@ -435,12 +464,15 @@ impl ChartLoad {
     #[must_use]
     pub fn x_labels(&self, chart: usize) -> (f32, Vec<[f32; 2]>) {
         let id = self.nodes_of(kinds::AXIS_X)[chart];
-        let width = self.phases.abs_rect(id).map_or(0.0, |r| r[2]);
+        let length = self
+            .phases
+            .abs_rect(id)
+            .map_or(0.0, |r| if self.shape.horizontal { r[3] } else { r[2] });
         let body = self.phases.body::<AxisXBody>(id).expect("a category axis");
         let placed = body.placed();
         (
-            width,
-            placed.shown().iter().map(|l| [l.x, l.width]).collect(),
+            length,
+            placed.shown().iter().map(|l| [l.at, l.along]).collect(),
         )
     }
 
@@ -515,6 +547,59 @@ impl ChartLoad {
         });
     }
 
+    /// The centres of the legends' toggles, in the window, in mount order:
+    /// a chart's entries in stack order, the charts in order.
+    #[must_use]
+    pub fn toggles(&self) -> Vec<[f32; 2]> {
+        let nodes = self.phases.nodes();
+        // Slot order, which is mount order on a window that freed no node.
+        let mut found: Vec<NodeId> = Vec::new();
+        let (mut seen, mut index) = (0, 0_u32);
+        while seen < nodes.len() {
+            if let Some(node) = nodes.node_at(index) {
+                seen += 1;
+                let id = node.id();
+                let toggle = self
+                    .phases
+                    .body::<ToggleBody<Action<ChartState, (u8, u64)>>>(id);
+                if toggle.is_some() {
+                    found.push(id);
+                }
+            }
+            index += 1;
+        }
+        (found.iter())
+            .filter_map(|&id| self.phases.abs_rect(id))
+            .map(|[x, y, w, h]| [x + w / 2.0, y + h / 2.0])
+            .collect()
+    }
+
+    /// A press and a release of the primary button at `at` (window
+    /// points), dispatched; no frame.
+    pub fn click(&mut self, at: [f32; 2]) {
+        let point = Point::new(at[0], at[1]);
+        for down in [true, false] {
+            let stamp = Stamp::at(Instant::now());
+            let (button, modifiers) = (Button::Primary, Modifiers::NONE);
+            self.pending.push(if down {
+                Input::Down {
+                    button,
+                    at: point,
+                    modifiers,
+                    stamp,
+                }
+            } else {
+                Input::Up {
+                    button,
+                    at: point,
+                    modifiers,
+                    stamp,
+                }
+            });
+        }
+        self.phases.dispatch(&mut self.pending, Instant::now());
+    }
+
     /// Pin the locale `loc`.
     pub fn pin(&mut self, loc: Arc<Locale>) {
         let _ = self.phases.lease().pin_locale(Some(loc));
@@ -577,9 +662,14 @@ impl ChartLoad {
     /// If the frame laid out other than the nodes above the charts and each
     /// chart's frame, plot and category axis, or repainted other than each
     /// chart's plot and category axis and one node above the charts (which
-    /// writes no segment): a value axis never runs.
+    /// writes no segment): a value axis never runs. Or if the shape has a
+    /// legend or horizontal bars: it times the plain chart.
     #[inline]
     pub fn resize_step(&mut self) -> u64 {
+        assert!(
+            self.shape.legend.is_none() && !self.shape.horizontal,
+            "a resize step times plain vertical charts"
+        );
         let (span, by) = DRAG;
         let base = self.shape.size.0;
         if self.widening && self.width + by > base + span {

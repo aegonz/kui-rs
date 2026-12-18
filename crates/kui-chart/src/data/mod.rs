@@ -22,6 +22,7 @@ mod cats;
 mod slices;
 
 pub use cats::Cats;
+pub(crate) use cats::shown;
 pub use slices::Slices;
 
 use kui_locale::CivilDate;

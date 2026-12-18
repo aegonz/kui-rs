@@ -24,6 +24,8 @@ kui_types::kinds! {
     AXIS_Y = 3;
     /// The hover readout, in the overlay band.
     READOUT = 4;
+    /// A legend entry's swatch.
+    SWATCH = 5;
 }
 
 #[cfg(test)]
@@ -42,11 +44,12 @@ mod tests {
                 (2, "AXIS_X"),
                 (3, "AXIS_Y"),
                 (4, "READOUT"),
+                (5, "SWATCH"),
             ]
         );
         assert_eq!(
-            [CHART, PLOT, AXIS_X, AXIS_Y, READOUT].map(|kind| kind.local()),
-            [0, 1, 2, 3, 4]
+            [CHART, PLOT, AXIS_X, AXIS_Y, READOUT, SWATCH].map(|kind| kind.local()),
+            [0, 1, 2, 3, 4, 5]
         );
     }
 }
