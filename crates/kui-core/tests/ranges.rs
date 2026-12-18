@@ -411,6 +411,49 @@ fn an_old_plot_s_unmount_keeps_a_newer_plot_under_its_row_index() {
     assert_eq!(phases.range_stats().misuse, 0);
 }
 
+/// A node whose rows go 2 -> 3 -> 2 while its Props skips its plot gets
+/// its own row block back at a newer generation (a freed block of one
+/// length is handed out again first). Its plot row index is the old
+/// one, but its id is new: setting the plot again makes a new plot, its
+/// clip row is written under the new id, and its points are written
+/// under it. Were the old plot found by the index alone, it would stay
+/// under the old id, no row would be written for the new one, and a later
+/// plot set on another row would drop it (NoPlot on the next points).
+#[test]
+fn a_node_given_its_own_row_index_back_newer_sets_a_new_plot() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let (_, st) = chart(&mut phases);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    frame(&mut phases, true, &mut delta);
+    let first = delta.ranges()[0].plot;
+    phases.lease().update(st, |s, m| {
+        s.skip.set(m, 1);
+        s.rows.set(m, 3);
+    });
+    frame(&mut phases, false, &mut delta);
+    phases.lease().update(st, |s, m| {
+        s.rows.set(m, 2);
+        s.skip.set(m, 0);
+    });
+    frame(&mut phases, false, &mut delta);
+    let written: Vec<_> = delta.ranges().iter().map(|write| write.plot).collect();
+    assert_eq!(written.len(), 1, "the range is written again: {written:?}");
+    let plot = written[0];
+    assert_eq!(
+        (plot.index(), plot == first),
+        (first.index(), false),
+        "the same row index at a newer generation: {first:?} then {plot:?}"
+    );
+    assert!(
+        delta
+            .rows()
+            .iter()
+            .any(|write| write.id == plot && write.row.kind == RowKind::Clip as u32),
+        "the new plot's clip row is written"
+    );
+    assert_eq!(phases.range_stats().misuse, 0);
+}
+
 /// A plot whose map has no area (an empty data range) writes its row with
 /// opacity 0 and no box of its own: the drawing thread draws nothing under
 /// it and its ranges damage nothing (kui-render's ranges tests start from

@@ -3653,7 +3653,10 @@ impl PropsCx<'_> {
     /// a full frame. An empty box or data range hides the series. Only a
     /// segment root has an origin row; on another node the box and map
     /// are in the window's units. Call it on every Props run, before the
-    /// plot's series.
+    /// plot's series. A body that calls it only when its map changes must
+    /// call it again after it gives the node new rows
+    /// ([`BuildCx::set_rows`]): the row's id is then new, even when its
+    /// index is the old one.
     ///
     /// Returns whether the node has row `row`.
     ///

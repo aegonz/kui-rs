@@ -386,7 +386,11 @@ impl RangeTable {
         None
     }
 
-    /// The slot of the plot at `row`, whoever owns it.
+    /// The slot of the plot at `row`, whoever owns it. The whole id is
+    /// compared, not only its index: a node given its own row block back
+    /// at a newer generation (rows 2 -> 3 -> 2 while its Props skipped the
+    /// plot) still has its old plot under that index, and must make a new
+    /// one.
     fn find_plot(&self, row: PropId) -> Option<u32> {
         let at = self
             .plot_at
@@ -477,8 +481,13 @@ impl RangeTable {
                 changed
             }
             Some(at) => {
-                // The row id was reused by another node: it is a new plot.
+                // Cannot be reached: one row id (its index and generation)
+                // is never owned by two nodes, as a reused index takes a
+                // new generation and an unmount forgets its owner's plots.
+                // Were it reached, the id would be another node's: a new
+                // plot in a release build.
                 let old = self.plots.get(at).owner;
+                debug_assert_eq!(old, owner, "plot row {row:?} has two owners");
                 self.drop_plots(old, |plot| plot.row != row);
                 self.add_plot(fresh);
                 true
