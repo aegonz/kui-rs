@@ -1096,6 +1096,10 @@ kui_core::state! {
     /// rows shows them. A key keeps its slot while its row stays realized,
     /// so a shift of every position (an insert above, a re-sort) moves
     /// slots and repaints only the rows that enter (design 1.5 §3.5).
+    ///
+    /// One state backs one mounted table: a second table mounted over it
+    /// would share its scroll, its sideways offset and a column drag's
+    /// hold, and a fresh mount clears a hold the other one still owns.
     pub struct TableState {
         slots: Box<[Local<Slot>]>,
         looks: Box<[Local<SlotLook>]>,
@@ -2440,7 +2444,9 @@ impl TableState {
     /// panes' three ports run (their Props): no Paint. A table whose
     /// columns fit holds the offset at `0`: on a whole table (or one that
     /// pins nothing) this stores nothing and returns false, and one whose
-    /// columns come back inside it returns to `0`. Returns whether the
+    /// columns come back inside it returns to `0`. So does a table that
+    /// has not been placed yet: an app that reopens a table scrolled
+    /// sideways sets the offset after its first frame. Returns whether the
     /// offset asked for changed.
     pub fn set_sideways(&mut self, marks: &mut Marks, x: f32) -> bool {
         self.hscroll.set_x(marks, x)

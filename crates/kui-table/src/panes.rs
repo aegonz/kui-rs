@@ -301,10 +301,12 @@ impl<S: State, W: Widget + Copy> Body for XPortBody<S, W> {
 
     // A resize runs Paint, not Props (the port is a segment root): the
     // clip follows the port's own box, which the head's and the totals
-    // row's ports do not publish. It draws nothing.
+    // row's ports do not publish. It draws nothing. A recheck stores
+    // nothing: its ask for Props is dropped, so a stored size would leave
+    // the clip behind it.
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let size = cx.size();
-        if size != self.clip {
+        if size != self.clip && !cx.is_recheck() {
             self.clip = size;
             cx.request_props();
         }
