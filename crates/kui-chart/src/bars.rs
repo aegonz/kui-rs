@@ -48,6 +48,9 @@ pub struct Map {
     /// What an amount at the data's scale is multiplied by to reach the
     /// common scale.
     up: i128,
+    /// `up` and `first` when both fit `i64`: an amount that fits takes the
+    /// narrow path in [`Self::at`].
+    narrow: Option<(i64, i64)>,
     length: f64,
     scale: f64,
     /// Whether the lowest tick is at the far end (a vertical axis: its
@@ -73,10 +76,12 @@ impl Map {
         if span <= 0 {
             return None;
         }
+        let up = pow(data_scale);
         Some(Self {
             first,
             span: span as f64,
-            up: pow(data_scale),
+            up,
+            narrow: i64::try_from(up).ok().zip(i64::try_from(first).ok()),
             length: f64::from(length),
             scale: f64::from(px.max(f32::MIN_POSITIVE)),
             flip: true,
@@ -94,7 +99,19 @@ impl Map {
     /// axis, from the plot's top (or left), snapped to the device grid.
     #[must_use]
     pub fn at(&self, raw: i128) -> f32 {
-        let at = raw.saturating_mul(self.up).saturating_sub(self.first) as f64 / self.span;
+        // Where the amount, scaled, fits `i64`, it is the same integer as in
+        // `i128` and rounds to the same `f64`, with no `i128` work.
+        let scaled = self
+            .narrow
+            .and_then(|(up, first)| {
+                let r = i64::try_from(raw).ok()?;
+                r.checked_mul(up)?.checked_sub(first)
+            })
+            .map_or_else(
+                || raw.saturating_mul(self.up).saturating_sub(self.first) as f64,
+                |n| n as f64,
+            );
+        let at = scaled / self.span;
         let pos = self.length * if self.flip { 1.0 - at } else { at };
         ((pos * self.scale).round() / self.scale) as f32
     }
@@ -205,6 +222,26 @@ pub fn each_bar_in(
     map: &Map,
     (cross, px): (f32, f32),
     range: Range<usize>,
+    bar: impl FnMut(Bar),
+) {
+    let at = (cross, px);
+    match (how.horizontal, how.hidden == 0) {
+        (false, true) => walk::<false, true>(data, how, map, at, range, bar),
+        (false, false) => walk::<false, false>(data, how, map, at, range, bar),
+        (true, true) => walk::<true, true>(data, how, map, at, range, bar),
+        (true, false) => walk::<true, false>(data, how, map, at, range, bar),
+    }
+}
+
+/// [`each_bar_in`] with the bars' direction (`ACROSS`, horizontal) and
+/// whether every stack shows (`ALL`) known when it is compiled, so the
+/// loop tests neither for each bar.
+fn walk<const ACROSS: bool, const ALL: bool>(
+    data: &Cats,
+    how: Bars,
+    map: &Map,
+    (cross, px): (f32, f32),
+    range: Range<usize>,
     mut bar: impl FnMut(Bar),
 ) {
     let cats = data.cats().len();
@@ -215,7 +252,7 @@ pub fn each_bar_in(
     let zero = map.at(0);
     let mut put = |a: f32, b: f32, c0: f32, c1: f32, cat: usize, stack: usize| {
         if a != b {
-            let rect = rect(a, b, c0, c1, how.horizontal);
+            let rect = rect(a, b, c0, c1, ACROSS);
             bar(Bar { rect, cat, stack });
         }
     };
@@ -227,7 +264,7 @@ pub fn each_bar_in(
             let (mut up, mut down) = (0_i128, 0_i128);
             let (mut far, mut near) = (zero, zero);
             for (stack, &v) in row.iter().enumerate() {
-                if !shown(stack, how.hidden) {
+                if !ALL && !shown(stack, how.hidden) {
                     continue;
                 }
                 if v >= 0 {
@@ -246,7 +283,7 @@ pub fn each_bar_in(
             // A hidden stack keeps its slot, so the others stay put.
             let each = (end - start) / stacks as f32;
             for (stack, &v) in row.iter().enumerate() {
-                if !shown(stack, how.hidden) {
+                if !ALL && !shown(stack, how.hidden) {
                     continue;
                 }
                 let (c0, c1) = edges(
@@ -440,6 +477,62 @@ mod tests {
         assert!(Map::new(&t, 19, 100.0, 1.0).is_none());
         let one = NiceTicks { count: 1, ..t };
         assert!(Map::new(&one, 2, 100.0, 1.0).is_none());
+    }
+
+    /// An amount that fits `i64` once scaled takes the narrow path and
+    /// lands where the `i128` path puts it, bit for bit; one that does not
+    /// takes the `i128` path, saturating.
+    #[test]
+    fn the_narrow_path_lands_where_the_wide_one_does() {
+        let wide = |map: &Map, raw: i128| {
+            let at = raw.saturating_mul(map.up).saturating_sub(map.first) as f64 / map.span;
+            let pos = map.length * if map.flip { 1.0 - at } else { at };
+            ((pos * map.scale).round() / map.scale) as f32
+        };
+        let edge = i128::from(i64::MAX);
+        // Cents over cents; whole units under ticks at a finer scale (`up`
+        // past 1); a span past 2^53; a low tick away from 0.
+        let cases = [
+            (0, 123_456, 2),
+            (0, 3, 0),
+            (-9_007_199_254_740_993, 9_007_199_254_740_993, 2),
+            (-5_000, 7, 4),
+        ];
+        let mut ups = Vec::new();
+        for (lo, hi, data_scale) in cases {
+            let t = nice(Fixed::new(lo, 2), Fixed::new(hi, 2), 6, true);
+            for px in [1.0, 2.0] {
+                let down = Map::new(&t, data_scale, 240.0, px).unwrap();
+                for map in [down, down.rightward()] {
+                    ups.push(map.up);
+                    let up = map.up;
+                    let raws = [
+                        0,
+                        1,
+                        -1,
+                        12_345,
+                        -98_765,
+                        (1 << 53) + 1,
+                        -(1 << 53) - 1,
+                        edge / up,
+                        edge / up + 1,
+                        -edge / up - 1,
+                        edge,
+                        edge + 1,
+                        -edge - 2,
+                        3 * edge,
+                    ];
+                    for raw in raws {
+                        assert_eq!(
+                            map.at(raw).to_bits(),
+                            wide(&map, raw).to_bits(),
+                            "{raw} over {lo}..{hi} at scale {data_scale}, {px}x"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(ups.iter().any(|&up| up > 1), "a case scales the amounts up");
     }
 
     /// Every bar with a height draws at least a device pixel wide, however
