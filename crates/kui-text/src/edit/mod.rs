@@ -36,6 +36,10 @@ use crate::separators::is_unsplit_paragraph_separator;
 
 #[cfg(test)]
 mod tests;
+mod units;
+
+pub use units::{Unit, span_units, unit_at};
+use units::{word_end_after, word_start_before};
 
 /// The selection: an anchor, where it began, and a head, where it ends and
 /// the caret is. Both are byte offsets; when they are equal, it is a caret.
@@ -1014,44 +1018,25 @@ fn snap_forward(text: &str, at: usize) -> usize {
     }
 }
 
-/// A word, for a word move: a segment with a letter or a digit. Spaces and
-/// punctuation are skipped on the way, as Option-Arrow does on macOS;
-/// UAX #29's bounds alone would stop at each.
-fn is_word(segment: &str) -> bool {
-    segment.chars().any(char::is_alphanumeric)
-}
-
-/// The start of the word before `at`, or of the word `at` is inside.
-fn word_start_before(text: &str, at: usize) -> usize {
-    let mut start = 0;
-    for (index, segment) in text.split_word_bound_indices() {
-        if index >= at {
-            break;
-        }
-        if is_word(segment) {
-            start = index;
-        }
-    }
-    start
-}
-
-/// The end of the word after `at`, or of the word `at` is inside.
-fn word_end_after(text: &str, at: usize) -> usize {
-    text.split_word_bound_indices()
-        .map(|(index, segment)| (index + segment.len(), segment))
-        .find(|&(end, segment)| end > at && is_word(segment))
-        .map_or(text.len(), |(end, _)| end)
-}
-
 /// The paragraph that holds `at`, without its break.
 fn paragraph(text: &str, at: usize) -> Range<usize> {
-    let start = text[..at].rfind(is_paragraph_break).map_or(0, |index| {
+    paragraph_start(text, at)..paragraph_end(text, at)
+}
+
+/// The start of the paragraph that holds `at`: just after the break before
+/// it, read back from `at` only.
+fn paragraph_start(text: &str, at: usize) -> usize {
+    text[..at].rfind(is_paragraph_break).map_or(0, |index| {
         index + text[index..].chars().next().map_or(1, char::len_utf8)
-    });
-    let end = text[at..]
+    })
+}
+
+/// The end of the paragraph that holds `at`: its break, or the text's end,
+/// read on from `at` only.
+fn paragraph_end(text: &str, at: usize) -> usize {
+    text[at..]
         .find(is_paragraph_break)
-        .map_or(text.len(), |index| at + index);
-    start..end
+        .map_or(text.len(), |index| at + index)
 }
 
 #[cfg(test)]
