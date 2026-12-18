@@ -1238,10 +1238,6 @@ impl CoreWindow {
     /// [`Self::new`], opening with the OS `appearance` (`F-219`): setup
     /// reads it ([`SetupCx::appearance`]), and Reduce Motion caps the
     /// window's motion before setup runs, so no call in it lifts the cap.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one literal naming each of the window's fields, after its setup run with and without metrics"
-    )]
     pub fn new_with_appearance<B: Body>(
         viewport: Viewport,
         wake: &Arc<WakeSlot>,
