@@ -15,10 +15,9 @@
 //!
 //! A test whose purpose is a wall-clock bound asserts it only under
 //! [`strict`]: the merge train's timing check runs the tests on its strict
-//! list (`scripts/timing-strict.txt`) with `KUI_TIMING_STRICT=1`, on a
-//! quiet machine, with nothing stopped. Every other run prints the reading
-//! and asserts the test's orderings. Each such assert is marked
-//! `quiet-only:`.
+//! list with `KUI_TIMING_STRICT=1`, on a quiet machine, with nothing
+//! stopped. Every other run prints the reading and asserts the test's
+//! orderings. Each such assert is marked `quiet-only:`.
 //!
 //! The integration tests include this file by path.
 
