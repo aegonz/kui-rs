@@ -197,7 +197,9 @@ impl Copied {
     }
 }
 
-/// One edit buffer's undo history. See the [module](self) for its rules.
+/// One edit buffer's undo history: its changes grouped as a Mac text view
+/// groups them, bounded by [`HistoryLimits`], with no allocation per
+/// keystroke once it has grown.
 ///
 /// Every change to the buffer's text goes through
 /// [`EditBuffer::apply_recorded`], or the holder clears the history after
