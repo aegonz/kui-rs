@@ -69,12 +69,76 @@ const RECORD_SIZES: [u64; DRAWN.len()] = [
     size_of::<SeriesDrawRec>() as u64,
 ];
 
-/// The longest a measurement readback waits for the GPU.
+/// The longest a measurement readback waits for the GPU, in the time the
+/// process ran ([`ReadbackWait`]).
 const READBACK_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How much longer a readback past [`READBACK_BOUND`] waits before it
 /// panics, so that its panic says how far behind the GPU was.
 const READBACK_LATE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long one look at a readback's copy waits on the wall clock.
+const READBACK_LOOK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The most one gap between two looks counts toward a readback's bounds. A
+/// look takes [`READBACK_LOOK`]; a much longer gap is the process being
+/// stopped (a debugger, a stop of the test run, a machine asleep) or its
+/// thread starved while the GPU went on, and counts only this.
+const READBACK_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// A readback's wait so far, counted look by look: each gap between two
+/// looks counts whole up to [`READBACK_GAP`], and only that past it. A stop
+/// of the process during the wait so counts at most one gap, while a GPU
+/// that never finishes the copy still runs out the bound (on the wall, a
+/// thread held past the gap in its looks waits longer than the bound).
+#[derive(Debug)]
+struct ReadbackWait {
+    last: std::time::Instant,
+    waited: std::time::Duration,
+}
+
+impl ReadbackWait {
+    fn start() -> Self {
+        Self {
+            last: std::time::Instant::now(),
+            waited: std::time::Duration::ZERO,
+        }
+    }
+
+    /// The wait so far, counted up to `now`; an earlier instant counts
+    /// nothing.
+    fn read_at(&mut self, now: std::time::Instant) -> std::time::Duration {
+        self.waited += now.saturating_duration_since(self.last).min(READBACK_GAP);
+        self.last = self.last.max(now);
+        self.waited
+    }
+
+    /// Look at the copy with `look` (a wait of at most the time it is
+    /// given: [`DeviceShared::wait`]) until it finds the copy done, `Ok`
+    /// with the wait so far, or `bound` has been waited. Past the bound, one
+    /// last look that waits for nothing decides: a stop that carried the
+    /// count past the bound after a look found the copy not done does not
+    /// fail a copy the GPU finished meanwhile. Any other error of a look
+    /// returns at once.
+    fn until(
+        mut self,
+        bound: std::time::Duration,
+        mut look: impl FnMut(std::time::Duration) -> Result<(), wgpu::PollError>,
+    ) -> Result<std::time::Duration, wgpu::PollError> {
+        loop {
+            let looked = look(READBACK_LOOK);
+            let waited = self.read_at(std::time::Instant::now());
+            match looked {
+                Ok(()) => return Ok(waited),
+                Err(wgpu::PollError::Timeout) if waited < bound => {}
+                Err(wgpu::PollError::Timeout) => {
+                    return look(std::time::Duration::ZERO).map(|()| waited);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
 
 /// Readbacks waited for in this process (`readback-diagnostics`): the
 /// unit tests' proof that [`Readback::read`] notes its wait.
@@ -86,7 +150,8 @@ static READBACKS: AtomicU64 = AtomicU64::new(0);
 #[cfg(any(test, feature = "readback-diagnostics"))]
 const SLOW_READBACK: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Count a readback in [`READBACKS`], and log its wait when it passed
+/// Count a readback in [`READBACKS`], and log its wait (counted as
+/// [`ReadbackWait`] counts it) when it passed
 /// [`SLOW_READBACK`] ([`slow_readback`]): straight to stderr, past libtest's
 /// capture, so a floor's output shows every slow readback of every test,
 /// passed or failed.
@@ -553,17 +618,28 @@ pub struct Readback {
 impl Readback {
     /// Wait for the copy and return its pixels, rows packed, in the
     /// target's byte order.
+    ///
+    /// # Panics
+    ///
+    /// When the copy is not done after 10 s of waiting; the panic waits up
+    /// to 30 s more first, to say how far behind the GPU was. Both waits
+    /// count only the time the process ran: a stop of the process while it
+    /// waits (a debugger, a stop of the test run), or its thread held as
+    /// long, counts at most 100 ms.
     pub fn read(self, shared: &DeviceShared) -> Vec<u8> {
         let _measure = AllocRegion::Measure.enter();
         let slice = self.buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
+        let waited = match ReadbackWait::start()
+            .until(READBACK_BOUND, |bound| shared.wait(&self.index, bound))
+        {
+            Ok(waited) => waited,
+            Err(error) => late_readback(shared, &self.index, &error),
+        };
         #[cfg(any(test, feature = "readback-diagnostics"))]
-        let started = std::time::Instant::now();
-        if let Err(error) = shared.wait(&self.index, READBACK_BOUND) {
-            late_readback(shared, &self.index, &error);
-        }
-        #[cfg(any(test, feature = "readback-diagnostics"))]
-        note_readback(started.elapsed());
+        note_readback(waited);
+        #[cfg(not(any(test, feature = "readback-diagnostics")))]
+        let _ = waited;
         let data = slice.get_mapped_range().expect("a mapped readback");
         let mut pixels = Vec::with_capacity((self.width * self.height * 4) as usize);
         for row in data
@@ -577,7 +653,8 @@ impl Readback {
 }
 
 /// A readback whose wait failed: panic. A wait past [`READBACK_BOUND`] first
-/// waits up to [`READBACK_LATE_BOUND`] more, and the panic gives the whole
+/// waits up to [`READBACK_LATE_BOUND`] more, both counted as
+/// [`ReadbackWait`] counts, and the panic gives the whole
 /// wait ([`late_readback_message`]), or says the copy was still not done: a
 /// GPU running far behind, or one that never finished the copy. The wait
 /// starts after the copy's submit, so the GPU was at least that far behind.
@@ -597,17 +674,14 @@ fn late_readback(
         matches!(error, wgpu::PollError::Timeout),
         "the readback copy completes: {error:?}"
     );
-    let late = std::time::Instant::now();
     #[cfg(any(test, feature = "readback-diagnostics"))]
     let at_bound = shared.finished();
-    let after = shared
-        .wait(index, READBACK_LATE_BOUND)
-        .map(|()| late.elapsed());
+    let after = ReadbackWait::start().until(READBACK_LATE_BOUND, |bound| shared.wait(index, bound));
     #[cfg(not(any(test, feature = "readback-diagnostics")))]
     let message = late_readback_message(after);
     #[cfg(any(test, feature = "readback-diagnostics"))]
     let message = {
-        note_readback(READBACK_BOUND + late.elapsed());
+        note_readback(READBACK_BOUND + *after.as_ref().unwrap_or(&READBACK_LATE_BOUND));
         let progress = late_progress(at_bound, shared.finished());
         format!("{}; {progress}", late_readback_message(after))
     };
@@ -616,7 +690,8 @@ fn late_readback(
 
 /// The panic of a readback past [`READBACK_BOUND`], from how long after the
 /// bound its copy was done, or the error of the wait that gave up
-/// [`READBACK_LATE_BOUND`] later. It gives the whole wait against the upload
+/// [`READBACK_LATE_BOUND`] later (both waits counted as [`ReadbackWait`]
+/// counts them). It gives the whole wait against the upload
 /// ring's [`WAIT_BOUND`](crate::upload::WAIT_BOUND): a GPU further behind than
 /// that also made the ring reuse regions the GPU may still have read. It
 /// starts as the bound's panic did before (`the readback copy completes:
@@ -3726,6 +3801,80 @@ mod tests {
             late_readback_message(Err(wgpu::PollError::Timeout)),
             "the readback copy completes: Timeout; the copy was still not done 40.0 s into its \
              wait, 35.0 s past the upload ring's 5 s wait bound (the readback's is 10 s; Timeout)"
+        );
+    }
+
+    /// F-1041: a readback's wait counts each gap between two looks whole up
+    /// to the cap, and a stop of the process (a gap of 90 s) only the cap.
+    #[test]
+    fn a_readback_wait_counts_a_stop_as_one_gap() {
+        let ms = std::time::Duration::from_millis;
+        let mut wait = ReadbackWait::start();
+        let from = wait.last;
+        assert_eq!(wait.read_at(from + ms(20)), ms(20));
+        assert_eq!(
+            wait.read_at(from + ms(120)),
+            ms(120),
+            "a gap of the cap counts whole"
+        );
+        let resumed = from + ms(120) + std::time::Duration::from_secs(90);
+        assert_eq!(wait.read_at(resumed), ms(220), "a stop counts the cap");
+        assert_eq!(wait.read_at(resumed + ms(20)), ms(240));
+        assert_eq!(
+            wait.read_at(resumed),
+            ms(240),
+            "an earlier instant counts nothing"
+        );
+        assert_eq!(
+            wait.read_at(resumed + ms(20)),
+            ms(240),
+            "nor does reading the latest instant again"
+        );
+    }
+
+    /// F-1041: a readback's wait looks until a look finds the copy done,
+    /// and past its bound takes one last look that waits for nothing before
+    /// it gives up.
+    #[test]
+    fn a_readback_wait_gives_up_at_its_bound_after_a_last_look() {
+        let ms = std::time::Duration::from_millis;
+        let timeout = || Err(wgpu::PollError::Timeout);
+        let mut looks = Vec::new();
+        let begun = std::time::Instant::now();
+        let never = ReadbackWait::start().until(ms(60), |most| {
+            looks.push(most);
+            std::thread::sleep(most.min(ms(5)));
+            timeout()
+        });
+        assert!(matches!(never, Err(wgpu::PollError::Timeout)), "{never:?}");
+        assert!(begun.elapsed() >= ms(60), "it waited out the bound");
+        let (last, before) = looks.split_last().expect("looks");
+        assert_eq!(
+            *last,
+            std::time::Duration::ZERO,
+            "the last look waits for nothing"
+        );
+        assert!(
+            !before.is_empty() && before.iter().all(|&most| most == READBACK_LOOK),
+            "{looks:?}"
+        );
+        let at_last = ReadbackWait::start().until(ms(10), |most| {
+            std::thread::sleep(most.min(ms(5)));
+            if most.is_zero() { Ok(()) } else { timeout() }
+        });
+        assert!(
+            at_last.as_ref().is_ok_and(|&waited| waited >= ms(10)),
+            "a copy the last look finds done is done: {at_last:?}"
+        );
+        let mut looked = 0;
+        let third = ReadbackWait::start().until(std::time::Duration::from_mins(1), |_| {
+            looked += 1;
+            if looked == 3 { Ok(()) } else { timeout() }
+        });
+        assert!(third.is_ok(), "{third:?}");
+        assert_eq!(
+            looked, 3,
+            "it stops looking once a look finds the copy done"
         );
     }
 
