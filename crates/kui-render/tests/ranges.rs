@@ -382,7 +382,8 @@ fn a_range_write_counts_range_bytes_and_no_record_bytes() {
 /// (a clip row with no box and opacity 0, which would take its parent's
 /// box) nor a plot whose parent is hidden. Under a parent that clips the
 /// window to its middle, an empty plot would otherwise damage the
-/// parent's whole box.
+/// parent's whole box. A plot at half opacity is not hidden: a range
+/// under it damages its box.
 #[test]
 fn a_range_under_a_hidden_plot_row_damages_nothing() {
     let shared = common::shared();
@@ -391,6 +392,7 @@ fn a_range_under_a_hidden_plot_row_damages_nothing() {
     let empty = PropId::new(2, 0).expect("24-bit index");
     let hidden_panel = PropId::new(3, 0).expect("24-bit index");
     let under_hidden = PropId::new(4, 0).expect("24-bit index");
+    let half = PropId::new(5, 0).expect("24-bit index");
     let mut first = FrameDelta::new();
     first.flags.insert(DeltaFlags::FULL);
     first.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
@@ -408,6 +410,10 @@ fn a_range_under_a_hidden_plot_row_damages_nothing() {
     let mut row = RowLocal::new(Some(RowIndex::new(3).expect("row 3")), RowKind::Clip);
     row.params = [8.0, 16.0, 24.0, 40.0];
     first.write_row(under_hidden, row);
+    let mut row = RowLocal::new(Some(RowIndex::ZERO), RowKind::Clip);
+    row.params = [8.0, 16.0, 24.0, 40.0];
+    row.opacity = 0.5;
+    first.write_row(half, row);
     window.apply(&first);
     assert_eq!(window.render(&target).outcome, Outcome::Full);
     let some = points(5, 1.0);
@@ -433,4 +439,56 @@ fn a_range_under_a_hidden_plot_row_damages_nothing() {
             "a free under plot {index}"
         );
     }
+    let mut write = FrameDelta::new();
+    write
+        .write_range(id(2, 1), half, 0.0, &some, false)
+        .expect("fits");
+    window.apply(&write);
+    window.render(&target);
+    assert!(
+        holds(window.damage_rects(), [8, 16, 24, 40]),
+        "a write under the half-opaque plot: {:?}",
+        window.damage_rects()
+    );
+}
+
+/// A plot row shown again with no range write redraws its box: a range
+/// written while its row was hidden damaged nothing, so the row's own
+/// change (opacity 0 to 1) must damage the box it now draws in.
+#[test]
+fn a_hidden_plot_row_shown_again_damages_its_box() {
+    let shared = common::shared();
+    let (mut window, target) = common::window(&shared, SIZE, SIZE);
+    let plot = PropId::new(1, 0).expect("24-bit index");
+    let mut first = FrameDelta::new();
+    first.flags.insert(DeltaFlags::FULL);
+    first.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    let mut row = RowLocal::new(Some(RowIndex::ZERO), RowKind::Clip);
+    row.params = [8.0, 16.0, 24.0, 40.0];
+    row.opacity = 0.0;
+    first.write_row(plot, row);
+    window.apply(&first);
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    let mut write = FrameDelta::new();
+    write
+        .write_range(id(0, 1), plot, 0.0, &points(5, 1.0), false)
+        .expect("fits");
+    window.apply(&write);
+    let report = window.render(&target);
+    assert_eq!(
+        (report.outcome, window.damage_rects()),
+        (Outcome::IdenticalComposite, &[][..]),
+        "a write under the hidden plot"
+    );
+    let mut show = FrameDelta::new();
+    row.opacity = 1.0;
+    show.write_row(plot, row);
+    window.apply(&show);
+    let report = window.render(&target);
+    assert_ne!(report.outcome, Outcome::IdenticalComposite, "the row shown");
+    assert!(
+        holds(window.damage_rects(), [8, 16, 24, 40]),
+        "the shown plot's box: {:?}",
+        window.damage_rects()
+    );
 }
