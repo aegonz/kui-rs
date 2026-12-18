@@ -4,7 +4,7 @@ use kui_core::anim::Curve;
 use kui_core::cells::Local;
 use kui_core::phase::{Action, Config, Marks, Phases, StateId};
 
-use super::{Dismiss, Dismissed, Focus, Hits, Motion, Popup, PopupState, Tier};
+use super::{Dismiss, Dismissed, Focus, Hits, Motion, Popup, PopupState, TabRule, Tier};
 use crate::feel::PopupMetrics;
 
 kui_core::state! {
@@ -101,7 +101,15 @@ fn the_presets_carry_their_kinds_rules() {
     assert!(!toasts.pressed());
     let toasts = toasts.spec(&METRICS);
     assert_eq!((toasts.tier, toasts.dismiss), (Tier::Notice, Dismiss::NONE));
-    assert!(Popup::menu(anchor, on).tab_steps() && !Popup::popover(anchor, on).tab_steps());
+    assert_eq!(Popup::menu(anchor, on).tab(), TabRule::Step);
+    assert_eq!(Popup::popover(anchor, on).tab(), TabRule::Pass);
+    let handed = Popup::menu(anchor, on).tab_hands_back();
+    assert_eq!(handed.tab(), TabRule::HandBack);
+    assert_eq!(
+        handed.on_enter((), true).tab(),
+        TabRule::HandBack,
+        "kept past on_enter"
+    );
 }
 
 #[test]

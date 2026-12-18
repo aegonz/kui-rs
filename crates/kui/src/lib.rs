@@ -108,7 +108,7 @@
 //!     _: (Button, Label, TextField<Lens<Counter, FieldState>>),
 //!     _: (Remote<u64, String>, Failure<String>, ProcessActivity, GpuPrewarm),
 //!     _: (Popup<Counter, ()>, PopupState, Dismissed, PopupNode<'_, '_, Counter, ()>, popup::Reason),
-//!     _: (Popover, Alert<Counter, ()>, Sheet<Counter, ()>, DialogText, Tip, TipHost),
+//!     _: (Popover, Alert<Counter, ()>, Sheet<Counter, ()>, DialogText, Tip, TipHost, Step),
 //!     _: (Toast<u32>, Toasts<u32>, ToastId, ToastHost<Counter, u32, Counter, ()>),
 //! ) {
 //! }
@@ -408,6 +408,9 @@ pub mod prelude {
     // placement and rules (`popup::Anchor`, `popup::Reason`, ...)
     // (kui-widgets).
     pub use kui_widgets::{Dismissed, Popover, Popup, PopupNode, PopupState, popup};
+    // The Tab step a pop-up that hands its Tab back names in its dismissal
+    // (`Dismissed::tab`) (kui-core).
+    pub use kui_core::input::Step;
     // Sheets and alerts: modal cards with a title and buttons (kui-widgets).
     pub use kui_widgets::{Alert, DialogText, Sheet, SheetNode};
     // Tooltips: a tip around a control (`Ui::tip`), and the host a window

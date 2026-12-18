@@ -23,8 +23,8 @@ pub(crate) struct HostProps<S, M, E> {
     pub(crate) rules: Dismiss,
     /// Modal: a cancel only asks.
     pub(crate) modal: bool,
-    /// Tab closes it and steps on from `anchor`.
-    pub(crate) tab_steps: bool,
+    /// What Tab does in it.
+    pub(crate) tab: TabRule,
     /// Its anchor node, if it has one.
     pub(crate) anchor: Option<NodeId>,
     /// The least distance from its panel to the window's edge, in points.
@@ -50,11 +50,23 @@ impl<S, M: PartialEq, E: PartialEq> PartialEq for HostProps<S, M, E> {
             && self.generation == other.generation
             && self.rules == other.rules
             && self.modal == other.modal
-            && self.tab_steps == other.tab_steps
+            && self.tab == other.tab
             && self.anchor == other.anchor
             && self.margin.to_bits() == other.margin.to_bits()
             && self.answers == other.answers
     }
+}
+
+/// What Tab and Shift-Tab do in a pop-up when its content leaves them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabRule {
+    /// Nothing: the core's Tab traversal runs.
+    Pass,
+    /// Close it and step on from its anchor: a menu.
+    Step,
+    /// Close it and step nowhere, the step in its dismissal
+    /// ([`Dismissed::tab`]): [`super::Popup::tab_hands_back`].
+    HandBack,
 }
 
 /// A pop-up's root: its panel measured loose to the window less its
@@ -63,18 +75,27 @@ impl<S, M: PartialEq, E: PartialEq> PartialEq for HostProps<S, M, E> {
 /// hold [`Dismiss::OUTSIDE_PRESS`]; a cancel the content left unhandled
 /// closing it ([`Dismiss::CANCEL`]), or, modal, only asking (an alert's
 /// answering it: closed, and answered by nothing else before it is gone);
-/// Tab or Shift-Tab, in a menu, closing it and stepping on from its anchor;
+/// Tab or Shift-Tab, in a menu, closing it and stepping on from its anchor,
+/// or, told to hand it back, closing it with the step in its dismissal;
 /// Enter the content left unhandled running its `enter` (a sheet's or an
 /// alert's default button), taken and unused while that is off; its
 /// dismissal fired as its `on_dismiss`. A held key's repeats ask nothing.
-pub(crate) struct HostBody<S, M, E>(PhantomData<Types<S, M, E>>);
+pub(crate) struct HostBody<S, M, E> {
+    /// The step of the Tab whose dismissal it asked
+    /// ([`TabRule::HandBack`]), until that dismissal is heard.
+    handed: Option<Step>,
+    types: PhantomData<Types<S, M, E>>,
+}
 
 /// The types a [`HostBody`] reads its props as, held by type alone.
 type Types<S, M, E> = fn() -> (S, M, E);
 
 impl<S, M, E> HostBody<S, M, E> {
     pub(crate) const fn new() -> Self {
-        Self(PhantomData)
+        Self {
+            handed: None,
+            types: PhantomData,
+        }
     }
 }
 
@@ -136,8 +157,20 @@ impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static, E: Click> Body for
         let generation = props.generation;
         match ask {
             Ask::Heard(reason) => {
-                cx.lease()
-                    .fire(&props.on_dismiss, Dismissed { reason, generation });
+                // A step is kept only when the Tab's own dismissal took
+                // (the core owes the pop-up that key's reason from then), so
+                // it is heard with that dismissal.
+                let tab = self.handed.take();
+                debug_assert!(
+                    tab.is_none() || reason == Reason::Key,
+                    "a handed-back Tab is heard with its own dismissal, not {reason:?}"
+                );
+                let heard = Dismissed {
+                    reason,
+                    generation,
+                    tab,
+                };
+                cx.lease().fire(&props.on_dismiss, heard);
             }
             Ask::Press => {
                 if props.rules.contains(Dismiss::OUTSIDE_PRESS) {
@@ -159,7 +192,12 @@ impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static, E: Click> Body for
                 let lease = cx.lease();
                 let _ = lease.ask_modal(node);
                 let reason = Reason::Cancel;
-                lease.fire(&props.on_dismiss, Dismissed { reason, generation });
+                let heard = Dismissed {
+                    reason,
+                    generation,
+                    tab: None,
+                };
+                lease.fire(&props.on_dismiss, heard);
             }
             Ask::Cancel => {
                 cx.dismiss(Reason::Cancel);
@@ -194,13 +232,24 @@ impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static, E: Click> Body for
                     }
                 }
             }
-            Ask::Tab(_) if !props.tab_steps => return Handled::No,
-            Ask::Tab(step) => {
-                cx.dismiss(Reason::Key);
-                if let Some(anchor) = props.anchor {
-                    cx.lease().focus_step(anchor, step);
+            Ask::Tab(step) => match props.tab {
+                TabRule::Pass => return Handled::No,
+                TabRule::Step => {
+                    cx.dismiss(Reason::Key);
+                    if let Some(anchor) = props.anchor {
+                        cx.lease().focus_step(anchor, step);
+                    }
                 }
-            }
+                // Its close gives the focus back to its return target. The
+                // step is kept only for a dismissal this Tab asked: one
+                // closing already (its content picked on the same key)
+                // hears its own reason, and no step.
+                TabRule::HandBack => {
+                    if cx.dismiss(Reason::Key) {
+                        self.handed = Some(step);
+                    }
+                }
+            },
         }
         Handled::Yes
     }
@@ -217,7 +266,8 @@ enum Ask {
     Cancel,
     /// Enter, bare; `repeat` for a held key's repeats.
     Enter { repeat: bool },
-    /// Tab, stepping on from its anchor.
+    /// Tab or Shift-Tab: in a menu stepping on from its anchor, or handed
+    /// back ([`TabRule`]).
     Tab(Step),
 }
 

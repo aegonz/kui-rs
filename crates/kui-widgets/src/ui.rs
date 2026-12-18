@@ -667,7 +667,7 @@ impl<'k> Ui<'k> {
             generation,
             rules: spec.dismiss,
             modal: spec.modal,
-            tab_steps: popup.tab_steps(),
+            tab: popup.tab(),
             anchor: spec.anchor.anchor_node(),
             margin: metrics.margin,
             enter: popup.enter().copied(),
