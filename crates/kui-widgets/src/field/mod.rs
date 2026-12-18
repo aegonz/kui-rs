@@ -17,15 +17,17 @@
 //!   through private tracked `Local` cells on [`FieldState`], keeping
 //!   `Frame::deferred == 0`.
 //! - **Size boundary:** [`TextFieldBody::measure`]
-//!   depends only on constraints, `Part::SUNKEN` layout insets/min, optional
-//!   preferred [`TextField::width`], and the declared style's single-line
+//!   depends only on constraints, `Part::SUNKEN` layout insets/min (a bare
+//!   field's own insets, [`TextField::bare`]), optional preferred
+//!   [`TextField::width`], and the declared style's single-line
 //!   `line_box` height — never on the typed string's width. Typing or deleting
 //!   never resizes the field or triggers parent relayout.
 //! - **Segment root + clipped scroll row:** mounted with
 //!   `SegmentSpec { root: true, overlay: false }` and `rows: 1` (giving an
 //!   `origin_row` plus owned inner content row `0`). The recessed `Part::SUNKEN`
 //!   chassis and the feel's [`Part::FIELD_RING`] focus ring (shown on both
-//!   pointer and keyboard focus per `w-design.md` §6) paint on `origin_row`; selection highlight, text/placeholder glyphs, and
+//!   pointer and keyboard focus per `w-design.md` §6) paint on `origin_row`
+//!   (neither in a bare field); selection highlight, text/placeholder glyphs, and
 //!   non-blinking caret paint inside `PaintCx::group(inner_row, ...)` clipped
 //!   to the field's inner content rect and horizontally scrolled by
 //!   `RowKind::Scroll` (whole-device-pixel snapped).
@@ -64,8 +66,8 @@ use kui_core::input::{
     Handled, ImeSnapshotLocal, Key, Modifiers, NamedKey, Point, TextCommand, TextEvent,
     text_command,
 };
-use kui_core::layout::{Align2, EdgeInsets, Size, snap};
-use kui_core::node::{LaneBits, MountSpec, NodeFlags, SegmentSpec};
+use kui_core::layout::{Align, Align2, EdgeInsets, Size, snap};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, RecordReserve, SegmentSpec};
 #[cfg(debug_assertions)]
 use kui_core::phase::Untracked;
 use kui_core::phase::{
@@ -81,7 +83,7 @@ use kui_types::Rect;
 
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
 use crate::kinds;
-use crate::look::{WidgetInput, WidgetProps};
+use crate::look::{Themed, WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
@@ -845,7 +847,7 @@ impl<S: CoreState> FieldSource for LensAtMut<S, FieldState> {
 /// assert!(!field.secure);
 /// ```
 #[derive(Debug, Clone, PartialEq)]
-pub struct TextField<Src = StateId<FieldState>, OnChg = (), OnSub = ()> {
+pub struct TextField<Src = StateId<FieldState>, OnChg = (), OnSub = (), OnBlur = ()> {
     /// Window-scoped editing state handle or lens.
     pub source: Src,
     /// Declared single-line text style that is never cut ([`TextOverflow::Visible`]).
@@ -865,11 +867,20 @@ pub struct TextField<Src = StateId<FieldState>, OnChg = (), OnSub = ()> {
     pub max_bytes: usize,
     /// Entry mode: see [`TextField::entry`].
     pub entry: bool,
+    /// A bare field's insets, or `None` for the themed bay: see
+    /// [`TextField::bare`].
+    pub bare: Option<EdgeInsets>,
+    /// Where a text narrower than the field sits across it: see
+    /// [`TextField::align`].
+    pub align: Align,
     /// Action fired whenever user input changes the field's text.
     pub on_change: OnChg,
     /// Action fired on bare Enter (`!repeat`); when unconfigured (`()`), Enter
     /// bubbles (`Handled::No`) unless [`Self::entry`] is set.
     pub on_submit: OnSub,
+    /// Action fired whenever the field loses the focus: see
+    /// [`TextField::on_blur`].
+    pub on_blur: OnBlur,
 }
 
 impl TextField<StateId<FieldState>, (), ()> {
@@ -886,8 +897,11 @@ impl TextField<StateId<FieldState>, (), ()> {
             secure: false,
             max_bytes: DEFAULT_FIELD_MAX_BYTES,
             entry: false,
+            bare: None,
+            align: Align::Min,
             on_change: (),
             on_submit: (),
+            on_blur: (),
         }
     }
 
@@ -907,13 +921,16 @@ impl TextField<StateId<FieldState>, (), ()> {
             secure: false,
             max_bytes: DEFAULT_FIELD_MAX_BYTES,
             entry: false,
+            bare: None,
+            align: Align::Min,
             on_change: (),
             on_submit: (),
+            on_blur: (),
         }
     }
 }
 
-impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
+impl<Src, OnChg, OnSub, OnBlur> TextField<Src, OnChg, OnSub, OnBlur> {
     /// Show `text` in [`Token::MutedDim`] while the field is empty.
     #[must_use]
     pub fn placeholder(mut self, text: impl Into<Text>) -> Self {
@@ -1057,9 +1074,55 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
         self
     }
 
+    /// A bare field: no bay and no focus ring (it draws only its text, its
+    /// selection and its caret), no minimum height, and `insets` between its
+    /// edges and its text in place of the theme's bay insets. For a field
+    /// set into something that draws its own ground and ring, such as a
+    /// table cell's editor: the field is then as tall as its text style's
+    /// line plus `insets`, or as its constraints make it, so it fits a
+    /// table row, and with the cell's own insets its text starts where the
+    /// cell's did. It reads no part of the theme's feel to lay itself out.
+    ///
+    /// ```
+    /// use kui_core::layout::{Align, EdgeInsets};
+    /// use kui_core::phase::{Config, Phases};
+    /// use kui_text::{DeclaredStyles, TextOverflow, TextStyle};
+    /// use kui_widgets::{FieldState, TextField};
+    ///
+    /// let mut declared = DeclaredStyles::new();
+    /// let line = TextStyle::default().font_size(13.0).max_lines(1);
+    /// let style = declared.declare(&line.overflow(TextOverflow::Visible));
+    /// let mut phases = Phases::new(Config::default(), || {}, ());
+    /// let cell = phases.lease().insert_state(FieldState::new);
+    ///
+    /// let insets = EdgeInsets::symmetric(6.0, 0.0);
+    /// let editor = TextField::new(cell, style).bare(insets).align(Align::Max);
+    /// assert_eq!(editor.bare, Some(insets));
+    /// assert_eq!(editor.align, Align::Max);
+    /// ```
+    #[must_use]
+    pub const fn bare(mut self, insets: EdgeInsets) -> Self {
+        self.bare = Some(insets);
+        self
+    }
+
+    /// Where a text narrower than the field sits across its inner box: at
+    /// its left edge ([`Align::Min`], the default), its centre, or its
+    /// right edge ([`Align::Max`], a column of amounts). The caret,
+    /// the selection, a click and the placeholder go with it. A text as
+    /// wide as the box or wider starts at the left edge and scrolls to keep
+    /// the caret in view, whatever the alignment, as a Mac field does. The
+    /// text is placed on whole device pixels, as a label anchored at the
+    /// same point by the same alignment is.
+    #[must_use]
+    pub const fn align(mut self, align: Align) -> Self {
+        self.align = align;
+        self
+    }
+
     /// Fire `on_change` whenever user input modifies the text.
     #[must_use]
-    pub fn on_change<C: FieldAction>(self, on_change: C) -> TextField<Src, C, OnSub> {
+    pub fn on_change<C: FieldAction>(self, on_change: C) -> TextField<Src, C, OnSub, OnBlur> {
         TextField {
             source: self.source,
             style: self.style,
@@ -1070,8 +1133,11 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
             secure: self.secure,
             max_bytes: self.max_bytes,
             entry: self.entry,
+            bare: self.bare,
+            align: self.align,
             on_change,
             on_submit: self.on_submit,
+            on_blur: self.on_blur,
         }
     }
 
@@ -1080,7 +1146,7 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
     /// [`Self::entry`] it is kept, except in an open sheet or alert, where it
     /// commits and goes on to the default button.
     #[must_use]
-    pub fn on_submit<Sub: FieldAction>(self, on_submit: Sub) -> TextField<Src, OnChg, Sub> {
+    pub fn on_submit<Sub: FieldAction>(self, on_submit: Sub) -> TextField<Src, OnChg, Sub, OnBlur> {
         TextField {
             source: self.source,
             style: self.style,
@@ -1091,16 +1157,52 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
             secure: self.secure,
             max_bytes: self.max_bytes,
             entry: self.entry,
+            bare: self.bare,
+            align: self.align,
             on_change: self.on_change,
             on_submit,
+            on_blur: self.on_blur,
+        }
+    }
+
+    /// Fire `on_blur` each time the field loses the focus, whatever moved
+    /// it: a click elsewhere, Tab, the program's [`Lease::focus`], an entry
+    /// field's Enter or Escape, or the field hiding or turning disabled
+    /// while it has the focus. It fires once per loss, after the field has
+    /// settled its own state (an entry field has put its text back, or kept
+    /// its commit), so the action reads the text the field keeps. It does
+    /// not fire while the window only stops being the key window (the
+    /// focus stays), nor when the field unmounts with the focus (no focus
+    /// event reaches a gone node).
+    ///
+    /// The action runs inside the focus change, so it cannot move the focus
+    /// (a focus event's lease asks nothing): it is for reading and writing
+    /// state, such as committing what the field holds.
+    #[must_use]
+    pub fn on_blur<B: FieldAction>(self, on_blur: B) -> TextField<Src, OnChg, OnSub, B> {
+        TextField {
+            source: self.source,
+            style: self.style,
+            placeholder: self.placeholder,
+            width: self.width,
+            enabled: self.enabled,
+            reserve_glyphs: self.reserve_glyphs,
+            secure: self.secure,
+            max_bytes: self.max_bytes,
+            entry: self.entry,
+            bare: self.bare,
+            align: self.align,
+            on_change: self.on_change,
+            on_submit: self.on_submit,
+            on_blur,
         }
     }
 }
 
-impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
-    for TextField<Src, OnChg, OnSub>
+impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldAction> Widget
+    for TextField<Src, OnChg, OnSub, OnBlur>
 {
-    type Body = TextFieldBody<Src, OnChg, OnSub>;
+    type Body = TextFieldBody<Src, OnChg, OnSub, OnBlur>;
 
     fn spec(&self) -> MountSpec {
         // A password field takes text from the host's text system, so its
@@ -1140,10 +1242,16 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
         // Reserve chassis quads (from `Part::SUNKEN.chassis()`) + focus ring,
         // inner selection quad, inner glyph run, and inner caret quad so
         // focus/selection/typing transitions stay within reserve with
-        // over_reserve == 0 and chunk_moves == 0.
+        // over_reserve == 0 and chunk_moves == 0. A bare field draws no
+        // chassis and no ring. Its rows and segment stay the bay's, which
+        // are fixed at mount, so `bare` may change without a remount.
         let chassis = Part::SUNKEN.chassis();
-        let reserve = chassis
-            .with_extra_quads(Part::FIELD_RING.cap())
+        let outer = if self.bare.is_some() {
+            RecordReserve::NONE
+        } else {
+            chassis.with_extra_quads(Part::FIELD_RING.cap())
+        };
+        let reserve = outer
             .records(KindId::Quad, 1)
             .glyph_run(glyphs)
             .records(KindId::Quad, 1);
@@ -1165,6 +1273,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
             focused: false,
             taken: false,
             secure: false,
+            align: Align::Min,
             focus_press: None,
             first_click_hold: false,
             has_entry_snapshot: false,
@@ -1184,7 +1293,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
     }
 }
 
-type FieldMarker<Src, OnChg, OnSub> = PhantomData<fn() -> (Src, OnChg, OnSub)>;
+type FieldMarker<Src, OnChg, OnSub, OnBlur> = PhantomData<fn() -> (Src, OnChg, OnSub, OnBlur)>;
 
 /// Per-body cache of `(stop_px, byte_offset)` pairs keyed by
 /// `(Arc<ShapedText>, scale.to_bits())` via [`Arc::ptr_eq`], reusing `Vec`
@@ -1489,6 +1598,9 @@ struct AnswerGeometry {
     inner: [f32; 4],
     /// The text band's top and bottom.
     band: [f32; 2],
+    /// How far right of the inner box's left edge the text starts
+    /// ([`align_shift`]).
+    shift: f32,
     /// The scroll drawn onto the inner row.
     scroll: f32,
     /// Device pixels per point.
@@ -1516,7 +1628,8 @@ fn answer_geometry(
     let [left, top, right, bottom] = geo.inner;
     let [band_top, band_bottom] = geo.band;
     let band_h = (band_bottom - band_top).max(0.0);
-    let x_of = |byte: usize| left + stops.stop_px_for_byte(byte) / geo.scale - geo.scroll;
+    let x_of =
+        |byte: usize| left + geo.shift + stops.stop_px_for_byte(byte) / geo.scale - geo.scroll;
     let [caret_x, caret_w] = geo.caret;
     let caret = Rect::from_xywh(caret_x, band_top, caret_w, band_h);
     let range = value.selection().range();
@@ -1573,7 +1686,7 @@ fn answer_geometry(
 /// [`TextField`]'s body: transient pointer/focus state and cached caret stops
 /// (`0` steady allocations; cross-lane layout and scroll values live in
 /// [`FieldState`]).
-pub struct TextFieldBody<Src, OnChg = (), OnSub = ()> {
+pub struct TextFieldBody<Src, OnChg = (), OnSub = (), OnBlur = ()> {
     over: bool,
     dragging: bool,
     focused: bool,
@@ -1581,6 +1694,8 @@ pub struct TextFieldBody<Src, OnChg = (), OnSub = ()> {
     taken: bool,
     /// The props' [`TextField::secure`], as the handler in progress read it.
     secure: bool,
+    /// The props' [`TextField::align`], as the handler in progress read it.
+    align: Align,
     /// The stamp of the pointer press that gave the focus in entry mode: that
     /// press's own primary `Down` (same stamp) keeps the select-all instead of
     /// placing the caret. A right click's focus never matches a later left
@@ -1619,10 +1734,10 @@ pub struct TextFieldBody<Src, OnChg = (), OnSub = ()> {
     /// [`FieldState`], released on unmount or rebind (`0` bytes in release).
     #[cfg(debug_assertions)]
     mount_guard: Option<MountGuard>,
-    marker: FieldMarker<Src, OnChg, OnSub>,
+    marker: FieldMarker<Src, OnChg, OnSub, OnBlur>,
 }
 
-impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
+impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
     /// Whether this field currently has keyboard focus.
     #[must_use]
     pub const fn is_focused(&self) -> bool {
@@ -1637,6 +1752,28 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         } else {
             State::Idle
         }
+    }
+
+    /// Paint the bay and, while `focused`, its ring; the insets the text
+    /// sits in. A bare field draws neither (its holder draws them) and
+    /// pads by its own insets.
+    fn paint_bay(
+        &self,
+        field: &Themed<TextField<Src, OnChg, OnSub, OnBlur>>,
+        rd: &Rd<'_, lane::Paint>,
+        cx: &mut PaintCx<'_>,
+        focused: bool,
+    ) -> EdgeInsets {
+        if let Some(insets) = field.bare {
+            return insets;
+        }
+        let (look, size) = (field.look, cx.size());
+        let recipe = look.recipe(rd, Part::SUNKEN, Finish::Neutral);
+        let state = self.visual_state(field.enabled);
+        let ring = focused.then(|| look.recipe(rd, Part::FIELD_RING, Finish::Neutral));
+        let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]).ring(ring);
+        let _ink = paint_part(cx, look, part);
+        recipe.layout.insets
     }
 
     /// Apply `edit` to `source`, marking `FieldState::value` only if the buffer
@@ -1871,7 +2008,8 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         };
         let cur_caret_x = self.stops_cache.stop_px_for_byte(sel.head) / scale;
         let eff_scroll = keep_caret_visible(old_scroll, cur_caret_x, text_w, inner_w);
-        let local_x = (at_x - clip_x0 + eff_scroll).max(0.0);
+        let shift = align_shift(self.align, inner_w, text_w, scale);
+        let local_x = (at_x - clip_x0 - shift + eff_scroll).max(0.0);
         let byte = self.stops_cache.byte_for_stop_px(local_x * scale);
         let (anchor, head) = if extend {
             (sel.anchor, byte)
@@ -2292,6 +2430,37 @@ fn inner_clip_rect(size: Size, insets: EdgeInsets, scale: f32) -> [f32; 4] {
     [left, top, right, bottom]
 }
 
+/// The text's line in the inner box `top`..`bottom`: its middle, and the
+/// top and bottom of the band a caret and a selection fill, on device
+/// pixels at `scale`. A line taller than the box (or none, `line_h` 0)
+/// fills the box.
+fn text_band(top: f32, bottom: f32, line_h: f32, scale: f32) -> (f32, f32, f32) {
+    let inner_h = (bottom - top).max(0.0);
+    let center_y = top + 0.5 * inner_h;
+    let band_h = if line_h > 0.0 {
+        line_h.min(inner_h)
+    } else {
+        inner_h
+    };
+    let band_top = snap(center_y - 0.5 * band_h, scale).max(top);
+    let band_bottom = snap(band_top + band_h, scale).min(bottom);
+    (center_y, band_top, band_bottom)
+}
+
+/// How far right of its inner box's left edge a field draws a text `text_w`
+/// points wide that `align` places in a box `inner_w` wide
+/// ([`TextField::align`]): whole device pixels at `scale`, rounded as
+/// `PaintCx::text_str` rounds a text anchored at `align`'s point of the box,
+/// so the field's text lands where a label's would. `0` for a text as wide
+/// as the box or wider, which scrolls instead, and for [`Align::Min`].
+fn align_shift(align: Align, inner_w: f32, text_w: f32, scale: f32) -> f32 {
+    let room = inner_w - text_w;
+    if align == Align::Min || room.is_nan() || room <= 0.0 || scale.is_nan() || scale <= 0.0 {
+        return 0.0;
+    }
+    (align.to_factor() * room * scale + 0.5).floor().max(0.0) / scale
+}
+
 /// Canonicalize a scroll offset: finite, `>= 0.0`, and `-0.0` normalized to `+0.0`.
 #[inline]
 const fn canonical_scroll(x: f32) -> f32 {
@@ -2334,11 +2503,11 @@ fn resolve_command_edit(
         .and_then(Edit::from_command)
 }
 
-impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
-    for TextFieldBody<Src, OnChg, OnSub>
+impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldAction> Body
+    for TextFieldBody<Src, OnChg, OnSub, OnBlur>
 {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let field = rd.widget::<TextField<Src, OnChg, OnSub>>();
+        let field = rd.widget::<TextField<Src, OnChg, OnSub, OnBlur>>();
         assert!(
             cx.text_style(field.style).is_none_or(|s| {
                 s.shape.max_lines == 1 && s.shape.overflow != TextOverflow::Ellipsis
@@ -2346,8 +2515,15 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
             "TextField requires a single-line StyleId that is never cut \
              (`TextStyle::default().max_lines(1).overflow(TextOverflow::Visible)`)"
         );
-        let layout = field.look.layout(rd, Part::SUNKEN);
-        let insets = layout.insets;
+        // A bare field has its own insets and no minimum, and reads no part.
+        let (insets, min) = match field.bare {
+            Some(insets) => (insets, Size::ZERO),
+            None => {
+                let layout = field.look.layout(rd, Part::SUNKEN);
+                let min_h = layout.min.height.max(MIN_FIELD_HEIGHT);
+                (layout.insets, Size::new(layout.min.width, min_h))
+            }
+        };
         // Size boundary: measure only the style's empty single-line box —
         // never read `FieldState::value` so typing/editing cannot resize the
         // field or trigger parent relayout.
@@ -2355,11 +2531,9 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         let preferred_w = field
             .width
             .unwrap_or(DEFAULT_FIELD_WIDTH)
-            .max(layout.min.width)
+            .max(min.width)
             .max(insets.left + insets.right);
-        let preferred_h = (line.size.height + insets.top + insets.bottom)
-            .max(layout.min.height)
-            .max(MIN_FIELD_HEIGHT);
+        let preferred_h = (line.size.height + insets.top + insets.bottom).max(min.height);
         let size = cx
             .constraints()
             .constrain(Size::new(preferred_w, preferred_h));
@@ -2372,7 +2546,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
     }
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
-        let field = rd.widget::<TextField<Src, OnChg, OnSub>>();
+        let field = rd.widget::<TextField<Src, OnChg, OnSub, OnBlur>>();
         #[cfg(debug_assertions)]
         {
             let key = std::ptr::from_ref(field.source.read(rd)) as usize;
@@ -2394,9 +2568,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        let field = rd.widget::<TextField<Src, OnChg, OnSub>>();
+        let field = rd.widget::<TextField<Src, OnChg, OnSub, OnBlur>>();
         let look = field.look;
-        let recipe = look.recipe(rd, Part::SUNKEN, Finish::Neutral);
         let value = field.source.read(rd).read(rd);
 
         if !field.enabled && !cx.is_recheck() {
@@ -2406,13 +2579,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
 
         let size = cx.size();
         let scale = cx.scale();
-        let state = self.visual_state(field.enabled);
         let focused = self.focused && field.enabled;
-        let ring = focused.then(|| look.recipe(rd, Part::FIELD_RING, Finish::Neutral));
-        let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]).ring(ring);
-        let _ink = paint_part(cx, look, part);
-
-        let insets = recipe.layout.insets;
+        let insets = self.paint_bay(field, rd, cx, focused);
         let [left, top, right, bottom] = inner_clip_rect(size, insets, scale);
         let inner_w = (right - left).max(0.0);
         let inner_h = (bottom - top).max(0.0);
@@ -2441,21 +2609,18 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
             field.source.set_shown_scroll(cx, eff_scroll_x);
         }
 
-        let center_y = top + 0.5 * inner_h;
-        let band_h = if line_h > 0.0 {
-            line_h.min(inner_h)
-        } else {
-            inner_h
-        };
-        let band_top = snap(center_y - 0.5 * band_h, scale).max(top);
-        let band_bottom = snap(band_top + band_h, scale).min(bottom);
+        // A text narrower than the box sits where `align` puts it (it does
+        // not scroll then: `eff_scroll_x` is 0).
+        let shift = align_shift(field.align, inner_w, text_w, scale);
+        let (center_y, band_top, band_bottom) = text_band(top, bottom, line_h, scale);
 
         let sel_rect = if focused && !selection.is_caret() && !text.is_empty() {
             let range = selection.range();
             let sx0 = self.stops_cache.stop_px_for_byte(range.start) / scale;
             let sx1 = self.stops_cache.stop_px_for_byte(range.end) / scale;
             let (lo, hi) = if sx0 <= sx1 { (sx0, sx1) } else { (sx1, sx0) };
-            (hi > lo).then_some([left + lo, band_top, left + hi, band_bottom])
+            let x0 = left + shift;
+            (hi > lo).then_some([x0 + lo, band_top, x0 + hi, band_bottom])
         } else {
             None
         };
@@ -2464,7 +2629,9 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         let scroll_px = (eff_scroll_x * scale).round();
         let inner_w_px = (inner_w * scale).round();
         let max_caret_px = (scroll_px + inner_w_px - caret_w_px).max(scroll_px);
-        let caret_left_px = caret_dev.round().clamp(scroll_px, max_caret_px);
+        let caret_left_px = (caret_dev + shift * scale)
+            .round()
+            .clamp(scroll_px, max_caret_px);
         let caret_rect = focused.then(|| {
             [
                 left + caret_left_px / scale,
@@ -2480,6 +2647,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
             let geometry = AnswerGeometry {
                 inner: [left, top, right, bottom],
                 band: [band_top, band_bottom],
+                shift,
                 scroll: eff_scroll_x,
                 scale,
                 caret: [
@@ -2507,7 +2675,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                     Token::MutedDim
                 };
                 cx.text_str(
-                    [left, center_y],
+                    [left + shift, center_y],
                     drawn,
                     field.style,
                     Align2::LEFT_CENTER,
@@ -2516,11 +2684,13 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
             } else if let Some(ref placeholder) = field.placeholder
                 && !placeholder.is_empty()
             {
+                // Anchored by the alignment, as a label is: it has no stops.
+                let x = left + field.align.to_factor() * inner_w;
                 cx.text_str(
-                    [left, center_y],
+                    [x, center_y],
                     placeholder.as_str(),
                     field.style,
-                    Align2::LEFT_CENTER,
+                    Align2::new(field.align, Align::Center),
                     look.paint(Token::MutedDim),
                 );
             }
@@ -2531,11 +2701,13 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
     }
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
-        let field = rd.widget::<TextField<Src, OnChg, OnSub>>();
+        let field = rd.widget::<TextField<Src, OnChg, OnSub, OnBlur>>();
         let state = field.source.read(rd);
         let placement = *rd.local(&state.placement);
         let shown_scroll = *rd.local(&state.shown_scroll_x);
-        let insets = field.look.layout(rd, Part::SUNKEN).insets;
+        let insets = field
+            .bare
+            .unwrap_or_else(|| field.look.layout(rd, Part::SUNKEN).insets);
         let Some(inner_row) = cx.row(0) else {
             return;
         };
@@ -2550,7 +2722,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         reason = "one match arm per event kind, each a short dispatch to a helper"
     )]
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        let Some(field) = cx.widget::<TextField<Src, OnChg, OnSub>>() else {
+        let Some(field) = cx.widget::<TextField<Src, OnChg, OnSub, OnBlur>>() else {
             return Handled::No;
         };
         let (source, style, enabled, entry, on_change, on_submit, look, max_bytes) = (
@@ -2563,9 +2735,11 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
             field.look,
             field.max_bytes,
         );
+        let (bare, on_blur) = (field.bare, field.on_blur);
         self.secure = field.secure;
+        self.align = field.align;
         let size = cx.size();
-        let insets = bay_insets(cx.lease(), look);
+        let insets = bare.unwrap_or_else(|| bay_insets(cx.lease(), look));
 
         let before_state = self.visual_state(enabled);
         let before_focused = self.focused && enabled;
@@ -2630,6 +2804,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 }
                 self.entry_committed = false;
                 self.typing.settled(cx);
+                // Last, so the app reads the text the field keeps.
+                on_blur.fire(cx.lease());
                 Handled::No
             }
             Event::Cancel => {
@@ -2743,7 +2919,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
 
         let after_state = self.visual_state(enabled);
         let after_focused = self.focused && enabled;
-        if after_state != before_state || after_focused != before_focused {
+        // A bare field draws no bay, so a hover changes none of its pixels.
+        if (bare.is_none() && after_state != before_state) || after_focused != before_focused {
             let node = cx.node();
             cx.lease().dirty(node, PAINT_LANE);
         }
@@ -2751,7 +2928,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
     }
 
     fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
-        let field = cx.widget::<TextField<Src, OnChg, OnSub>>()?;
+        let field = cx.widget::<TextField<Src, OnChg, OnSub, OnBlur>>()?;
         field.enabled.then_some(CursorIcon::Text)
     }
 
@@ -2765,7 +2942,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
     /// ([`NodeFlags::TEXT_INPUT`] is a password field's), so it answers
     /// nothing.
     fn text_input(&self, cx: &TextInputCx<'_>) -> Option<ImeSnapshotLocal> {
-        let field = cx.widget::<TextField<Src, OnChg, OnSub>>()?;
+        let field = cx.widget::<TextField<Src, OnChg, OnSub, OnBlur>>()?;
         if !field.secure {
             return None;
         }
