@@ -3,8 +3,8 @@ use std::ops::Range;
 use kui_types::{EditDirection, EditUnit, MarkedClause, TextCommand, Utf16Range};
 
 use super::{
-    Applied, CaretMap, Composition, Edit, EditBehavior, EditBuffer, PlainLine, Selection,
-    grapheme_starts, is_grapheme_boundary,
+    Applied, CaretMap, Change, Composition, Edit, EditBehavior, EditBuffer, PlainLine, Selection,
+    Utf16Change, grapheme_starts, is_grapheme_boundary,
 };
 
 use EditDirection::{Backward, Forward, Left, Right};
@@ -1366,6 +1366,42 @@ fn check_applied(
         applied.composition, edge,
         "{context}: {edit:?} on {before:?}"
     );
+    check_change(before, after, applied, context);
+}
+
+/// The change an edit reports: present exactly when the text changed, and
+/// then the splice that turns the text before into the text after, in
+/// bytes and in UTF-16 units counted by brute force.
+fn check_change(before: &EditBuffer, after: &EditBuffer, applied: Applied, context: &str) {
+    let (old, new) = (before.text(), after.text());
+    let Some(change) = applied.change else {
+        assert_eq!(old, new, "{context}: no change reported");
+        return;
+    };
+    let at = change.at as usize;
+    let (removed, inserted) = (change.removed as usize, change.inserted as usize);
+    assert_ne!(old, new, "{context}: {change:?} on an unchanged text");
+    assert_eq!(
+        old.len() - removed + inserted,
+        new.len(),
+        "{context}: {change:?}"
+    );
+    assert_eq!(old[..at], new[..at], "{context}: {change:?}");
+    assert_eq!(
+        old[at + removed..],
+        new[at + inserted..],
+        "{context}: {change:?}"
+    );
+    let units = |text: &str| text.encode_utf16().count() as u32;
+    assert_eq!(
+        change.utf16,
+        Utf16Change {
+            at: units(&old[..at]),
+            removed: units(&old[at..at + removed]),
+            inserted: units(&new[at..at + inserted]),
+        },
+        "{context}: {change:?}"
+    );
 }
 
 /// What an edit did, against the buffer before it: an insert or a marked
@@ -1575,4 +1611,69 @@ fn grapheme_starts_are_the_buffers_boundaries() {
             );
         }
     }
+}
+
+/// Each edit's change: the splice it made, in bytes and UTF-16 units, or
+/// nothing for an edit that changed no text. A single line's folded break
+/// counts as the space it became; an astral emoji is two units; a joined
+/// family deleted as one grapheme is all its bytes.
+#[test]
+fn each_edit_reports_its_change() {
+    let change = |at, removed, inserted, utf16: [u32; 3]| {
+        Some(Change {
+            at,
+            removed,
+            inserted,
+            utf16: Utf16Change {
+                at: utf16[0],
+                removed: utf16[1],
+                inserted: utf16[2],
+            },
+        })
+    };
+    let mut buffer = EditBuffer::with_text("\u{1F600}ab", true);
+    let pasted = apply(&mut buffer, insert("x\r\ny"));
+    assert_eq!(buffer.text(), "\u{1F600}abx y");
+    assert_eq!(
+        pasted.change,
+        change(6, 0, 3, [4, 0, 3]),
+        "the folded break"
+    );
+    let _ = apply(&mut buffer, Edit::SetSelection { anchor: 0, head: 4 });
+    let typed = apply(&mut buffer, insert("\u{1F44D}\u{1F3FD}"));
+    assert_eq!(typed.change, change(0, 4, 8, [0, 2, 4]), "over the emoji");
+    for still in [
+        Edit::Unmark,
+        moved(Left, Grapheme, false),
+        Edit::SetSelection { anchor: 1, head: 1 },
+        Edit::SelectAll,
+    ] {
+        assert_eq!(apply(&mut buffer, still).change, None, "{still:?}");
+    }
+
+    let mut buffer = EditBuffer::with_text(&format!("a{FAMILY}"), true);
+    let deleted = apply(
+        &mut buffer,
+        Edit::Delete {
+            dir: Backward,
+            unit: Grapheme,
+        },
+    );
+    assert_eq!(
+        deleted.change,
+        change(1, 18, 0, [1, 8, 0]),
+        "a joined family"
+    );
+    let marked = apply(&mut buffer, marked("\u{304B}", 1));
+    assert_eq!(
+        marked.change,
+        change(1, 0, 3, [1, 0, 1]),
+        "a composition's step"
+    );
+    let same = apply(&mut buffer, Edit::SetText("a\u{304B}"));
+    assert_eq!(same.change, None, "the same text");
+    let set = apply(&mut buffer, Edit::SetText(""));
+    assert_eq!(set.change, change(0, 4, 0, [0, 2, 0]));
+    let unchanged = apply(&mut buffer, insert(""));
+    assert_eq!(unchanged.change, None, "nothing over nothing");
 }

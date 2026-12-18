@@ -25,6 +25,10 @@
 //! The text engine's shaped run answers those. For one left-to-right line,
 //! [`PlainLine`] does. **Where platforms differ**, an [`EditBehavior`]
 //! says which way the buffer goes.
+//!
+//! **Undo.** Each edit makes at most one splice and says which
+//! ([`Applied::change`]). [`EditBuffer::apply_recorded`] also keeps it in a
+//! [`TextHistory`], which can undo and redo it.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -33,6 +37,9 @@ use kui_types::{EditDirection, EditUnit, MarkedClause, TextCommand, Utf16Range};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use crate::separators::is_unsplit_paragraph_separator;
+
+mod history;
+pub use history::{HistoryLimits, Recording, TextHistory, Top, Tops, UndoKind};
 
 #[cfg(test)]
 mod tests;
@@ -174,6 +181,37 @@ pub struct Applied {
     pub marked: bool,
     /// Where the edit left a composition, for an undo step that groups it.
     pub composition: Composition,
+    /// The text the edit replaced, and with what; `None` when the text did
+    /// not change (`text` is false).
+    pub change: Option<Change>,
+}
+
+/// One splice of an edit, in bytes and in UTF-16 units.
+///
+/// `removed` bytes at byte `at` of the text before it, `inserted` bytes
+/// there now. The span holds the whole splice, not its least difference: a
+/// select-all paste over a text that shares its start replaces all of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Change {
+    /// Where the splice starts, in bytes.
+    pub at: u32,
+    /// How many bytes it removed.
+    pub removed: u32,
+    /// How many bytes it inserted.
+    pub inserted: u32,
+    /// The same in UTF-16 units, for the host's text system.
+    pub utf16: Utf16Change,
+}
+
+/// A [`Change`] in UTF-16 units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Utf16Change {
+    /// Where the splice starts.
+    pub at: u32,
+    /// How many units it removed.
+    pub removed: u32,
+    /// How many units it inserted.
+    pub inserted: u32,
 }
 
 /// A composition's edge, as an edit crossed it.
@@ -305,6 +343,17 @@ struct Mark {
     utf16: usize,
 }
 
+/// What sees each splice before its bytes move: nothing for a plain
+/// [`EditBuffer::apply`], the history for a recording one.
+trait Splices {
+    /// `range` of `text` is about to become `with`.
+    fn splice(&mut self, text: &str, range: Range<usize>, with: &str);
+}
+
+impl Splices for () {
+    fn splice(&mut self, _: &str, _: Range<usize>, _: &str) {}
+}
+
 /// One text field's text, selection and marked text.
 #[derive(Debug, Clone, Default)]
 pub struct EditBuffer {
@@ -431,17 +480,47 @@ impl EditBuffer {
 
     /// Apply `edit`, with `map` for what the string alone cannot say.
     pub fn apply(&mut self, edit: Edit<'_>, map: &(impl CaretMap + ?Sized)) -> Applied {
+        self.apply_to(edit, map, &mut ())
+    }
+
+    /// [`Self::apply`], keeping the change in `into`'s history as an
+    /// `into.kind` edit, for its undo. The history copies the bytes the
+    /// splice removes as it makes it; a composition is kept as one change,
+    /// at its end. An edit that changes no text records nothing, and one
+    /// that moves only the caret or the selection closes the history's open
+    /// group.
+    pub fn apply_recorded(
+        &mut self,
+        edit: Edit<'_>,
+        map: &(impl CaretMap + ?Sized),
+        into: Recording<'_>,
+    ) -> Applied {
+        let Recording {
+            history,
+            kind,
+            newest,
+        } = into;
+        history.recorded(self, edit, map, kind, newest)
+    }
+
+    /// [`Self::apply`], telling `sink` of the splice.
+    fn apply_to(
+        &mut self,
+        edit: Edit<'_>,
+        map: &(impl CaretMap + ?Sized),
+        sink: &mut impl Splices,
+    ) -> Applied {
         let before = self.selection;
         let mut applied = match edit {
-            Edit::Insert { text, replace } => self.insert(text, replace),
+            Edit::Insert { text, replace } => self.insert(text, replace, sink),
             Edit::SetMarked {
                 text,
                 selected,
                 clauses,
                 replace,
-            } => self.set_marked(text, selected, clauses, replace),
+            } => self.set_marked(text, selected, clauses, replace, sink),
             Edit::Unmark => self.unmark(),
-            Edit::Delete { dir, unit } => self.delete(dir, unit, map),
+            Edit::Delete { dir, unit } => self.delete(dir, unit, map, sink),
             Edit::Move { dir, unit, extend } => self.move_by(dir, unit, extend, map),
             Edit::SetSelection { anchor, head } => {
                 let applied = self.unmark();
@@ -456,19 +535,24 @@ impl EditBuffer {
                 };
                 applied
             }
-            Edit::SetText(text) => self.set_text(text),
+            Edit::SetText(text) => self.set_text(text, sink),
         };
         applied.selection = self.selection != before;
         self.refresh_marks();
         applied
     }
 
-    fn insert(&mut self, text: &str, replace: Option<Utf16Range>) -> Applied {
+    fn insert(
+        &mut self,
+        text: &str,
+        replace: Option<Utf16Range>,
+        sink: &mut impl Splices,
+    ) -> Applied {
         let text = self.normalized(text);
         let target = self.target(replace);
         let old = self.marked.take();
         self.clauses.clear();
-        let changed = self.splice(target.clone(), &text);
+        let change = self.splice(target.clone(), &text, sink);
         let caret = snap_forward(&self.text, target.start + text.len());
         self.selection = Selection::caret(caret);
         // Nothing in place of the whole marked text deletes it, as an
@@ -479,9 +563,10 @@ impl EditBuffer {
             Some(_) => Composition::Committed,
         };
         Applied {
-            text: changed,
+            text: change.is_some(),
             marked: composition != Composition::None,
             composition,
+            change,
             ..Applied::default()
         }
     }
@@ -492,6 +577,7 @@ impl EditBuffer {
         selected: Utf16Range,
         clauses: &[MarkedClause],
         replace: Option<Utf16Range>,
+        sink: &mut impl Splices,
     ) -> Applied {
         let text = self.normalized(text);
         let target = self.target(replace);
@@ -500,7 +586,7 @@ impl EditBuffer {
         // Whether the edit replaces the whole old composition, or leaves
         // some of it behind as committed text.
         let covered = old.as_ref().is_some_and(|old| covers(&target, old));
-        let changed = self.splice(target.clone(), &text);
+        let change = self.splice(target.clone(), &text, sink);
         let start = target.start;
         let units = utf16_len(&text);
         let clamp = |clause: &MarkedClause| MarkedClause {
@@ -544,9 +630,10 @@ impl EditBuffer {
             }
         };
         Applied {
-            text: changed,
+            text: change.is_some(),
             marked: self.marked != old || clauses_changed,
             composition,
+            change,
             ..Applied::default()
         }
     }
@@ -571,6 +658,7 @@ impl EditBuffer {
         dir: EditDirection,
         unit: EditUnit,
         map: &(impl CaretMap + ?Sized),
+        sink: &mut impl Splices,
     ) -> Applied {
         let mut applied = self.unmark();
         let range = if self.selection.is_caret() {
@@ -584,7 +672,8 @@ impl EditBuffer {
         if range.is_empty() {
             return applied;
         }
-        applied.text = self.splice(range.clone(), "");
+        applied.change = self.splice(range.clone(), "", sink);
+        applied.text = applied.change.is_some();
         self.selection = Selection::caret(snap_forward(&self.text, range.start));
         applied
     }
@@ -645,10 +734,11 @@ impl EditBuffer {
         applied
     }
 
-    fn set_text(&mut self, text: &str) -> Applied {
+    fn set_text(&mut self, text: &str, sink: &mut impl Splices) -> Applied {
         let mut applied = self.unmark();
         let text = self.normalized(text);
-        applied.text = self.splice(0..self.text.len(), &text);
+        applied.change = self.splice(0..self.text.len(), &text, sink);
+        applied.text = applied.change.is_some();
         self.selection = self.snapped(self.selection.anchor, self.selection.head);
         applied
     }
@@ -798,11 +888,18 @@ impl EditBuffer {
     }
 
     /// Replace `range` with `with`, keeping the UTF-16 length and the
-    /// bookmarks right. Whether the text changed.
-    fn splice(&mut self, range: Range<usize>, with: &str) -> bool {
+    /// bookmarks right, and telling `sink` first. The change, when the
+    /// text changed.
+    fn splice(
+        &mut self,
+        range: Range<usize>,
+        with: &str,
+        sink: &mut impl Splices,
+    ) -> Option<Change> {
         if range.is_empty() && with.is_empty() {
-            return false;
+            return None;
         }
+        sink.splice(&self.text, range.clone(), with);
         let start = Mark {
             byte: range.start,
             utf16: self.utf16_at(range.start),
@@ -810,6 +907,16 @@ impl EditBuffer {
         let removed = utf16_len(&self.text[range.clone()]);
         let added = utf16_len(with);
         let changed = self.text[range.clone()] != *with;
+        let change = changed.then(|| Change {
+            at: to_u32(range.start),
+            removed: to_u32(range.len()),
+            inserted: to_u32(with.len()),
+            utf16: Utf16Change {
+                at: to_u32(start.utf16),
+                removed: to_u32(removed),
+                inserted: to_u32(added),
+            },
+        });
         self.text.replace_range(range.clone(), with);
         self.utf16_len = self.utf16_len - removed + added;
         for mark in &mut self.marks {
@@ -820,7 +927,7 @@ impl EditBuffer {
                 *mark = start;
             }
         }
-        changed
+        change
     }
 
     /// Re-aim the bookmarks at the anchor, the head and the marked ends.
