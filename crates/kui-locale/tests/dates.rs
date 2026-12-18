@@ -6,8 +6,9 @@
 use kui_locale::samples::{Civil, DATES, RELATIVE_DAYS, RELATIVE_NAMED};
 use kui_locale::testing::{FIXTURE_IDS, fixture, format_pattern};
 use kui_locale::{
-    CivilDate, CivilDateTime, DATE_TEXT_MAX, DateForm, Fallbacks, Locale, RawFacts, Weekday, date,
-    date_figure, relative_day,
+    CivilDate, CivilDateTime, DATE_PARTS_MAX, DATE_TEXT_MAX, DateForm, DateNameKind, DatePart,
+    DateParts, Fallbacks, Locale, MAX_YEAR, RawFacts, Weekday, date, date_figure, date_parts,
+    relative_day,
 };
 
 fn at(c: Civil) -> CivilDateTime {
@@ -88,6 +89,189 @@ fn goldens_match() {
     // bidi mark sits between the numbers: ar_EG's and ar_SA's dates
     // (U+200F).
     assert!(figures > fixtures * 13 * 2, "{figures}");
+}
+
+/// `parts` written one after the other: each number in their digits, each
+/// name read from `loc`.
+fn written(parts: DateParts<'_>, loc: &Locale) -> String {
+    let digits = parts.digits();
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            DatePart::Number { value, min_digits } => {
+                let ascii = format!("{value:0width$}", width = usize::from(min_digits));
+                out.extend(ascii.bytes().map(|code| digits.char(code)));
+            }
+            DatePart::Name { list, index } => {
+                let name = loc.date_name(list, index);
+                assert!(!name.is_empty(), "{list:?} {index}");
+                out.push_str(name);
+            }
+            DatePart::Literal(text) => out.push_str(text),
+        }
+    }
+    out
+}
+
+/// A form's parts, written one after the other, are [`date`]'s text: every
+/// fixture, form and sample date, and years whose text is longer or takes
+/// another pattern (five and six digits, 1 BC, 44 BC); and as many as the
+/// parts say they are.
+#[test]
+fn parts_write_what_date_writes() {
+    let years = [1, 9, 99, 999, 10_000, 99_999, MAX_YEAR, 0, -43];
+    let mut checked = 0;
+    for id in FIXTURE_IDS {
+        let locale = locale(id);
+        let samples = (DATES.iter().map(|&sample| at(sample)))
+            .chain(years.map(|year| CivilDateTime::new(day(year, 7, 4), 21, 5, 9, 0).unwrap()));
+        for at in samples {
+            for form in DateForm::ALL {
+                let parts = date_parts(at, form, &locale);
+                let len = parts.len();
+                assert!(len <= DATE_PARTS_MAX);
+                assert_eq!(parts.clone().count(), len, "{id}: {form:?} {at:?}");
+                assert_eq!(
+                    written(parts, &locale),
+                    date(at, form, &locale).as_str(),
+                    "{id}: {form:?} {at:?}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, FIXTURE_IDS.len() * (13 + 9) * 12);
+    // A year of twelve `y`s writes ten digits, as `date` does.
+    let wide = Locale::from_raw(&with_pattern(fixture("en_US").raw, "tpl.y", "yyyyyyyyyyyy")).0;
+    let at = CivilDateTime::new(day(2026, 7, 4), 0, 0, 0, 0).unwrap();
+    let parts: Vec<_> = date_parts(at, DateForm::Year, &wide).collect();
+    assert_eq!(
+        parts,
+        [DatePart::Number {
+            value: 2026,
+            min_digits: 10
+        }]
+    );
+    assert_eq!(date(at, DateForm::Year, &wide).as_str(), "0000002026");
+}
+
+/// A form that fell back to ISO 8601 gives ISO's parts, in ASCII digits:
+/// a date, a time, a time with seconds, a date and time.
+#[test]
+fn parts_of_a_form_with_no_pattern_are_iso() {
+    let mut raw = fixture("ar_EG").raw;
+    for key in [
+        "tpl.MMMd",
+        "date.medium",
+        "time.short",
+        "time.medium",
+        "datetime.medium",
+    ] {
+        raw = with_pattern(raw, key, "QQQQ");
+    }
+    let (locale, fallbacks) = Locale::from_raw(&raw);
+    assert!(fallbacks.contains(Fallbacks::date(DateForm::MonthDay)));
+    let iso = [
+        (DateForm::MonthDay, "2026-03-14", "-0043-03-14"),
+        (DateForm::Time, "09:05", "09:05"),
+        (DateForm::TimeSeconds, "09:05:07", "09:05:07"),
+        (DateForm::DateTime, "2026-03-14 09:05", "-0043-03-14 09:05"),
+    ];
+    for (form, now, bc) in iso {
+        for (year, want) in [(2026, now), (-43, bc)] {
+            let at = CivilDateTime::new(day(year, 3, 14), 9, 5, 7, 0).unwrap();
+            let parts = date_parts(at, form, &locale);
+            assert!(parts.digits().is_latin());
+            let text = written(parts, &locale);
+            assert_eq!(text, date(at, form, &locale).as_str());
+            assert_eq!(text, want, "{form:?}");
+        }
+    }
+}
+
+/// A year whose text no longer fits its form's (a pattern that fills
+/// [`DATE_TEXT_MAX`] with a four-digit year) gives the medium date's
+/// parts, as [`date`] writes it, and ISO 8601's when the medium date does
+/// not fit either; a date and time that does not fit goes to ISO 8601
+/// at once, never to the medium date.
+#[test]
+fn parts_take_the_fallback_a_long_year_takes() {
+    let filled = format!("'{}' y", "x".repeat(DATE_TEXT_MAX - 5));
+    let base = with_pattern(fixture("de_DE").raw, "datetime.medium", &filled);
+    let own = with_pattern(base, "tpl.MMMd", &filled);
+    let neither = with_pattern(own.clone(), "date.medium", &filled);
+    for (raw, month_day) in [(own, '0'), (neither, '1')] {
+        let (locale, fallbacks) = Locale::from_raw(&raw);
+        assert!(fallbacks.is_empty(), "{fallbacks:?}");
+        for (form, long) in [(DateForm::MonthDay, month_day), (DateForm::DateTime, '1')] {
+            for (year, first) in [(2026, 'x'), (10_000, long)] {
+                let at = CivilDateTime::new(day(year, 7, 4), 9, 5, 0, 0).unwrap();
+                let text = written(date_parts(at, form, &locale), &locale);
+                assert_eq!(text, date(at, form, &locale).as_str());
+                assert_eq!(text.chars().next(), Some(first), "{form:?} {year}: {text}");
+            }
+        }
+    }
+}
+
+/// The chart's forms, piece by piece: en_US's month before the day, de_DE's
+/// after it, ja_JP's year and month as numbers, a weekday alone, a time's
+/// day period, an era short and long; each name list holds its count of
+/// names.
+#[test]
+fn parts_in_the_locales_order() {
+    let thursday = CivilDateTime::new(day(2026, 1, 15), 9, 5, 0, 0).unwrap();
+    let shape = |locale: &Locale, at, form| {
+        (date_parts(at, form, locale))
+            .map(|part| match part {
+                DatePart::Number { value, min_digits } => format!("{value}/{min_digits}"),
+                DatePart::Name { list, index } => {
+                    assert_eq!(locale.date_name(list, list.count()), "");
+                    assert!(
+                        (0..list.count()).all(|i| !locale.date_name(list, i).is_empty()),
+                        "{list:?}"
+                    );
+                    let kind = match list.kind() {
+                        DateNameKind::Month => "month",
+                        DateNameKind::Weekday => "weekday",
+                        DateNameKind::Era => "era",
+                        DateNameKind::DayPeriod => "period",
+                        _ => "other",
+                    };
+                    format!("{kind} {index} {}", locale.date_name(list, index))
+                }
+                DatePart::Literal(text) => format!("[{text}]"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let at = |id: &str, form| shape(&locale(id), thursday, form);
+    assert_eq!(
+        at("en_US", DateForm::MonthDay),
+        ["month 0 Jan", "[ ]", "15/1"]
+    );
+    assert_eq!(
+        at("de_DE", DateForm::MonthDay),
+        ["15/1", "[. ]", "month 0 Jan."]
+    );
+    assert_eq!(
+        at("ja_JP", DateForm::YearMonth),
+        ["2026/1", "[年]", "1/1", "[月]"]
+    );
+    assert_eq!(at("en_US", DateForm::WeekdayShort), ["weekday 4 Thu"]);
+    assert_eq!(
+        at("en_US", DateForm::Medium),
+        ["month 0 Jan", "[ ]", "15/1", "[, ]", "2026/1"]
+    );
+    assert_eq!(
+        at("en_US", DateForm::Time),
+        ["9/1", "[:]", "5/2", "[\u{202f}]", "period 0 AM"]
+    );
+    let bc = CivilDateTime::new(day(-43, 3, 15), 0, 0, 0, 0).unwrap();
+    for (pattern, era) in [("y G", "era 0 BC"), ("y GGGG", "era 0 Before Christ")] {
+        let raw = with_pattern(fixture("en_US").raw, "tpl.y", pattern);
+        let locale = Locale::from_raw(&raw).0;
+        assert_eq!(shape(&locale, bc, DateForm::Year), ["44/1", "[ ]", era]);
+    }
 }
 
 /// Test 26: a time is a figure, its day period an affix: en_US writes

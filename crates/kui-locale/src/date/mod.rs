@@ -8,6 +8,7 @@
 mod civil;
 mod forms;
 mod parse;
+mod parts;
 mod pattern;
 
 pub use civil::{CivilDate, CivilDateTime, MAX_YEAR, Weekday};
@@ -16,6 +17,7 @@ pub use parse::{
     DATE_TOKENS_MAX, DATE_WORD_MAX, DateError, DateOrder, DateParse, ParsedDate, detect_order,
     parse_date,
 };
+pub use parts::{DATE_PARTS_MAX, DateNameKind, DateNames, DatePart, DateParts, date_parts};
 
 use crate::facts::{Fallbacks, Locale, Span};
 use crate::figure::Figure;

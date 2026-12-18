@@ -105,7 +105,7 @@ impl fmt::Debug for DateText {
 
 /// The year of the era (1 BC is year 1) and the era: 0 before Christ, 1
 /// after.
-const fn year_of_era(year: i32) -> (u32, usize) {
+pub(super) const fn year_of_era(year: i32) -> (u32, usize) {
     if year > 0 {
         (year as u32, 1)
     } else {
@@ -125,11 +125,12 @@ pub(crate) const fn hour_in(cycle: Cycle, hour: u8) -> u8 {
     }
 }
 
-/// A number field's value and the fewest digits it is written with, or
-/// `None` for a field that is no number.
-fn number(op: Op, at: CivilDateTime) -> Option<(u32, u8)> {
+/// A number field's value and the fewest digits it is written with (1 to
+/// 10, as [`digits_of`] writes them), or `None` for a field that is no
+/// number.
+pub(super) fn number(op: Op, at: CivilDateTime) -> Option<(u32, u8)> {
     let date = at.date();
-    Some(match op {
+    let (value, fewest) = match op {
         Op::Year(2) => (year_of_era(date.year()).0 % 100, 2),
         Op::Year(digits) => (year_of_era(date.year()).0, digits),
         Op::Month(digits) => (u32::from(date.month()), digits),
@@ -143,7 +144,8 @@ fn number(op: Op, at: CivilDateTime) -> Option<(u32, u8)> {
             digits,
         ),
         _ => return None,
-    })
+    };
+    Some((value, fewest.clamp(1, 10)))
 }
 
 /// The digits of `value`, at least `fewest` of them, as ASCII codes in
