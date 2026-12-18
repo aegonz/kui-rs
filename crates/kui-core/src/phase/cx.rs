@@ -2052,8 +2052,9 @@ const SERIES_BOUNDS: [f32; 4] = [-1e30, -1e30, 1e30, 1e30];
 /// Scroll or a Clip) cuts it to at most that. A wider box under no such
 /// ancestor is not cut, since the window root does not clip, and its
 /// columns past the first 16,384 are not drawn: when its left edge is far
-/// off the target, its visible part gets no chunks. Counting only the
-/// visible width is the shader piece's job.
+/// off the target, its visible part gets no chunks. The drawing thread
+/// will count the chunks from the plot's resolved box, visible width and
+/// an ancestor's scale included (F-1125, [`PaintCx::series_line`]).
 const SERIES_MAX_PX: f32 = 16_384.0;
 
 impl PaintCx<'_> {
@@ -2466,6 +2467,19 @@ impl PaintCx<'_> {
     /// plot's box, re-recorded only when the box, the scale or the style
     /// changes, never when the data does.
     ///
+    /// Not yet right under a scaling ancestor; the fix (F-1125) moves the
+    /// record count to the drawing thread before charts are complete.
+    /// Until then the record count and the line's width follow the box at
+    /// the window's scale, not an ancestor's: an ancestor row that scales
+    /// the plot (a zoom container) moves and stretches its points, but its
+    /// line keeps its unscaled width, and its records cover the box's
+    /// first `16 * ceil((w + 1) / 16)` device columns, `w` the box's width
+    /// at the window's scale. Scaled up by `s`, the series stops short of
+    /// the box's right edge, by about `(s - 1) * w` columns, once `s * w`
+    /// passes that count: from `s` = 1.04 for a 400-column box, and below
+    /// 1 + 16 / `w` for any box. Scaled down, the extra records draw
+    /// nothing.
+    ///
     /// # Panics
     ///
     /// In a debug build, when the node has no row `plot.row`, or when the
@@ -2492,7 +2506,8 @@ impl PaintCx<'_> {
 
     /// Draw the node's series range `slot` as an area: filled between its
     /// points and `area`'s baseline, with its line on top when it has one,
-    /// in one record and one blend. Otherwise as [`Self::series_line`].
+    /// in one record and one blend. Otherwise as [`Self::series_line`],
+    /// its limits under a scaling ancestor too.
     ///
     /// # Panics
     ///
