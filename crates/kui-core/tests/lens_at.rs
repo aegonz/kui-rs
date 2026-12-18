@@ -27,17 +27,20 @@ use kui_core::phase::{
 use kui_records::FrameDelta;
 
 kui_core::state! {
-    /// A desk: three toggles, a few rows, and a count.
+    /// Three toggles, a few rows, and a count.
     pub struct Desk {
         /// Each toggle's chosen index.
         #[cells(index_at)]
         pub index: [Local<u8>; 3],
-        #[cells(rows_at)]
+        #[cells(rows_at, mut rows_at_mut)]
         #[allow(dead_code, reason = "a second attribute after the mark")]
         pub rows: Box<[Local<u32>]>,
         pub count: Local<u32>,
     }
 }
+
+// The write lens's tests name the state and its maker by these names.
+use self::{Desk as Board, desk as board};
 
 /// A hand-written element `fn`: an item, never inlined, as `LensAt`
 /// requires.
@@ -135,7 +138,29 @@ fn lens_at_mut_reads_as_the_plain_lens_and_writes_its_element() {
     assert_eq!(*lens.get(state).get(&lease), 99);
 }
 
-/// The two lenses one `state!` makes per marked field, and a hand-written
+/// The lens to write that `#[cells(rows_at, mut rows_at_mut)]` makes: its
+/// read half is `rows_at`'s lens (one `get`), it is equal to itself and
+/// unequal to another element's, and it writes its element alone.
+#[test]
+fn macro_lens_at_mut_shares_the_read_lens_and_writes_its_element() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let st = board(&mut phases);
+    let lens = Board::rows_at_mut(st, 2);
+    assert_eq!(lens.read(), Board::rows_at(st, 2), "one `get` for both");
+    assert_eq!(lens, Board::rows_at_mut(st, 2));
+    assert_ne!(lens, Board::rows_at_mut(st, 1));
+    assert_eq!(lens.with_at(1), Board::rows_at_mut(st, 1));
+    assert_ne!(lens, LensAtMut::new(st, row, row_mut, 2), "another `get`");
+    assert_eq!(Board::rows_at(st, 2).with_mut(row_mut).read(), lens.read());
+    let mut lease = phases.lease();
+    lease.update(st, |state, marks| lens.get_mut(state).set(marks, 77));
+    let state = lease.state(st).expect("inserted");
+    let rows: Vec<u32> = state.rows.iter().map(|r| *r.get(&lease)).collect();
+    assert_eq!(rows, [0, 10, 77, 30]);
+    assert_eq!(*lens.get(state).get(&lease), 77);
+}
+
+/// The lenses one `state!` makes per marked field, and a hand-written
 /// element `fn`, each taken in two modules: equal. In a build that copies
 /// small `fn`s into each codegen unit, a lens `fn` without
 /// `#[inline(never)]` gives two addresses here. The control, a lens of
@@ -156,6 +181,7 @@ fn macro_lenses_equal_themselves_across_two_modules() {
     }
     assert_eq!(left::index(st, 1), right::index(st, 1));
     assert_eq!(left::rows(st, 3), right::rows(st, 3));
+    assert_eq!(left::rows_mut(st, 3), right::rows_mut(st, 3));
     assert_eq!(left::count(st), right::count(st));
     assert_eq!(left::hand(st, 2), right::hand(st, 2));
     assert_ne!(
@@ -166,7 +192,7 @@ fn macro_lenses_equal_themselves_across_two_modules() {
 }
 
 mod left {
-    use super::{Desk, LensAt, Local, StateId, plain_at, row};
+    use super::{Board, Desk, LensAt, LensAtMut, Local, StateId, plain_at, row};
     use kui_core::phase::Lens;
 
     #[inline(never)]
@@ -182,6 +208,11 @@ mod left {
     #[inline(never)]
     pub fn rows(st: StateId<Desk>, at: u32) -> LensAt<Desk, Local<u32>> {
         Desk::rows_at(st, at)
+    }
+
+    #[inline(never)]
+    pub fn rows_mut(st: StateId<Board>, at: u32) -> LensAtMut<Board, Local<u32>> {
+        Board::rows_at_mut(st, at)
     }
 
     #[inline(never)]
@@ -196,7 +227,7 @@ mod left {
 }
 
 mod right {
-    use super::{Desk, LensAt, Local, StateId, plain_at, row};
+    use super::{Board, Desk, LensAt, LensAtMut, Local, StateId, plain_at, row};
     use kui_core::phase::Lens;
 
     #[inline(never)]
@@ -212,6 +243,11 @@ mod right {
     #[inline(never)]
     pub fn rows(st: StateId<Desk>, at: u32) -> LensAt<Desk, Local<u32>> {
         Desk::rows_at(st, at)
+    }
+
+    #[inline(never)]
+    pub fn rows_mut(st: StateId<Board>, at: u32) -> LensAtMut<Board, Local<u32>> {
+        Board::rows_at_mut(st, at)
     }
 
     #[inline(never)]

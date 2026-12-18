@@ -92,6 +92,13 @@ pub mod __state {
         ///
         /// When `at` is past the length, as indexing does.
         fn cell(&self, at: u32) -> &Self::Cell;
+
+        /// Element `at`, to write.
+        ///
+        /// # Panics
+        ///
+        /// When `at` is past the length, as indexing does.
+        fn cell_mut(&mut self, at: u32) -> &mut Self::Cell;
     }
 
     impl<T, const N: usize> Cells for [T; N] {
@@ -101,6 +108,11 @@ pub mod __state {
         fn cell(&self, at: u32) -> &T {
             &self[at as usize]
         }
+
+        #[inline]
+        fn cell_mut(&mut self, at: u32) -> &mut T {
+            &mut self[at as usize]
+        }
     }
 
     impl<T> Cells for Box<[T]> {
@@ -109,6 +121,11 @@ pub mod __state {
         #[inline]
         fn cell(&self, at: u32) -> &T {
             &self[at as usize]
+        }
+
+        #[inline]
+        fn cell_mut(&mut self, at: u32) -> &mut T {
+            &mut self[at as usize]
         }
     }
 }
@@ -240,8 +257,15 @@ tracked! {
 /// name because a declarative macro cannot form `index_at` from `index`;
 /// `<field>_at` is the convention. The lens's `fn` follows the field lens's
 /// rule, so two calls compare equal from any module. The mark makes the
-/// read lens only: a [`LensAtMut`](crate::phase::LensAtMut) (a text field's
-/// source) takes hand-written `fn`s, each `#[inline(never)]`.
+/// read lens only, unless it also names a lens to write:
+/// `#[cells(index_at, mut index_at_mut)]` adds a
+/// [`LensAtMut`](crate::phase::LensAtMut) of one element, `index_at_mut`,
+/// for a control that writes its element (a bound checkbox in row *i*, a
+/// text field nested in a row). Its read half is `index_at`'s lens, so the
+/// two compare equal, and both reach the same element. A field read only
+/// is never handed a lens that writes. The second name takes `mut`:
+/// `#[cells(index_at, index_at_mut)]` is no mark, and the field fails to
+/// compile.
 ///
 /// The macro reads one field per step of its recursion, so a state of more
 /// than about 120 fields passes the compiler's default recursion limit;
@@ -268,6 +292,51 @@ tracked! {
 /// assert_eq!(second, Toggles::index_at(st, 1));
 /// assert_ne!(second, Toggles::index_at(st, 2));
 /// assert_eq!(*second.get(lease.state(st).expect("inserted")).get(&lease), 1);
+/// ```
+///
+/// With a lens to write:
+///
+/// ```
+/// use kui_core::cells::Local;
+/// use kui_core::phase::{Config, Phases};
+///
+/// kui_core::state! {
+///     pub struct Lamps {
+///         /// Whether each lamp is on.
+///         #[cells(on_at, mut on_at_mut)]
+///         pub on: [Local<bool>; 2],
+///     }
+/// }
+///
+/// let mut phases = Phases::new(Config::default(), || {}, ());
+/// let mut lease = phases.lease();
+/// let st = lease.insert_state(|cx| Lamps {
+///     on: [cx.local(false), cx.local(false)],
+/// });
+/// let second = Lamps::on_at_mut(st, 1);
+/// assert_eq!(second.read(), Lamps::on_at(st, 1));
+/// lease.update(st, |lamps, marks| second.get_mut(lamps).set(marks, true));
+/// let lamps = lease.state(st).expect("inserted");
+/// assert!(*lamps.on[1].get(&lease) && !*lamps.on[0].get(&lease));
+/// ```
+///
+/// A second name without `mut` is no mark:
+///
+/// ```compile_fail
+/// kui_core::state! {
+///     struct Lamps { #[cells(on_at, on_at_mut)] on: [kui_core::cells::Local<bool>; 2] }
+/// }
+/// ```
+///
+/// A field marked without one has none:
+///
+/// ```compile_fail,E0599
+/// kui_core::state! {
+///     struct Lamps { #[cells(on_at)] on: [kui_core::cells::Local<bool>; 2] }
+/// }
+/// fn write(st: kui_core::phase::StateId<Lamps>) {
+///     let _ = Lamps::on_at_mut(st, 1);
+/// }
 /// ```
 ///
 /// A field that is not an array or boxed slice does not take the mark:
@@ -316,7 +385,7 @@ macro_rules! __state_fields {
         [$({
             [$(#[$field_meta:meta])*]
             $field_vis:vis $field:ident : $ty:ty
-            [$($at:ident)?]
+            [$($at:tt)*]
         })*]
     ) => {
         $(#[$meta])*
@@ -374,17 +443,18 @@ macro_rules! __state_fields {
                 }
 
                 $crate::__state_at! {
-                    $name [$(#[$field_meta])*] $field_vis $field : $ty [$($at)?]
+                    $name [$(#[$field_meta])*] $field_vis $field : $ty [$($at)*]
                 }
             )*
         }
     };
-    // A field marked `#[cells(name)]`, after its docs.
+    // A field marked `#[cells(name)]` or `#[cells(name, mut name_mut)]`,
+    // after its docs.
     (
         [$($head:tt)*]
         [$($done:tt)*]
         $(#[doc = $doc:expr])*
-        #[cells($at:ident)]
+        #[cells($at:ident $(, mut $at_mut:ident)?)]
         $(#[$field_meta:meta])*
         $field_vis:vis $field:ident : $ty:ty
         $(, $($rest:tt)*)?
@@ -394,7 +464,7 @@ macro_rules! __state_fields {
             [$($done)* {
                 [$(#[doc = $doc])* $(#[$field_meta])*]
                 $field_vis $field : $ty
-                [$at]
+                [$at $(mut $at_mut)?]
             }]
             $($($rest)*)?
         }
@@ -419,9 +489,10 @@ macro_rules! __state_fields {
     };
 }
 
-/// [`state!`]'s element lens for a field marked `#[cells(name)]`, and
-/// nothing for any other. Its `fn` is an item never inlined, as a field
-/// lens's are. Not API.
+/// [`state!`]'s element lens for a field marked `#[cells(name)]`, the lens
+/// to write too for `#[cells(name, mut name_mut)]`, and nothing for any
+/// other. Its `fn`s are items never inlined, as a field lens's are. Not
+/// API.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __state_at {
@@ -445,6 +516,38 @@ macro_rules! __state_at {
                 $crate::phase::__state::Cells::cell(&state.$field, at)
             }
             $crate::phase::LensAt::new(id, get, at)
+        }
+    };
+    (
+        $name:ident [$(#[$field_meta:meta])*] $field_vis:vis $field:ident : $ty:ty
+        [$at:ident mut $at_mut:ident]
+    ) => {
+        $crate::__state_at! {
+            $name [$(#[$field_meta])*] $field_vis $field : $ty [$at]
+        }
+
+        #[doc = ::core::concat!(
+            "The lens of element `at` of `", ::core::stringify!($field),
+            "` to write: [`Self::", ::core::stringify!($at),
+            "`]'s lens, and the way to write the element: its read half equals `Self::",
+            ::core::stringify!($at), "(id, at)`.",
+        )]
+        #[doc = ""]
+        $(#[$field_meta])*
+        #[must_use]
+        $field_vis const fn $at_mut(
+            id: $crate::phase::StateId<Self>,
+            at: u32,
+        ) -> $crate::phase::LensAtMut<Self, <$ty as $crate::phase::__state::Cells>::Cell> {
+            #[inline(never)]
+            fn get_mut(
+                state: &mut $name,
+                at: u32,
+            ) -> &mut <$ty as $crate::phase::__state::Cells>::Cell {
+                $crate::phase::__state::Cells::cell_mut(&mut state.$field, at)
+            }
+            // The read half is the read lens itself: one `get` for both.
+            Self::$at(id, at).with_mut(get_mut)
         }
     };
 }
@@ -606,6 +709,17 @@ impl<S: State, C> LensAt<S, C> {
     /// none.
     pub fn get(self, state: &S) -> &C {
         (self.get)(state, self.at)
+    }
+
+    /// This lens, writing through `get_mut`: a [`LensAtMut`] whose read
+    /// half is `self`. `get_mut` follows [`LensAtMut::new`]'s rules: an item
+    /// marked `#[inline(never)]` that reaches the element `get` does.
+    #[must_use]
+    pub const fn with_mut(self, get_mut: fn(&mut S, u32) -> &mut C) -> LensAtMut<S, C> {
+        LensAtMut {
+            read: self,
+            get_mut,
+        }
     }
 }
 
