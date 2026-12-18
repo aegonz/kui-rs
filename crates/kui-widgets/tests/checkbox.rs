@@ -3,7 +3,8 @@
 //! `.then`; `of` changes nothing until the app does; a mixed box asks for
 //! on; Enter passes on and Space flips, on its release; an on box marks
 //! nothing for hover or press; its node and its label are its target; one
-//! element of an array repaints its own row.
+//! element of an array repaints its own row; a blocked box is drawn
+//! blocked and still works.
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ use kui_text::testing::{PLEX_SANS, PLEX_SANS_FAMILY, TEST_ICONS};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, SystemFonts, TextStyle};
 use kui_types::catalog::CatalogId;
 use kui_types::icon::{IconId, IconWeight, IconWeights};
-use kui_widgets::feel::{Fill, Layer, Recipe};
+use kui_widgets::feel::{Fill, Layer, Recipe, State, StateLook};
 use kui_widgets::probe::{FEEL, PALETTE, SCHEME};
 use kui_widgets::{
     Change, Checkbox, Component, Feel, Finish, GLYPHS, Glyph, GlyphRoles, Part, Root, Theme,
@@ -98,6 +99,41 @@ static TESTED: Feel = FEEL
     .part(Part::CHECK, &OFF)
     .with(Part::CHECK, Finish::Primary, &ON);
 
+static MUTED_FACE: [Layer; 1] = [Layer::Face(Fill::Flat(Token::Muted))];
+static BLOCKED_FACE: [Layer; 1] = [Layer::Face(Fill::Flat(Token::Danger))];
+
+/// `recipe` with a face of its own when disabled (`Muted`) and when
+/// blocked (`Danger`), both with a muted ink, so a test tells the states
+/// apart.
+const fn stated(mut recipe: Recipe) -> Recipe {
+    recipe.states[State::Disabled as usize] = StateLook {
+        border: Token::Clear,
+        ink: Token::Muted,
+        layers: &MUTED_FACE,
+    };
+    recipe.states[State::Blocked as usize] = StateLook {
+        border: Token::Clear,
+        ink: Token::Muted,
+        layers: &BLOCKED_FACE,
+    };
+    recipe
+}
+static STATED_OFF: Recipe = stated(Recipe {
+    layout: Part::CHECK.room(),
+    ..Recipe::flat(&OFF_FACE, Token::Text)
+});
+static STATED_ON: Recipe = stated(Recipe {
+    layout: Part::CHECK.room(),
+    ..Recipe::flat(&ON_FACE, Token::AccentInk)
+});
+
+/// As [`TESTED`], with a disabled and a blocked face of their own.
+static STATED: Feel = FEEL
+    .derive("stated")
+    .with_glyphs(&ROLES)
+    .part(Part::CHECK, &STATED_OFF)
+    .with(Part::CHECK, Finish::Primary, &STATED_ON);
+
 /// The probe's feel with icons and no row for the box: it draws the key's
 /// lent recipe (`CHECK` falls back to `KEY`).
 static LENT: Feel = FEEL.derive("lent").with_glyphs(&ROLES);
@@ -130,6 +166,8 @@ kui_core::state! {
     struct Page {
         on: Local<bool>,
         mixed: Local<bool>,
+        /// Blocks the box of [`Show::Blocked`].
+        blocked: Local<bool>,
         /// The last change the app's reducer got, with the cell's value
         /// when it ran.
         seen: Local<Option<(Change<bool>, bool)>>,
@@ -185,6 +223,9 @@ enum Show {
     Bare,
     /// A disabled labelled box bound to `on`.
     Disabled,
+    /// A labelled box bound to `on`, telling the app too, blocked while
+    /// `blocked` is.
+    Blocked,
     /// A row a box, each bound to its element of `picked`.
     Rows,
     /// A box bound through a lens that reads `picked[0]` and writes
@@ -231,6 +272,14 @@ impl Component for View {
                     Checkbox::bind(Page::on(st))
                         .label("Play sounds", style)
                         .enabled(false),
+                );
+            }
+            Show::Blocked => {
+                ui.add(
+                    Checkbox::bind(Page::on(st))
+                        .label("Play sounds", style)
+                        .then(told)
+                        .blocked(Page::blocked(st)),
                 );
             }
             Show::Rows => {
@@ -314,6 +363,7 @@ impl Window {
         let st = lease.insert_state(|cx| Page {
             on: cx.local(false),
             mixed: cx.local(false),
+            blocked: cx.local(false),
             seen: cx.local(None),
             runs: cx.local(0),
             picked: (0..ROWS).map(|_| cx.local(false)).collect(),
@@ -406,9 +456,14 @@ impl Window {
 
     /// Whether `node` draws its box on: its face is the on recipe's.
     fn drawn_on(&self, node: NodeId) -> bool {
-        let on = Some(self.themes.look().paint(Token::Accent));
+        self.has_face(node, Token::Accent)
+    }
+
+    /// Whether `node` draws a face filled with `token`.
+    fn has_face(&self, node: NodeId, token: Token) -> bool {
+        let fill = Some(self.themes.look().paint(token));
         let quads = self.records::<QuadRec>(node);
-        quads.iter().any(|quad| quad.fill_paint() == on)
+        quads.iter().any(|quad| quad.fill_paint() == fill)
     }
 
     /// The slots of the glyphs `node` draws in `token`'s ink.
@@ -886,4 +941,106 @@ fn a_disabled_box_keeps_its_glyph_muted() {
     assert_eq!(window.glyphs_in(node, Token::Muted), words + 1, "its glyph");
     let _ = window.click(node, 10.0);
     assert!(window.on(), "a click does nothing");
+}
+
+/// A box blocked by a cell is drawn blocked: its recipe's blocked face,
+/// not its disabled one, with its label and mark muted as a disabled
+/// box's; a flip of the cell is one Paint, and once warm allocates
+/// nothing. It still takes a click and Space, asks for the other value and
+/// tells the app.
+#[test]
+fn a_blocked_box_draws_blocked_and_still_works() {
+    let mut blocked = Window::with_feel(Show::Blocked, &STATED);
+    let mut disabled = Window::with_feel(Show::Disabled, &STATED);
+    let [a, b] = [blocked.the_box(), disabled.the_box()];
+    let words = |window: &Window, node| window.records::<GlyphRec>(node);
+    assert!(blocked.has_face(a, Token::Bay), "at rest");
+    assert!(disabled.has_face(b, Token::Muted), "the disabled face");
+    let flip = blocked.write(|page, marks| {
+        let _ = page.blocked.set(marks, true);
+    });
+    assert_eq!(flip, ONE_PAINT, "a flip of the blocking cell");
+    assert!(blocked.has_face(a, Token::Danger), "the blocked face");
+    assert!(!blocked.has_face(a, Token::Muted), "not the disabled one");
+    assert_eq!(words(&blocked, a), words(&disabled, b), "its label muted");
+    for window in [&mut blocked, &mut disabled] {
+        let _ = window.write(|page, marks| {
+            let _ = page.on.set(marks, true);
+        });
+    }
+    assert!(blocked.has_face(a, Token::Danger), "on, still blocked");
+    assert_eq!(words(&blocked, a), words(&disabled, b), "its mark muted");
+    let _ = blocked.click(a, 10.0);
+    assert!(!blocked.on(), "a click asks for the other value");
+    let off = Change {
+        from: true,
+        to: false,
+    };
+    assert_eq!(blocked.seen(), Some((off, false)), "and the app is told");
+    let _ = blocked.key(NamedKey::Tab);
+    assert_eq!(blocked.phases.focused(), Some(a), "Tab reaches it");
+    let _ = blocked.key(NamedKey::Space);
+    assert!(blocked.on(), "Space asks too");
+    let flip = blocked.write(|page, marks| {
+        let _ = page.blocked.set(marks, false);
+    });
+    assert_eq!(flip, ONE_PAINT, "and back");
+    assert!(blocked.drawn_on(a), "drawn on, not blocked");
+    // Warm (one flip each way first), a flip of the blocking cell each way
+    // allocates nothing.
+    for to in [true, false] {
+        let _ = blocked.write(|page, marks| {
+            let _ = page.blocked.set(marks, to);
+        });
+    }
+    for to in [true, false] {
+        let before = Snapshot::now();
+        let made = blocked.write(|page, marks| {
+            let _ = page.blocked.set(marks, to);
+        });
+        let allocs = Snapshot::now().since(before).allocs();
+        assert_eq!(made, ONE_PAINT, "blocked {to}");
+        assert_eq!(allocs, 0, "blocked {to} allocates nothing");
+    }
+    assert_eq!(blocked.phases.recheck_paint(), [], "every flip was painted");
+}
+
+/// A blocked box shows no hover or press, as a disabled one does, so those
+/// mark nothing; the click still asks.
+#[test]
+fn a_blocked_box_repaints_for_no_hover_or_press() {
+    let mut window = Window::new(Show::Blocked);
+    let _ = window.write(|page, marks| {
+        let _ = page.blocked.set(marks, true);
+    });
+    let node = window.the_box();
+    let [x0, y0, _, y1] = window.bounds(node);
+    let over = Point::new(x0 + 10.0, 0.5 * (y0 + y1));
+    let away = Point::new(WIDTH - 2.0, 190.0);
+    let stamp = || Stamp::at(Instant::now());
+    let to = |at| Input::Move { at, stamp: stamp() };
+    assert_eq!(window.send([to(over)]), NOTHING, "its hover");
+    assert_eq!(window.phases.recheck_paint(), [], "draws the same");
+    let down = Input::Down {
+        button: Pointer::Primary,
+        at: over,
+        modifiers: Modifiers::NONE,
+        stamp: stamp(),
+    };
+    assert_eq!(window.send([down]), NOTHING, "its press");
+    assert_eq!(window.phases.recheck_paint(), [], "and held");
+    let up = Input::Up {
+        button: Pointer::Primary,
+        at: over,
+        modifiers: Modifiers::NONE,
+        stamp: stamp(),
+    };
+    assert_eq!(window.send([up]), ONE_PAINT, "the release flips it");
+    assert!(window.on());
+    let unblocked = window.write(|page, marks| {
+        let _ = page.blocked.set(marks, false);
+    });
+    assert_eq!(unblocked, ONE_PAINT, "unblocked under the pointer");
+    assert_eq!(window.phases.recheck_paint(), [], "drawn as it would draw");
+    assert_eq!(window.send([to(away)]), NOTHING, "an on box's hover's end");
 }

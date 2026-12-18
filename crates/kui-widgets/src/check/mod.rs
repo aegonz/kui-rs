@@ -47,6 +47,9 @@ const LABEL_GAP: f32 = 6.0;
 /// [`State::Selected`] in [`Finish::Primary`] with the feel's
 /// [`Glyph::Check`] or [`Glyph::Mixed`], and shows neither hover nor
 /// press; disabled and on, it keeps its glyph, muted.
+/// [`Checkbox::blocked`] draws it [`State::Blocked`], the disabled look,
+/// while a source says so, and it still works, as a blocked
+/// [`Toggle`](crate::Toggle) does.
 ///
 /// ```
 /// use kui_core::cells::Local;
@@ -90,10 +93,11 @@ const LABEL_GAP: f32 = 6.0;
 /// # let _ = view;
 /// ```
 #[derive(Debug, Clone, PartialEq)]
-pub struct Checkbox<V = bool, C = (), X = ()> {
+pub struct Checkbox<V = bool, C = (), X = (), Blk = ()> {
     value: V,
     on_change: C,
     mixed: X,
+    blocked: Blk,
     label: Option<(Text, StyleId)>,
     enabled: bool,
 }
@@ -108,6 +112,7 @@ impl Checkbox {
             value,
             on_change,
             mixed: (),
+            blocked: (),
             label: None,
             enabled: true,
         }
@@ -127,15 +132,16 @@ impl Checkbox {
     }
 }
 
-impl<V: BoolSource, C: OnChange<bool>, X: BoolSource> Checkbox<V, C, X> {
+impl<V: BoolSource, C: OnChange<bool>, X: BoolSource, Blk: BoolSource> Checkbox<V, C, X, Blk> {
     /// Also runs `also` with each change, after what the box does already
     /// (for a bound box, after the cell is written).
     #[must_use]
-    pub fn then<A: OnChange<bool>>(self, also: A) -> Checkbox<V, (C, A), X> {
+    pub fn then<A: OnChange<bool>>(self, also: A) -> Checkbox<V, (C, A), X, Blk> {
         Checkbox {
             value: self.value,
             on_change: (self.on_change, also),
             mixed: self.mixed,
+            blocked: self.blocked,
             label: self.label,
             enabled: self.enabled,
         }
@@ -144,11 +150,31 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource> Checkbox<V, C, X> {
     /// Mixed while `mixed` is true: the dash shows, whatever the value is,
     /// and a click asks for on. The app clears it, or derives it.
     #[must_use]
-    pub fn mixed<Y: BoolSource>(self, mixed: Y) -> Checkbox<V, C, Y> {
+    pub fn mixed<Y: BoolSource>(self, mixed: Y) -> Checkbox<V, C, Y, Blk> {
         Checkbox {
             value: self.value,
             on_change: self.on_change,
             mixed,
+            blocked: self.blocked,
+            label: self.label,
+            enabled: self.enabled,
+        }
+    }
+
+    /// Drawn [`State::Blocked`], the disabled look with a muted mark and
+    /// label, while `blocked` is true (a `bool`, or a lens on a `bool`
+    /// cell), read in Paint only: a flip of it costs one Paint and lays
+    /// nothing out. Unlike [`Self::enabled`], a blocked box still takes the
+    /// focus, a click and Space, and asks for the other value: the look
+    /// alone, for a box the app holds back but does not stop. While it is
+    /// blocked, hover and press do not show; its focus ring does.
+    #[must_use]
+    pub fn blocked<Y: BoolSource>(self, blocked: Y) -> Checkbox<V, C, X, Y> {
+        Checkbox {
+            value: self.value,
+            on_change: self.on_change,
+            mixed: self.mixed,
+            blocked,
             label: self.label,
             enabled: self.enabled,
         }
@@ -169,8 +195,10 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource> Checkbox<V, C, X> {
     }
 }
 
-impl<V: BoolSource, C: OnChange<bool>, X: BoolSource> Widget for Checkbox<V, C, X> {
-    type Body = CheckboxBody<V, C, X>;
+impl<V: BoolSource, C: OnChange<bool>, X: BoolSource, Blk: BoolSource> Widget
+    for Checkbox<V, C, X, Blk>
+{
+    type Body = CheckboxBody<V, C, X, Blk>;
 
     fn spec(&self) -> MountSpec {
         // The chassis' property rows are reserved though a still face
@@ -186,36 +214,42 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource> Widget for Checkbox<V, C, 
         spec
     }
 
-    fn make() -> CheckboxBody<V, C, X> {
+    fn make() -> CheckboxBody<V, C, X, Blk> {
         CheckboxBody {
             interaction: Interaction::default(),
             on: false,
+            blocked: false,
             widget: PhantomData,
         }
     }
 }
 
 /// [`Checkbox`]'s body: its interaction state, and whether its last Paint
-/// drew it on (or mixed).
-pub struct CheckboxBody<V, C, X> {
+/// drew it on (or mixed) and blocked.
+pub struct CheckboxBody<V, C, X, Blk> {
     interaction: Interaction,
     /// On or mixed as last drawn: an on box shows no hover or press, so
     /// those mark nothing (`check_state`).
     on: bool,
-    widget: PhantomData<Holds<V, C, X>>,
+    /// Blocked as last drawn: a blocked box is drawn disabled, so hover
+    /// and press mark nothing either.
+    blocked: bool,
+    widget: PhantomData<Holds<V, C, X, Blk>>,
 }
 
 /// What a [`CheckboxBody`] stands for: its widget's type parameters, held
 /// as a function's output so the body is `Send` and covariant whatever
 /// they are.
-type Holds<V, C, X> = fn() -> (V, C, X);
+type Holds<V, C, X, Blk> = fn() -> (V, C, X, Blk);
 
 /// The chrome left of a label: the box's hit square and the gap.
 const LABEL_CHROME: f32 = MIN_HIT + LABEL_GAP;
 
-impl<V: BoolSource, C: OnChange<bool>, X: BoolSource> Body for CheckboxBody<V, C, X> {
+impl<V: BoolSource, C: OnChange<bool>, X: BoolSource, Blk: BoolSource> Body
+    for CheckboxBody<V, C, X, Blk>
+{
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let check = rd.widget::<Checkbox<V, C, X>>();
+        let check = rd.widget::<Checkbox<V, C, X, Blk>>();
         let layout = check.look.layout(rd, Part::CHECK);
         // The hit square is at least 20 by 20 whatever the recipe's room.
         let extra_w = if check.label.is_some() {
@@ -227,7 +261,7 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource> Body for CheckboxBody<V, C
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        let check = rd.widget::<Checkbox<V, C, X>>();
+        let check = rd.widget::<Checkbox<V, C, X, Blk>>();
         let look = check.look;
         let enabled = check.enabled;
         if !enabled && !cx.is_recheck() {
@@ -235,10 +269,14 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource> Body for CheckboxBody<V, C
         }
         let mixed = check.mixed.read_bool(rd);
         let on = mixed || check.value.read_bool(rd);
+        let blocked = check.blocked.read_bool(rd);
         // A recheck draws as Paint would and changes nothing.
         if !cx.is_recheck() {
             self.on = on;
+            self.blocked = blocked;
         }
+        // Blocked is the disabled look alone: the box still takes input.
+        let drawn_enabled = enabled && !blocked;
         let finish = if on { Finish::Primary } else { Finish::Neutral };
         let recipe = look.recipe(rd, Part::CHECK, finish);
         let ring = if self.interaction.ring(enabled) {
@@ -246,7 +284,7 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource> Body for CheckboxBody<V, C
         } else {
             None
         };
-        let state = check_state(self.interaction, enabled, on);
+        let state = check_state(self.interaction, enabled, blocked, on);
         let Size { height, .. } = cx.size();
         let scale = cx.scale();
         // The part's layout, as Measure reads it: one box size and one
@@ -262,7 +300,7 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource> Body for CheckboxBody<V, C
         let ink = paint_part(cx, look, PartDraw::new(recipe, state, rect).ring(ring));
         // Disabled and on keeps its mark, in `Muted` (as Toggle's pip does);
         // otherwise a `Clear` ink draws no mark, as on every control.
-        let ink = if enabled { ink } else { Token::Muted };
+        let ink = if drawn_enabled { ink } else { Token::Muted };
         if on
             && ink != Token::Clear
             && let Some(roles) = look.glyphs(rd)
@@ -278,7 +316,11 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource> Body for CheckboxBody<V, C
             );
         }
         if let Some(label) = &check.label {
-            let ink = if enabled { Token::Text } else { Token::Muted };
+            let ink = if drawn_enabled {
+                Token::Text
+            } else {
+                Token::Muted
+            };
             paint_check_label(cx, insets, center_y, look.paint(ink), label);
         }
     }
@@ -295,17 +337,18 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource> Body for CheckboxBody<V, C
         ) {
             return Handled::No;
         }
-        let Some(check) = cx.widget::<Checkbox<V, C, X>>() else {
+        let Some(check) = cx.widget::<Checkbox<V, C, X, Blk>>() else {
             return Handled::No;
         };
         let (enabled, value, mixed, on_change) =
             (check.enabled, check.value, check.mixed, check.on_change);
-        // Against the look as drawn: on, hover and press do not show.
-        let on = self.on;
+        // Against the look as drawn: on or blocked, hover and press do not
+        // show. A blocked box still takes the input.
+        let (on, blocked) = (self.on, self.blocked);
         let out = self
             .interaction
             .event_with(event, enabled, cx.size(), |interaction| {
-                check_state(interaction, enabled, on)
+                check_state(interaction, enabled, blocked, on)
             });
         if out.capture {
             cx.capture();
@@ -323,16 +366,18 @@ impl<V: BoolSource, C: OnChange<bool>, X: BoolSource> Body for CheckboxBody<V, C
     }
 
     fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
-        let check = cx.widget::<Checkbox<V, C, X>>()?;
+        let check = cx.widget::<Checkbox<V, C, X, Blk>>()?;
         Some(control_cursor(check.enabled))
     }
 }
 
-/// The box's look: disabled beats all, then on (or mixed) is
-/// [`State::Selected`], above hover and press.
-const fn check_state(interaction: Interaction, enabled: bool, on: bool) -> State {
+/// The box's look: disabled beats all, then blocked, then on (or mixed)
+/// is [`State::Selected`], above hover and press.
+const fn check_state(interaction: Interaction, enabled: bool, blocked: bool, on: bool) -> State {
     if !enabled {
         State::Disabled
+    } else if blocked {
+        State::Blocked
     } else if on {
         State::Selected
     } else {
