@@ -647,6 +647,144 @@ fn compact_values() {
     assert_eq!(compact(9_999_996, 4, &en), "999.9996");
 }
 
+/// Compact money for chart axes: the letter beside the currency where
+/// money puts it (en_US `$1.2M`, accounting `($1.5M)`), the currency's
+/// decimals below a thousand and the carry into one, the full amount where
+/// the locale writes no compact numbers, and the full amount where an
+/// app's own letter has no room beside a long money affix.
+#[test]
+fn compact_money() {
+    let en = locale("en_US");
+    let usd = |raw, scale| text(Fmt::compact_money(fx(raw, scale), USD), &en);
+    let cases = [
+        (0, 2, "$0.00"),
+        (9_995, 1, "$999.50"),
+        // 999.996 is $1,000.00 at the currency's decimals: it carries.
+        (999_996, 3, "$1K"),
+        (123_456, 0, "$123K"),
+        (1_234_567, 0, "$1.2M"),
+        (-150_000_000, 2, "-$1.5M"),
+        (2_000_000_000, 0, "$2B"),
+    ];
+    for (raw, scale, want) in cases {
+        assert_eq!(usd(raw, scale), want, "{raw} at {scale}");
+    }
+    let million = Fmt::compact_money(fx(-150_000_000, 2), USD);
+    assert_eq!(text(million.accounting(), &en), "($1.5M)");
+    assert_eq!(text(million.decimals(2, 2), &en), "-$1.50M");
+    assert_eq!(
+        text(million.currency_display(CurrencyDisplay::Code), &en),
+        "-USD\u{a0}1.5M"
+    );
+    assert_eq!(
+        text(million.currency_display(CurrencyDisplay::Hidden), &en),
+        "-1.5M"
+    );
+    // The currency's own decimals: none for the yen.
+    assert_eq!(text(Fmt::compact_money(fx(999, 0), JPY), &en), "¥999");
+    assert_eq!(
+        text(Fmt::compact_money(fx(1_234_567, 0), JPY), &en),
+        "¥1.2M"
+    );
+    // en_CA's own dollar, compact; de_DE writes no compact numbers.
+    let ca = Locale::from_raw(&RawFacts {
+        region: "CA".to_owned(),
+        ..fixture("en_US").raw
+    })
+    .0;
+    let one = text(Fmt::money(fx(1, 0), CAD), &ca);
+    let symbol = one.strip_suffix("1.00").expect("a prefix currency");
+    assert_eq!(
+        text(Fmt::compact_money(fx(1_234_567, 0), CAD), &ca),
+        format!("{symbol}1.2M")
+    );
+    let de = locale("de_DE");
+    let amount = fx(123_456_789, 2);
+    assert_eq!(
+        text(Fmt::compact_money(amount, EUR), &de),
+        "1.234.567,89\u{a0}€"
+    );
+    assert_eq!(
+        text(Fmt::compact_money(amount, EUR), &de),
+        text(Fmt::money(amount, EUR), &de)
+    );
+    // A carry below zero, and in the accounting style.
+    let carried = Fmt::compact_money(fx(-999_996, 3), USD);
+    assert_eq!(text(carried, &en), "-$1K");
+    assert_eq!(text(carried.accounting(), &en), "($1K)");
+    // The rounding decides the carry: down stays under a thousand, up
+    // reaches it; the yen carries at no decimals.
+    let edge = |raw, round| text(Fmt::compact_money(fx(raw, 3), USD).round(round), &en);
+    assert_eq!(edge(999_999, Round::Down), "$999.99");
+    assert_eq!(edge(999_991, Round::Up), "$1K");
+    assert_eq!(text(Fmt::compact_money(fx(9_996, 1), JPY), &en), "¥1K");
+    // A rounded zero is not negative: a plus with Sign::Always.
+    let zero = Fmt::compact_money(fx(-1, 3), USD).sign(Sign::Always);
+    assert_eq!(text(zero, &en), "+$0.00");
+    // Room is decided once for the locale. A money suffix that holds the
+    // currency and `text` bytes of its own beside the region's letters:
+    // with 19 there is no room for a letter and an ISO code (1 + 19 + 5 >
+    // 24), so every amount is written in full; with 18 there is.
+    let suffixed = |text: &str| {
+        let mut raw = fixture("en_US").raw;
+        let currency = &mut raw.styles[NumberStyle::Currency as usize];
+        currency.positive_prefix = String::new();
+        currency.positive_suffix = format!("¤{text}");
+        let (locale, fallbacks) = Locale::from_raw(&raw);
+        assert!(fallbacks.is_empty(), "{fallbacks:?}");
+        locale
+    };
+    let tight = suffixed(" abcdefghijklmnopqr");
+    assert!(tight.compact_suffixes().is_some());
+    assert_eq!(tight.compact_money_suffixes(), None);
+    for raw in [999, 1_234_567] {
+        let amount = fx(raw, 0);
+        assert_eq!(
+            text(Fmt::compact_money(amount, USD), &tight),
+            text(Fmt::money(amount, USD), &tight)
+        );
+        assert_eq!(
+            text(
+                Fmt::compact_money(amount, USD).currency_display(CurrencyDisplay::Code),
+                &tight
+            ),
+            text(
+                Fmt::money(amount, USD).currency_display(CurrencyDisplay::Code),
+                &tight
+            )
+        );
+    }
+    assert_eq!(
+        text(Fmt::money(fx(1_234_567, 0), USD), &tight),
+        "1,234,567.00$ abcdefghijklmnopqr"
+    );
+    let roomy = suffixed(" abcdefghijklmnopq");
+    assert_eq!(roomy.compact_money_suffixes(), Some(["K", "M", "B", "T"]));
+    assert_eq!(
+        text(Fmt::compact_money(fx(1_234_567, 0), USD), &roomy),
+        "1.2M$ abcdefghijklmnopq"
+    );
+    // The code takes the symbol's place after the letter, with the U+00A0
+    // a code keeps on its side toward the amount: the letter, the U+00A0,
+    // the code and the text fill the suffix's 24 bytes.
+    assert_eq!(
+        text(
+            Fmt::compact_money(fx(1_234_567, 0), USD).currency_display(CurrencyDisplay::Code),
+            &roomy
+        ),
+        "1.2M\u{a0}USD abcdefghijklmnopq"
+    );
+    // An app's own five-byte letters need room for five.
+    let (long, _) = kui_locale::LocaleBuilder::from_raw(fixture("en_US").raw)
+        .compact(Some(["thou", "milli", "billi", "trill"]))
+        .build();
+    assert_eq!(long.compact_money_suffixes(), long.compact_suffixes());
+    assert_eq!(
+        text(Fmt::compact_money(fx(1_234_567, 0), USD), &long),
+        "$1.2milli"
+    );
+}
+
 /// Digit systems: ar_EG's Arabic-Indic digits and marks (in its goldens
 /// too), a builder's Devanagari, and the fallbacks the derivation names.
 #[test]

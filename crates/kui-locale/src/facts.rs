@@ -434,6 +434,9 @@ struct Facts {
     /// the table does not list it.
     own: u16,
     compact: Option<[Span; 4]>,
+    /// Whether money writes compact amounts: [`Self::compact`], and room
+    /// for its longest letter before every money suffix.
+    compact_money: bool,
     dates: Dates,
     text: String,
 }
@@ -561,6 +564,21 @@ impl Locale {
     #[must_use]
     pub fn compact_suffixes(&self) -> Option<[&str; 4]> {
         self.facts.compact.map(|spans| spans.map(|s| self.text(s)))
+    }
+
+    /// The compact suffixes money writes
+    /// ([`Fmt::compact_money`](crate::Fmt::compact_money)):
+    /// [`Self::compact_suffixes`] when the longest fits before every money
+    /// suffix with the suffix's own text and an ISO code in its currency's
+    /// place, else none, and every amount is written in full. One answer
+    /// for the locale, so an axis is compact in every label or in none.
+    #[must_use]
+    pub fn compact_money_suffixes(&self) -> Option<[&str; 4]> {
+        if self.facts.compact_money {
+            self.compact_suffixes()
+        } else {
+            None
+        }
     }
 
     /// The currency `code` as the locale writes it, if its table lists it.
@@ -813,7 +831,9 @@ impl LocaleBuilder {
     /// The compact suffixes for thousands to trillions (`K M B T`), or
     /// none: the full grouped number. Unset, the region decides. A suffix
     /// longer than five bytes (the room a figure's suffix keeps past the
-    /// style's own text) turns compact numbers off.
+    /// style's own text) turns compact numbers off. Money writes them only
+    /// where the longest also fits before every money suffix with its text
+    /// and an ISO code ([`Locale::compact_money_suffixes`]).
     #[must_use]
     pub fn compact(mut self, suffixes: Option<[&str; 4]>) -> Self {
         self.compact = Compact::Set(suffixes.map(|s| s.map(str::to_owned)));
@@ -1050,6 +1070,7 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
     }
 
     let compact = compact_suffixes(raw, compact, &mut push);
+    let compact_money = compact.is_some_and(|letters| money_has_room(&styles, letters));
     let (mut currencies, names) = currency_table(raw, &mut push);
     if refused.get() {
         return past_the_limit(raw, force);
@@ -1081,6 +1102,7 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         own: own_index(&currencies, currency),
         currencies,
         compact,
+        compact_money,
         dates,
         text: {
             text.shrink_to_fit();
@@ -1162,6 +1184,33 @@ fn compact_suffixes(
             && COMPACT_REGIONS.contains(&raw.region.as_str()))
         .then(|| ["K", "M", "B", "T"].map(push)),
     }
+}
+
+/// Whether the longest of `letters` fits before every money suffix (the
+/// currency and accounting styles' positive, negative and plus) with the
+/// suffix's own text and, where the currency goes in it, an ISO code and
+/// the U+00A0 beside it, the most a currency's place writes.
+fn money_has_room(styles: &[Style; 4], letters: [Span; 4]) -> bool {
+    let letter = letters
+        .iter()
+        .map(|s| usize::from(s.len))
+        .max()
+        .unwrap_or(0);
+    [NumberStyle::Currency, NumberStyle::Accounting]
+        .iter()
+        .all(|&style| {
+            let style = &styles[style as usize];
+            [style.positive[1], style.negative[1], style.plus[1]]
+                .iter()
+                .all(|suffix| {
+                    let currency = if suffix.slot.is_some() {
+                        AFFIX_MAX - AFFIX_TEXT_MAX
+                    } else {
+                        0
+                    };
+                    letter + usize::from(suffix.text.len) + currency <= AFFIX_MAX
+                })
+        })
 }
 
 /// The dates' text, about: names, relative words and each pattern's

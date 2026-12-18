@@ -20,9 +20,10 @@
 //! field by field ([`Locale::builder`]); [`Locale::ascii`] is the one a
 //! window starts with. [`Fmt`] describes a formatted number (a plain
 //! number, money in the currency's decimals, accounting, a percentage, a
-//! compact axis value) and writes it into a [`Figure`] with no allocation:
-//! a body of one-byte codes the numeric fast path draws, a prefix and a
-//! suffix, rounded exactly (half-even unless told otherwise) on integers.
+//! compact axis value or amount) and writes it into a [`Figure`] with no
+//! allocation: a body of one-byte codes the numeric fast path draws, a
+//! prefix and a suffix, rounded exactly (half-even unless told otherwise)
+//! on integers.
 //!
 //! [`parse_number`] reads a typed or pasted number back into a [`Fixed`]
 //! (`1.234,56 €` under German facts is 1234.56 euros), [`check_partial`]

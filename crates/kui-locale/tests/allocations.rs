@@ -42,6 +42,7 @@ fn nothing_allocates() {
     let mut out = [0_u8; UTF8_MAX];
     let mut written = 0;
     let (mut negatives, mut rounded_zeros, mut small_compacts, mut floats) = (0, 0, 0, 0);
+    let mut compact_amounts = 0;
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
 
     let start = Snapshot::now();
@@ -78,7 +79,10 @@ fn nothing_allocates() {
                 .round(Round::HalfUp)
                 .currency_display(display),
             3 => Fmt::percent(value).decimals(0, 0).round(Round::Up),
-            4 => Fmt::compact(value),
+            // Half the fifth case's blocks of 48 are compact money, on the
+            // bit the sixth case splits on.
+            4 if (i / 48) % 2 == 0 => Fmt::compact(value),
+            4 => Fmt::compact_money(value, currency).currency_display(display),
             // Half the sixth case's blocks of 48 (one bit the locale and the
             // case do not use) are floats; the other half money with every
             // currency display.
@@ -91,7 +95,11 @@ fn nothing_allocates() {
                 .grouping(false),
         };
         let figure = std::hint::black_box(fmt.figure(locale));
-        written += figure.write_utf8(&mut out).len();
+        let utf8 = figure.write_utf8(&mut out);
+        written += utf8.len();
+        // Compact money that took a letter (en_US's).
+        let lettered = matches!(utf8.as_bytes().last(), Some(b'K' | b'M' | b'B' | b'T'));
+        compact_amounts += usize::from(case == 4 && (i / 48) % 2 == 1 && lettered);
         let zero_body = figure.body().iter().all(|c| !(b'1'..=b'9').contains(c));
         negatives += usize::from(raw < 0 && case != 1 && !zero_body);
         rounded_zeros += usize::from(raw != 0 && zero_body && figure.body() != b"--");
@@ -100,9 +108,13 @@ fn nothing_allocates() {
     let counts = Snapshot::now().since(start);
     assert!(written > 100_000, "every figure was written");
     assert!(
-        negatives > 1000 && rounded_zeros > 100 && small_compacts > 100 && floats > 1000,
+        negatives > 1000
+            && rounded_zeros > 100
+            && small_compacts > 100
+            && compact_amounts > 100
+            && floats > 1000,
         "{negatives} negatives, {rounded_zeros} rounded zeros, {small_compacts} compacts under \
-         1,000, {floats} floats"
+         1,000, {compact_amounts} compact amounts, {floats} floats"
     );
     assert_eq!(
         (counts.allocs(), counts.deallocs()),

@@ -50,6 +50,7 @@ enum Kind {
     Money(Currency),
     Percent,
     Compact,
+    CompactMoney(Currency),
     /// A value KUI cannot hold: `--`.
     Nothing,
 }
@@ -137,6 +138,19 @@ impl Fmt {
         Self::new(value, Kind::Compact)
     }
 
+    /// An amount of `currency` on an axis: `$1.2K`, `$12K`, `$3.4M` where
+    /// the locale writes compact amounts
+    /// ([`Locale::compact_money_suffixes`]), by [`Self::compact`]'s rule,
+    /// with the currency where [`Self::money`] puts it; else the full
+    /// amount, as [`Self::money`] writes it. Below a thousand the amount
+    /// keeps the currency's decimals (`$999.50`) unless [`Self::decimals`]
+    /// says, and one that rounds to a thousand there carries (`$1K`); an
+    /// axis sets [`Self::decimals`].
+    #[must_use]
+    pub const fn compact_money(value: Fixed, currency: Currency) -> Self {
+        Self::new(value, Kind::CompactMoney(currency))
+    }
+
     /// A number from a float, for charts only: `x × 10^decimals` as the
     /// float multiply gives it, rounded half-even to a whole number, at
     /// `decimals` (at most [`MAX_SCALE`]); `--` when it is not finite or
@@ -212,8 +226,8 @@ impl Fmt {
             Kind::Nothing => return Figure::PLACEHOLDER,
             Kind::Number | Kind::Compact => NumberStyle::Decimal,
             Kind::Percent => NumberStyle::Percent,
-            Kind::Money(_) if self.accounting => NumberStyle::Accounting,
-            Kind::Money(_) => NumberStyle::Currency,
+            Kind::Money(_) | Kind::CompactMoney(_) if self.accounting => NumberStyle::Accounting,
+            Kind::Money(_) | Kind::CompactMoney(_) => NumberStyle::Currency,
         };
         let mut raw = value.raw;
         let mut scale = value.scale;
@@ -232,11 +246,12 @@ impl Fmt {
         }
         let compact = match self.kind {
             Kind::Compact => locale.compact_suffixes(),
+            Kind::CompactMoney(_) => locale.compact_money_suffixes(),
             _ => None,
         };
         // Money's currency, looked up once.
         let currency = match self.kind {
-            Kind::Money(code) => Some((code, locale.entry(code))),
+            Kind::Money(code) | Kind::CompactMoney(code) => Some((code, locale.entry(code))),
             _ => None,
         };
         let shown = |own: u8| {
@@ -253,11 +268,15 @@ impl Fmt {
             own.clamp(min, max)
         };
         let (signed, decimals, letter) = match compact {
-            Some(suffixes) => match compact_digits(raw.into(), scale, self.decimals, self.round) {
-                Some((signed, decimals, 0)) => (signed, decimals, None),
-                Some((signed, decimals, k)) => (signed, decimals, Some(suffixes[k - 1])),
-                None => return Figure::PLACEHOLDER,
-            },
+            Some(suffixes) => {
+                // Money below a thousand keeps its currency's decimals.
+                let below = currency.map(|_| shown(scale));
+                match compact_digits(raw.into(), scale, self.decimals, self.round, below) {
+                    Some((signed, decimals, 0)) => (signed, decimals, None),
+                    Some((signed, decimals, k)) => (signed, decimals, Some(suffixes[k - 1])),
+                    None => return Figure::PLACEHOLDER,
+                }
+            }
             None => {
                 let decimals = shown(scale);
                 match rounded(raw, scale, decimals, self.round) {
@@ -356,12 +375,15 @@ fn rounded_wide(raw: i128, scale: u8, shown: u8, round: Round) -> Option<i64> {
 }
 
 /// A compact value's digits: `(signed, decimals, k)` for `raw × 10^-scale`
-/// in thousands to the `k`th power (0 for none).
+/// in thousands to the `k`th power (0 for none). Below a thousand, with no
+/// `decimals`, it keeps `below` decimals (money's: its currency's), else
+/// its own.
 fn compact_digits(
     raw: i128,
     scale: u8,
     decimals: Option<(u8, u8)>,
     round: Round,
+    below: Option<u8>,
 ) -> Option<(i64, u8, usize)> {
     let whole = raw.unsigned_abs() / 10_u128.pow(u32::from(scale));
     let mut k = 0;
@@ -376,7 +398,7 @@ fn compact_digits(
             (0, u8::from(k > 0 && whole < 10))
         });
         let shown = if k == 0 && decimals.is_none() {
-            own.min(MAX_SCALE)
+            below.unwrap_or(own).min(MAX_SCALE)
         } else {
             own.clamp(min, max)
         };
@@ -486,7 +508,9 @@ fn put_affixes(
         };
         let mut w = Writer { buf, len: 0 };
         // Derivation keeps a compact letter within the room past the
-        // style's text, and the style's text within room for an ISO code.
+        // style's text, the style's text within room for an ISO code, and
+        // compact money to locales whose money suffixes keep room for the
+        // letter, their text and an ISO code.
         let lettered = prefix || letter.is_none_or(|letter| w.put(letter));
         let written = lettered
             && match (affix.slot, shown) {
