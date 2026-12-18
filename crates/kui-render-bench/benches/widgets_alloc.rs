@@ -22,6 +22,10 @@
 //! menu open over a small page each frame: the highlight's Props and one
 //! row write (`kui_widgets::menu::ab::MenuHoverLoad`).
 //!
+//! `widgets/field_type_2k` types "x" or a Backspace in turn at the end of
+//! a focused field of 2,048 bytes, one keystroke a frame
+//! (`kui_widgets::ab::FieldTypeLoad`).
+//!
 //! `widgets/owned_state_churn_100` replaces 100 rows, each a component with
 //! a state of its own, in every frame (`kui_widgets::ab::OwnedChurnLoad`).
 //!
@@ -45,6 +49,7 @@ use std::time::Duration;
 use criterion::{Criterion, criterion_group, criterion_main};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
+use kui_widgets::ab::FieldTypeLoad;
 use kui_widgets::ab::{
     BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, IconPaintLoad,
     OwnedChurnLoad, RebindLoad, RebindStep, SpinnerLoad,
@@ -176,6 +181,8 @@ fn widgets_alloc(c: &mut Criterion) {
     }
     let menu = || MenuHoverLoad::new(40, Arc::new(kui_text::testing::plex_sans()));
     row(&mut group, "menu_hover_40", menu, MenuHoverLoad::frame);
+    let field = || FieldTypeLoad::new(Arc::new(kui_text::testing::plex_sans()));
+    row(&mut group, "field_type_2k", field, FieldTypeLoad::frame);
     group.finish();
 }
 

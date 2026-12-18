@@ -30,6 +30,10 @@
 //!   renderer's share.
 //! - `widgets/busy_bar_tick`: one busy bar on that page, a frame at each of
 //!   its wakes: one Paint and one Props, its two rows written.
+//! - `widgets/field_type_2k`: a focused single-line field of 2,048 bytes
+//!   of words, the caret at the end, each frame one keystroke, "x" or a
+//!   Backspace in turn: what a keystroke in a text field costs, the row a
+//!   field's undo history is measured against (design 2.1 §5.2).
 //! - `widgets/icon_paint_1k`: a thousand icon widgets at 2x in five
 //!   sizes, bound to one cell; each frame it flips to another icon: one
 //!   Paint and one glyph written for each, and nothing else.
@@ -51,6 +55,7 @@
 use std::hint::black_box;
 use std::sync::Arc;
 
+use kui_widgets::ab::FieldTypeLoad;
 use kui_widgets::ab::{
     AppRootInputLoad, BuilderLoad, BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad,
     FeelSwitchPartsLoad, IconPaintLoad, ReleaseEaseLoad, RoomPaintLoad, SchemeFadeLoad,
@@ -107,6 +112,9 @@ const SPINNER_TICK: &str = "widgets/spinner_tick";
 
 /// One busy bar moving on a page of 1,000 keys ([`BusyBarLoad`]).
 const BUSY_BAR_TICK: &str = "widgets/busy_bar_tick";
+
+/// A keystroke in a focused field of 2 KiB ([`FieldTypeLoad`]).
+const FIELD_TYPE: &str = "widgets/field_type_2k";
 /// A menu's hover step at 40 and 256 rows ([`MenuHoverLoad`]): name and
 /// rows.
 const MENUS: &[(&str, u32)] = &[
@@ -154,6 +162,7 @@ pub const NAMES: &[&str] = &[
     ROOM_PAINT,
     SPINNER_TICK,
     BUSY_BAR_TICK,
+    FIELD_TYPE,
     ICON_PAINT,
     MENUS[0].0,
     MENUS[1].0,
@@ -223,6 +232,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == BUSY_BAR_TICK {
         let mut load = BusyBarLoad::new();
+        return measure(name, advisory, |_| {
+            black_box(load.frame());
+        });
+    }
+    if name == FIELD_TYPE {
+        let mut load = FieldTypeLoad::new(Arc::new(kui_text::testing::plex_sans()));
         return measure(name, advisory, |_| {
             black_box(load.frame());
         });

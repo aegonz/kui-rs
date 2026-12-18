@@ -51,6 +51,11 @@
 //!   answers secure, with bullets in its window, so the host holds secure
 //!   event input and limits the input sources.
 
+// The timing check's `widgets/field_type_2k` frames (kui-render-bench).
+// Not API.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod ab;
 mod undo;
 
 use std::fmt;
