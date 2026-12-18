@@ -731,6 +731,7 @@ struct Painted {
     rows_set: bool,
     points: Vec<[f32; 2]>,
     revision: Revision,
+    rect: [f32; 4],
 }
 
 impl Body for Painted {
@@ -745,7 +746,7 @@ impl Body for Painted {
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let plot = Plot {
             row: 0,
-            rect: PAINTED_RECT,
+            rect: self.rect,
         };
         cx.series_line(plot, 0, Stroke::new(2.0), Paint::slot(1));
         cx.series_area(
@@ -759,7 +760,7 @@ impl Body for Painted {
         cx.set_plot(
             0,
             &PlotMap {
-                rect: PAINTED_RECT,
+                rect: self.rect,
                 ..map()
             },
         );
@@ -778,6 +779,11 @@ impl Body for Painted {
 }
 
 fn painted(phases: &mut Phases) -> NodeId {
+    painted_in(phases, PAINTED_RECT)
+}
+
+/// A painted chart whose plot box is `rect`.
+fn painted_in(phases: &mut Phases, rect: [f32; 4]) -> NodeId {
     let mut lease = phases.lease();
     let root = lease.root();
     lease
@@ -792,6 +798,7 @@ fn painted(phases: &mut Phases) -> NodeId {
                 rows_set: false,
                 points: vec![[0.0, 1.0], [1.0, 2.0]],
                 revision: Revision::next(),
+                rect,
             },
         )
         .expect("mounted")
@@ -838,6 +845,32 @@ fn a_chart_s_first_frame_paints_each_series_under_the_range_props_writes() {
     }
     assert_eq!(phases.range_stats().paint_lookups, 2);
     assert_eq!(phases.range_stats().live, 2);
+}
+
+/// A plot box of any finite width records a bounded count: one record a
+/// 16 columns of at most 16,384 device pixels (1,025), so a huge box
+/// neither aborts on its room nor wraps the scratch's length.
+#[test]
+fn a_huge_plot_box_records_a_bounded_count() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(800, 600, 2.0);
+    let _ = painted_in(&mut phases, [0.0, 0.0, 1e30, 100.0]);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    frame(&mut phases, true, &mut delta);
+    let counts: Vec<usize> = delta
+        .segments()
+        .iter()
+        .flat_map(|segment| delta.runs_of(segment))
+        .filter(|run| run.kind == KindId::SeriesDraw)
+        .map(|run| {
+            delta
+                .run_records::<SeriesDrawRec>(run)
+                .expect("series records")
+                .len()
+        })
+        .collect();
+    assert_eq!(counts, [1_025, 1_025], "one run a series");
+    assert_eq!(phases.range_stats().misuse, 0);
 }
 
 /// A window with no chart never looks a range up when it paints.

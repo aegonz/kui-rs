@@ -2040,6 +2040,15 @@ pub struct PaintCx<'a> {
 /// box is the true extent, and damage and layering cut to it.
 const SERIES_BOUNDS: [f32; 4] = [-1e30, -1e30, 1e30, 1e30];
 
+/// The widest plot box, in device pixels, a series records columns for:
+/// the largest side of a texture KUI draws into (16,384 on Apple GPUs), so
+/// no target is wider. The series shader starts column 0 at the floor of
+/// the plot row's clip box as its ancestors' clips cut it, so columns past
+/// a target's width are never drawn and a wider box loses nothing; any
+/// finite width gives at most `ceil((16,384 + 1) / 16)` = 1,025 records,
+/// and a width that `as u32` would saturate never reaches the scratch.
+const SERIES_MAX_PX: f32 = 16_384.0;
+
 impl PaintCx<'_> {
     update!();
 
@@ -2487,8 +2496,8 @@ impl PaintCx<'_> {
     /// A series' range index, plot row and chunk count: `ceil((w + 1) /
     /// 16)` for a box `w` device pixels wide (its first column is the
     /// floor of its left edge, so a fractional box reaches one column
-    /// more). `None` when the node has no such row (counted) or the box
-    /// is empty.
+    /// more), `w` at most [`SERIES_MAX_PX`]. `None` when the node has no
+    /// such row (counted) or the box is empty or not finite.
     fn series_at(&mut self, plot: Plot, slot: u8) -> Option<(u32, RowIndex, u32)> {
         let Some(id) = self.row(plot.row) else {
             if !self.recheck {
@@ -2500,7 +2509,7 @@ impl PaintCx<'_> {
         if !(width > 0.0 && width.is_finite()) {
             return None;
         }
-        let chunks = ((width + 1.0) / 16.0).ceil() as u32;
+        let chunks = ((width.min(SERIES_MAX_PX) + 1.0) / 16.0).ceil() as u32;
         let range = self.ranges.paint_id(self.node, slot, id, !self.recheck);
         let row = RowIndex::new(id.index()).expect("row indices are below 2^24");
         Some((range.index(), row, chunks))
