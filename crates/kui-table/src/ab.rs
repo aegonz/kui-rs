@@ -352,16 +352,15 @@ fn mount(
 const NUMERIC_WAITS: u32 = 60_000;
 
 /// Wait for `figures`' numeric table, which the text engine's worker
-/// proves off this thread, to land (F-996).
+/// proves off this thread, to land.
 ///
 /// It counts its waits of 1 ms and reads no clock. A stop of the whole
 /// process, such as a quiet fence's `SIGSTOP`, adds no wait, however long
-/// it lasts; a table that never lands still fails, after
-/// [`NUMERIC_WAITS`] waits.
+/// it lasts; a table that never lands still fails, after 60,000 waits.
 ///
 /// # Panics
 ///
-/// When the table has not landed after [`NUMERIC_WAITS`] waits, or when
+/// When the table has not landed after 60,000 waits, or when
 /// `phases` has no text engine.
 pub fn wait_for_numeric(phases: &mut Phases, figures: StyleId) {
     for _ in 0..NUMERIC_WAITS {
