@@ -14,7 +14,8 @@ use kui_core::cells::Local;
 use kui_core::layout::{Axis, Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
 use kui_core::phase::{
-    Body, BuildCx, Lens, Marks, MeasureCx, PlaceCx, PropsCx, Rd, State, StateCx, StateId, lane,
+    Body, BuildCx, Lens, Marks, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, State, StateCx, StateId,
+    lane,
 };
 use kui_records::{RowIndex, RowKind, RowLocal};
 use kui_widgets::{
@@ -57,8 +58,12 @@ impl HScroll {
     }
 
     /// Ask for the offset `x` (not finite or negative: 0); returns whether
-    /// it changed.
+    /// it changed. A table that fits holds it at 0: while nothing is
+    /// placed (the table is whole) it stores nothing and returns false.
     pub(crate) fn set_x(&mut self, marks: &mut Marks, x: f32) -> bool {
+        if self.placed.current().extent.viewport.width <= 0.0 {
+            return false;
+        }
         self.x.set(marks, non_negative(x))
     }
 
@@ -208,12 +213,20 @@ impl<S: State, W: Widget + Copy> Widget for XPortNode<S, W> {
     }
 
     fn make() -> XPortBody<S, W> {
-        XPortBody(PhantomData)
+        XPortBody {
+            clip: Size::ZERO,
+            _marker: PhantomData,
+        }
     }
 }
 
 /// The body of [`XPortNode`].
-pub(crate) struct XPortBody<S, W>(PhantomData<fn(&S, W)>);
+pub(crate) struct XPortBody<S, W> {
+    /// The port's box as its last Paint found it: what its scroll row
+    /// clips the child to.
+    clip: Size,
+    _marker: PhantomData<fn(&S, W)>,
+}
 
 /// `v` on whole device pixels at `scale`, as the renderer snaps a scroll
 /// row (kui-widgets' port snaps alike): the three ports share one offset
@@ -286,6 +299,17 @@ impl<S: State, W: Widget + Copy> Body for XPortBody<S, W> {
         });
     }
 
+    // A resize runs Paint, not Props (the port is a segment root): the
+    // clip follows the port's own box, which the head's and the totals
+    // row's ports do not publish. It draws nothing.
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let size = cx.size();
+        if size != self.clip {
+            self.clip = size;
+            cx.request_props();
+        }
+    }
+
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let port = rd.widget::<XPortNode<S, W>>();
         let model = port.at.get(rd.state(port.at.state()));
@@ -299,10 +323,14 @@ impl<S: State, W: Widget + Copy> Body for XPortBody<S, W> {
         if let Some(id) = cx.row(0) {
             let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
             let mut row = RowLocal::new(parent, RowKind::Scroll).with_translation(tx, 0.0);
-            if viewport.width <= 0.0 || viewport.height <= 0.0 {
+            // Hidden while the rows' port has placed nothing; else each
+            // port clips to its own box (the head's and the totals row's
+            // are a row tall, the rows' is the viewport).
+            let clip = self.clip;
+            if viewport.width <= 0.0 || clip.width <= 0.0 || clip.height <= 0.0 {
                 row.opacity = 0.0;
             } else {
-                row.params = [0.0, 0.0, viewport.width, viewport.height];
+                row.params = [0.0, 0.0, clip.width, clip.height];
             }
             cx.delta().write_row(id, row);
         }

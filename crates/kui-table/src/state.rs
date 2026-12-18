@@ -2438,6 +2438,8 @@ impl TableState {
     /// their start (`0` for one that is not finite or is negative). The
     /// panes draw it clamped to what their widths leave to scroll. Only the
     /// panes' three ports run (their Props): no Paint. A table whose
+    /// columns fit holds the offset at `0`: on a whole table (or one that
+    /// pins nothing) this stores nothing and returns false, and one whose
     /// columns come back inside it returns to `0`. Returns whether the
     /// offset asked for changed.
     pub fn set_sideways(&mut self, marks: &mut Marks, x: f32) -> bool {

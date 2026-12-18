@@ -635,12 +635,9 @@ where
     type Body = TableBody<S, R, P, A, RA, SO, SE>;
 
     fn spec(&self) -> MountSpec {
+        // A pinned table's `SCROLLS_X` is its Build's, set while it is
+        // split ([`TableBody`]'s Build).
         let mut flags = NodeFlags::POINTER | NodeFlags::SCROLLS_Y;
-        // A pinned table scrolls its other columns sideways: a sideways
-        // wheel sequence that begins at their edge stays with it.
-        if self.pinned != 0 {
-            flags |= NodeFlags::SCROLLS_X;
-        }
         if !self.keys.is_empty() {
             // A press on the table takes the focus, as on an entry field.
             flags |= NodeFlags::FOCUSABLE | NodeFlags::KEYS | NodeFlags::CLICK_FOCUS;
@@ -660,6 +657,7 @@ where
             rows_node: None,
             split: Split::whole(),
             wheel: WheelLock::OPEN,
+            held_for: None,
             _marker: PhantomData,
         }
     }
@@ -741,6 +739,9 @@ pub struct TableBody<S, R, P = (), A = (), RA = (), SO = (), SE = ()> {
     split: Split,
     /// The axis of the wheel sequence a pinned table moves along.
     wheel: WheelLock,
+    /// The table state whose resize hold the last Build cleared: none
+    /// before the first.
+    held_for: Option<Lens<S, TableState>>,
     _marker: TableBodyMarker<S, R, P, A, RA, SO, SE>,
 }
 
@@ -873,6 +874,52 @@ where
             .is_some_and(|body| body.last_key == key && body.last_level != Level::Blank)
     }
 
+    /// What a Build owes the table's state and node for its shape: a hold
+    /// its head can no longer end goes, a split table that goes back to
+    /// whole drops its sideways scroll, and a pinned table scrolls sideways
+    /// (`SCROLLS_X`) only while `split`.
+    fn settle_shape(
+        &mut self,
+        cx: &mut BuildCx<'_>,
+        lens: Lens<S, TableState>,
+        pinned: bool,
+        split: bool,
+    ) {
+        if self.held_for != Some(lens) {
+            // A fresh mount or a source swap: a resize drag that held this
+            // state's shape may have ended with no Up or Cancel here (its
+            // head unmounted with the table), and kui-core has no unmount
+            // event to clear the hold sooner. A false kept marks nothing.
+            self.held_for = Some(lens);
+            cx.update(lens.state(), move |s, marks| {
+                lens.get_mut(s).set_dragging(marks, false);
+            });
+        }
+        if self.split.built.replace(split) && !split {
+            // Back to whole: the panes go, and the sideways scroll goes
+            // back to its start with nothing to scroll.
+            cx.update(lens.state(), move |s, marks| {
+                lens.get_mut(s).sideways_mut().reset(marks);
+            });
+        }
+        if pinned {
+            // Split, it scrolls its other columns sideways: a sideways
+            // wheel sequence that begins at their edge stays with it.
+            // Whole, it has nothing to scroll that way, and an outer
+            // scroll keeps such a sequence. Set at each Build, since a
+            // rebind gives the node its spec's flags, which leave it out.
+            let node = cx.node();
+            if let Some(mut flags) = cx.nodes().node(node).map(|n| n.flags()) {
+                if split {
+                    flags.insert(NodeFlags::SCROLLS_X);
+                } else {
+                    flags.remove(NodeFlags::SCROLLS_X);
+                }
+                let _ = cx.set_flags(node, flags);
+            }
+        }
+    }
+
     /// A wheel on a pinned table: along the axis its sequence took
     /// ([`WheelLock`]), sideways through the table's sideways scroll, down
     /// through the rows' own move. Taken when it moved something; at an
@@ -885,7 +932,14 @@ where
         delta: Point,
         phase: WheelPhase,
     ) -> Handled {
-        if phase == WheelPhase::Began || (phase == WheelPhase::MomentumBegan && !self.wheel.lifted)
+        // A new sequence opens a lock: its `Began`, a fingers' wheel after
+        // the last one lifted (a sequence whose `Began` went to a leaf that
+        // unmounted, so the table never heard it), or momentum with no lift
+        // before it. Momentum after a lift keeps the lock.
+        let fingers = matches!(phase, WheelPhase::Began | WheelPhase::Changed);
+        if phase == WheelPhase::Began
+            || (fingers && self.wheel.lifted)
+            || (phase == WheelPhase::MomentumBegan && !self.wheel.lifted)
         {
             self.wheel = WheelLock::OPEN;
         }
@@ -1085,13 +1139,7 @@ where
         }
         let split = pinned && self.split.desired.get();
         let lens = table.source.table;
-        if self.split.built.replace(split) && !split {
-            // Back to whole: the panes go, and the sideways scroll goes
-            // back to its start with nothing to scroll.
-            cx.update(lens.state(), move |s, marks| {
-                lens.get_mut(s).sideways_mut().reset(marks);
-            });
-        }
+        self.settle_shape(cx, lens, pinned, split);
         let pane = if split { Pane::Pinned } else { Pane::Whole };
 
         let mut ui = Ui::new(cx.kids(), rd, table.look);
@@ -1240,7 +1288,9 @@ where
             }
         } else {
             // A pinned table splits while its columns overflow it, and
-            // keeps its shape through a resize drag.
+            // keeps its shape through a resize drag. Held whole, a row cuts
+            // only its last column to the room, so a widened column pushes
+            // the others under the action keys until the pointer goes up.
             let fit = pinned_fit(
                 cx,
                 table.cols,
@@ -1563,9 +1613,11 @@ enum HeadPress {
     /// A press on the title of the column at this place in the table's
     /// columns: a click there sorts by it.
     Sort(u8),
-    /// A drag of the right edge of the column at `place`, begun at `x`,
-    /// which had the width `was` of its own (`0` for none): it moves the
-    /// width from `start`, at most to `most` ([`TableHeadBody::drag_from`]).
+    /// A drag of the right edge of the column at `place`, begun at the
+    /// window's `x` (not the head's: a scrolled head moves under the
+    /// pointer as the drag changes what there is to scroll), which had the
+    /// width `was` of its own (`0` for none): it moves the width from
+    /// `start`, at most to `most` ([`TableHeadBody::drag_from`]).
     Resize {
         place: u8,
         x: f32,
@@ -1697,9 +1749,11 @@ impl<S: State, SO: TableAction<SortSpec>> TableHeadBody<S, SO> {
     }
 
     /// A resize drag on a pinned table's head began (`on`) or ended: the
-    /// table keeps its shape while one holds the head.
+    /// table keeps its shape while one holds the head. An end clears the
+    /// hold whatever the table pins now (it may have stopped pinning since
+    /// the drag began); a write of the same value marks nothing.
     fn set_dragging(cx: &mut EventCx<'_>, head: &TableHeadNode<S, SO>, on: bool) {
-        if !head.pinned {
+        if on && !head.pinned {
             return;
         }
         let lens = head.table;
@@ -1903,7 +1957,7 @@ impl<S: State, SO: TableAction<SortSpec>> Body for TableHeadBody<S, SO> {
                     if let Some((start, most)) = self.drag_from(place, was, head.pinned) {
                         self.press = HeadPress::Resize {
                             place,
-                            x: at.x,
+                            x: at.x + cx.origin().x,
                             start,
                             most,
                             was,
@@ -1936,7 +1990,7 @@ impl<S: State, SO: TableAction<SortSpec>> Body for TableHeadBody<S, SO> {
                     most,
                     was,
                 } => {
-                    let d = (at.x - x).round();
+                    let d = (at.x + cx.origin().x - x).round();
                     // The least first, then the room: a column laid out under
                     // the least on a full row does not grow past the room.
                     let cap = f32::from(most.max(start));
@@ -3778,12 +3832,16 @@ impl<S: State> Widget for TotalsNode<S> {
             })
             .max()
             .unwrap_or(0);
+        // A sum is any figure up to an `i128`: a wide one, grouped, runs to
+        // `MAX_NUM_BYTES` glyphs, and a pinned table's other columns widen
+        // with no cap, so each column reserves that many (one node).
+        let per_col = u32::from(MAX_CHARS).max(max_word);
         let col_glyphs: u32 = self
             .cols
             .iter()
             .enumerate()
             .filter(|&(place, _)| in_pane(self.pane, place))
-            .map(|(_, c)| u32::from(c.chars).max(24).max(max_word))
+            .map(|_| per_col)
             .sum();
         // A label cut with an ellipsis draws up to 2 glyphs more than its
         // bytes. A split table's scrolled totals draw no label and no fill
