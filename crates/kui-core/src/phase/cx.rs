@@ -2472,12 +2472,20 @@ impl PaintCx<'_> {
     /// range `slot` was made under another plot row the node still has (by
     /// Props or by an earlier Paint): one range draws under one plot row. A
     /// release build draws nothing and counts it ([`RangeStats::misuse`]).
+    /// Also in a debug build, here or in Props when the points or the
+    /// plot's x scale change, when the points are too dense for the plot's
+    /// pixel columns: when [`kui_records::SeriesDrawRec::COLUMN_SEGMENTS`]
+    /// points in a row lie within one column's reach (the line's width plus
+    /// 4 pixels), a column may stop reading before the segments it needs.
+    /// A release build counts it ([`RangeStats::dense`]) and draws the ink
+    /// of the segments each column reads (F-1300 is the fix). A series
+    /// thinned to 4 points a pixel is far from it.
     pub fn series_line(&mut self, plot: Plot, slot: u8, stroke: Stroke, paint: Paint) {
-        let Some((range, row, chunks)) = self.series_at(plot, slot) else {
+        let width = stroke.width * self.scale;
+        let Some((range, row, chunks)) = self.series_at(plot, slot, width) else {
             return;
         };
-        let draw = SeriesDrawRec::line(range, 0, paint, stroke.width * self.scale, row)
-            .with_dash(stroke.dash.id());
+        let draw = SeriesDrawRec::line(range, 0, paint, width, row).with_dash(stroke.dash.id());
         self.scratch
             .push_series(&draw, chunks, SERIES_BOUNDS, draw.width * 0.5);
     }
@@ -2488,17 +2496,18 @@ impl PaintCx<'_> {
     ///
     /// # Panics
     ///
-    /// In a debug build, when the node has no row `plot.row`, or when the
-    /// range `slot` was made under another plot row the node still has (by
-    /// Props or by an earlier Paint): one range draws under one plot row. A
-    /// release build draws nothing and counts it ([`RangeStats::misuse`]).
+    /// As [`Self::series_line`]'s; with no line, a column's reach is 4
+    /// pixels.
     pub fn series_area(&mut self, plot: Plot, slot: u8, area: Area) {
-        let Some((range, row, chunks)) = self.series_at(plot, slot) else {
+        let width = area
+            .line
+            .map_or(0.0, |(stroke, _)| stroke.width * self.scale);
+        let Some((range, row, chunks)) = self.series_at(plot, slot, width) else {
             return;
         };
         let mut draw = SeriesDrawRec::area(range, 0, area.fill, area.baseline, row);
-        if let Some((stroke, paint)) = area.line {
-            draw = draw.with_line(paint, stroke.width * self.scale);
+        if let Some((_, paint)) = area.line {
+            draw = draw.with_line(paint, width);
         }
         self.scratch
             .push_series(&draw, chunks, SERIES_BOUNDS, draw.width * 0.5);
@@ -2510,8 +2519,9 @@ impl PaintCx<'_> {
     /// more), `w` at most [`SERIES_MAX_PX`]. `None` when the node has no
     /// such row (counted), when the range was made under another plot row
     /// the node still has (counted), or when the box is empty or not
-    /// finite.
-    fn series_at(&mut self, plot: Plot, slot: u8) -> Option<(u32, RowIndex, u32)> {
+    /// finite. `width`: the line's width in device pixels (0 with none),
+    /// for the density check ([`RangeStats::dense`]).
+    fn series_at(&mut self, plot: Plot, slot: u8, width: f32) -> Option<(u32, RowIndex, u32)> {
         let own = self.own();
         let Some(id) = own.get(plot.row) else {
             if !self.recheck {
@@ -2519,14 +2529,15 @@ impl PaintCx<'_> {
             }
             return None;
         };
-        let width = (plot.rect[2] - plot.rect[0]) * self.scale;
-        if !(width > 0.0 && width.is_finite()) {
+        let columns = (plot.rect[2] - plot.rect[0]) * self.scale;
+        if !(columns > 0.0 && columns.is_finite()) {
             return None;
         }
-        let chunks = ((width.min(SERIES_MAX_PX) + 1.0) / 16.0).ceil() as u32;
+        let chunks = ((columns.min(SERIES_MAX_PX) + 1.0) / 16.0).ceil() as u32;
+        let reach = (width + 4.0) / self.scale;
         let range = self
             .ranges
-            .paint_id(self.node, own, slot, id, !self.recheck)?;
+            .paint_id(self.node, own, slot, id, !self.recheck, reach)?;
         let row = RowIndex::new(id.index()).expect("row indices are below 2^24");
         Some((range.index(), row, chunks))
     }
@@ -3688,7 +3699,10 @@ impl PropsCx<'_> {
     /// # Panics
     ///
     /// In a debug build, when the node has no row `row`. A release build
-    /// counts it ([`RangeStats::misuse`]).
+    /// counts it ([`RangeStats::misuse`]). Also in a debug build, when the
+    /// new map leaves one of the plot's series too dense for its pixel
+    /// columns as its last Paint drew them ([`PaintCx::series_line`]); a
+    /// release build counts that ([`RangeStats::dense`]).
     pub fn set_plot(&mut self, row: usize, map: &PlotMap) -> bool {
         let Some(id) = self.row(row) else {
             self.anim.ranges.misuse(self.node, Misuse::NoRow);
@@ -3724,9 +3738,11 @@ impl PropsCx<'_> {
     /// base is not the plot's, or they pass
     /// [`kui_records::RANGE_MAX_POINTS`]; or when a revision already sent
     /// brings other points; or when the points written have x going
-    /// backwards. A release build counts a broken rule
-    /// ([`RangeStats::misuse`]) and empties the range, so the series draws
-    /// nothing until a call keeps the rules.
+    /// backwards, or are too dense for the plot's pixel columns as the
+    /// series' last Paint drew them ([`PaintCx::series_line`]). A release
+    /// build counts a broken rule ([`RangeStats::misuse`]) and empties the
+    /// range, so the series draws nothing until a call keeps the rules; it
+    /// writes points too dense, and counts them ([`RangeStats::dense`]).
     pub fn set_points(&mut self, row: usize, slot: u8, points: &Points<'_>) -> bool {
         let node = self.node;
         let owner = Owner {

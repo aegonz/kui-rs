@@ -446,6 +446,7 @@ fn wgsl_constants_match_rust() {
         ("SERIES_PIPELINE_GENERAL", SeriesDrawRec::PIPELINE_GENERAL),
         ("SERIES_PIPELINE_LINE", SeriesDrawRec::PIPELINE_LINE),
         ("SERIES_PIPELINE_AREA", SeriesDrawRec::PIPELINE_AREA),
+        ("SERIES_COLUMN_SEGMENTS", SeriesDrawRec::COLUMN_SEGMENTS),
         ("PAINT_SLOT_MASK", Paint32::SLOT_MASK),
         ("PAINT_ALPHA_SHIFT", Paint32::ALPHA_SHIFT),
         ("SLOT_REF_INDEX_MASK", SlotRef::MAX_INDEX),

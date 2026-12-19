@@ -680,7 +680,9 @@ fn a_fade_of_every_theme_block_up_to_the_last_theme_slot_allocates_nothing() {
 /// writes. Paint's series lookups add 120 bytes to it: the ranges and plots
 /// become slot lists (each with its vacant list), a node's chains are found
 /// from a list by node index and a plot from a list by row index, and paint's
-/// lookups are counted; still no allocation until a chart writes.
+/// lookups are counted; still no allocation until a chart writes. Counting
+/// over-dense series (`RangeStats::dense`) adds 8 bytes to that counter table
+/// in the animations' box, still with no allocation until a chart writes.
 #[test]
 fn a_default_window_is_made_with_a_pinned_room() {
     drop(Phases::new(Config::default(), || {}, ()));
@@ -693,13 +695,13 @@ fn a_default_window_is_made_with_a_pinned_room() {
     #[cfg(all(debug_assertions, not(any(feature = "mutants", feature = "counters"))))]
     assert_eq!(
         room,
-        (93, 3_073_719, 0),
+        (93, 3_073_727, 0),
         "Phases::new(Config::default()): allocations, bytes allocated, bytes freed"
     );
     #[cfg(all(debug_assertions, feature = "mutants", not(feature = "counters")))]
     assert_eq!(
         room,
-        (93, 3_188_415, 0),
+        (93, 3_188_423, 0),
         "Phases::new(Config::default()) under mutants: allocations, bytes allocated, bytes freed"
     );
     let _ = room;

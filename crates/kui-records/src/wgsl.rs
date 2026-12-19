@@ -153,6 +153,7 @@ const SERIES_NO_RANGE: u32 = 0xffffffffu;
 const SERIES_PIPELINE_GENERAL: u32 = 0u;
 const SERIES_PIPELINE_LINE: u32 = 1u;
 const SERIES_PIPELINE_AREA: u32 = 2u;
+const SERIES_COLUMN_SEGMENTS: u32 = 4096u;
 struct SeriesDrawRec {
     @align(16) range: u32,
     chunk: u32,

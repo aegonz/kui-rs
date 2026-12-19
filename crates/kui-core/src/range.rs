@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kui_records::{
     FrameDelta, Paint, PropId, RANGE_MAX_POINTS, RangeId, RowIndex, RowKind, RowLocal,
+    SeriesDrawRec,
 };
 
 use crate::node::{NodeId, NodeRows};
@@ -171,6 +172,14 @@ pub struct RangeStats {
     /// Range lookups from Paint, one a series drawn: a window that draws
     /// no series makes none.
     pub paint_lookups: u64,
+    /// Checks that found a series too dense for its pixel columns:
+    /// [`SeriesDrawRec::COLUMN_SEGMENTS`] of its points in a row lie within
+    /// one column's reach (the line's width plus 4 pixels, as its last
+    /// Paint drew it), so a column may stop reading before the last
+    /// segments it needs and draw without their ink (F-1300 is the fix).
+    /// Paint checks, and Props when the points or the plot's x scale
+    /// change. A debug build panics instead.
+    pub dense: u64,
 }
 
 /// A rule a call broke.
@@ -213,6 +222,9 @@ struct PlotEntry {
     synced: u32,
     /// The owner's next plot, or [`NONE`].
     next: u32,
+    /// The map's x scale: the node's units a data unit, 0 for an empty
+    /// plot.
+    kx: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -232,6 +244,14 @@ struct Entry {
     /// revision reused for other points.
     #[cfg(debug_assertions)]
     checksum: u64,
+    /// The narrowest x extent, in data units, of
+    /// [`SeriesDrawRec::COLUMN_SEGMENTS`] points in a row of the points
+    /// last sent (infinite with fewer), worked out at each write.
+    span: f32,
+    /// The reach of one of the series' pixel columns, in the node's units,
+    /// as its last Paint drew it (0 before one): the line's width plus 4
+    /// pixels, over the window's scale.
+    reach: f32,
 }
 
 /// A node's first range and first plot, or [`NONE`].
@@ -343,6 +363,34 @@ impl RangeTable {
         RangeStats {
             live: self.entries.live as u64,
             ..self.stats
+        }
+    }
+
+    /// Count `owner`'s range `slot` as too dense for its pixel columns
+    /// when `span`, the narrowest extent of
+    /// [`SeriesDrawRec::COLUMN_SEGMENTS`] of its points in a row, mapped
+    /// by the plot's x scale `kx`, is under one column's `reach`: a debug
+    /// build panics. Within a pixel of where the columns fall, it may
+    /// count a series whose columns all just fit; a series thinned to 4
+    /// points a pixel is far from it.
+    #[track_caller]
+    fn check_dense(&mut self, owner: NodeId, slot: u8, span: f32, kx: f32, reach: f32) {
+        let extent = span * kx;
+        if kx > 0.0 && reach > 0.0 && extent < reach {
+            self.stats.dense += 1;
+            #[allow(
+                clippy::manual_assert,
+                reason = "it panics only in a debug build; a release build counts"
+            )]
+            if cfg!(debug_assertions) {
+                panic!(
+                    "{owner:?}'s series range {slot} is too dense for its pixel columns: {} of \
+                     its points in a row lie within {extent:.3} of the node's units, under the \
+                     {reach:.3} one column reaches, so a column may stop reading before the \
+                     segments it needs; thin the points (to 4 a pixel, say)",
+                    SeriesDrawRec::COLUMN_SEGMENTS
+                );
+            }
         }
     }
 
@@ -463,6 +511,7 @@ impl RangeTable {
     ) -> (RowLocal, bool) {
         let local = map.row(parent);
         let (fulls, synced) = (self.fulls, self.fulls.wrapping_add(u32::from(full)));
+        let kx = map.affine().map_or(0.0, |affine| affine[0][0]);
         let fresh = PlotEntry {
             owner,
             row,
@@ -470,11 +519,17 @@ impl RangeTable {
             written: local,
             synced,
             next: NONE,
+            kx,
         };
+        // Whether the x scale changed (or the plot is new): its series'
+        // density is checked again.
+        let mut rescaled = true;
         let changed = match self.find_plot(row) {
             Some(at) if self.plots.get(at).owner == owner => {
                 let plot = self.plots.get_mut(at);
                 plot.base = map.base;
+                rescaled = plot.kx.to_bits() != kx.to_bits();
+                plot.kx = kx;
                 let changed = plot.synced != fulls || plot.written != local;
                 plot.written = local;
                 plot.synced = synced;
@@ -498,6 +553,16 @@ impl RangeTable {
                 true
             }
         };
+        if rescaled {
+            let mut at = self.heads(owner).entries;
+            while at != NONE {
+                let entry = *self.entries.get(at);
+                if entry.plot == row {
+                    self.check_dense(owner, entry.slot, entry.span, kx, entry.reach);
+                }
+                at = entry.next;
+            }
+        }
         (local, changed)
     }
 
@@ -541,6 +606,7 @@ impl RangeTable {
             return Err(Misuse::OtherBase);
         }
         let base_y = plot_entry.base[1];
+        let kx = plot_entry.kx;
         if points.points.len() > RANGE_MAX_POINTS as usize {
             return Err(Misuse::TooLong);
         }
@@ -581,6 +647,8 @@ impl RangeTable {
                     next: self.heads(owner).entries,
                     #[cfg(debug_assertions)]
                     checksum: 0,
+                    span: f32::INFINITY,
+                    reach: 0.0,
                 });
                 self.heads_mut(owner).entries = at;
                 self.occupied = true;
@@ -602,10 +670,13 @@ impl RangeTable {
         entry.revision = points.revision;
         entry.base = points.base;
         entry.synced = synced;
+        entry.span = narrowest(points.points);
+        let (span, reach) = (entry.span, entry.reach);
         #[cfg(debug_assertions)]
         {
             entry.checksum = checksum(points.points);
         }
+        self.check_dense(owner, slot, span, kx, reach);
         self.stats.writes += 1;
         self.stats.point_bytes += size_of_val(points.points) as u64;
         Ok(true)
@@ -626,6 +697,7 @@ impl RangeTable {
             .write_range(entry.id, entry.plot, 0.0, &[], owner.in_band)
             .expect("no points fit");
         entry.revision = Revision::NONE;
+        entry.span = f32::INFINITY;
         self.stats.writes += 1;
     }
 
@@ -639,7 +711,11 @@ impl RangeTable {
     /// row the node no longer has (its rows were given a new block, and
     /// Paint runs before Props writes the range again) breaks no rule.
     /// `counted`: not a test's re-check, which counts nothing. A re-check
-    /// still makes the range when it is missing.
+    /// still makes the range when it is missing. `reach`: one of the
+    /// series' pixel columns' reach as this Paint draws it, in the node's
+    /// units (the line's width plus 4 pixels, over the window's scale),
+    /// kept for Props' checks and checked here
+    /// ([`RangeStats::dense`]).
     pub(crate) fn paint_id(
         &mut self,
         owner: NodeId,
@@ -647,19 +723,26 @@ impl RangeTable {
         slot: u8,
         plot: PropId,
         counted: bool,
+        reach: f32,
     ) -> Option<RangeId> {
         if counted {
             self.stats.paint_lookups += 1;
         }
         if let Some(at) = self.find_entry(owner, slot) {
-            let entry = self.entries.get(at);
+            let entry = self.entries.get_mut(at);
             if entry.plot != plot && own.iter().any(|id| id == entry.plot) {
                 if counted {
                     self.misuse(owner, Misuse::OtherPlot);
                 }
                 return None;
             }
-            return Some(entry.id);
+            entry.reach = reach;
+            let (id, span) = (entry.id, entry.span);
+            if counted && span.is_finite() {
+                let kx = self.find_plot(plot).map_or(0.0, |at| self.plots.get(at).kx);
+                self.check_dense(owner, slot, span, kx, reach);
+            }
+            return Some(id);
         }
         let id = self.make_id();
         let at = self.entries.insert(Entry {
@@ -673,6 +756,8 @@ impl RangeTable {
             next: self.heads(owner).entries,
             #[cfg(debug_assertions)]
             checksum: 0,
+            span: f32::INFINITY,
+            reach,
         });
         self.heads_mut(owner).entries = at;
         self.occupied = true;
@@ -762,4 +847,100 @@ fn checksum(points: &[[f32; 2]]) -> u64 {
         let word = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
         (hash ^ word).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+/// The narrowest x extent of [`SeriesDrawRec::COLUMN_SEGMENTS`] points in
+/// a row of `points` (a NaN x counts as no extent), or infinity with fewer.
+/// One pass over the points from the cap's on, on 8 lanes the compiler can
+/// keep in vector registers: a NaN compares false and is skipped, as
+/// [`f32::min`] would skip it.
+fn narrowest(points: &[[f32; 2]]) -> f32 {
+    let k = SeriesDrawRec::COLUMN_SEGMENTS as usize;
+    if points.len() < k {
+        return f32::INFINITY;
+    }
+    let (first, last) = (&points[..=points.len() - k], &points[k - 1..]);
+    let mut lanes = [f32::INFINITY; 8];
+    let (firsts, lasts) = (first.chunks_exact(8), last.chunks_exact(8));
+    let (first_rest, last_rest) = (firsts.remainder(), lasts.remainder());
+    for (a, e) in firsts.zip(lasts) {
+        for lane in 0..8 {
+            let d = e[lane][0] - a[lane][0];
+            if d < lanes[lane] {
+                lanes[lane] = d;
+            }
+        }
+    }
+    for (a, e) in first_rest.iter().zip(last_rest) {
+        let d = e[0] - a[0];
+        if d < lanes[0] {
+            lanes[0] = d;
+        }
+    }
+    lanes.into_iter().fold(f32::INFINITY, f32::min)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The narrowest extent by a plain scan, with [`f32::min`] skipping NaN.
+    fn plain(points: &[[f32; 2]]) -> f32 {
+        let k = SeriesDrawRec::COLUMN_SEGMENTS as usize;
+        points
+            .windows(k)
+            .map(|run| run[k - 1][0] - run[0][0])
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    /// Uneven points, `n` of them, their tightest run of the cap's count
+    /// ending at point `tight` (or none tighter than the rest).
+    fn uneven(n: usize, seed: u64, tight: Option<usize>) -> Vec<[f32; 2]> {
+        let mut state = seed;
+        let mut x = 0.0f32;
+        (0..n)
+            .map(|i| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let k = SeriesDrawRec::COLUMN_SEGMENTS as usize;
+                let close = tight.is_some_and(|end| i + k > end && i <= end);
+                x += if close {
+                    0.0001
+                } else {
+                    0.5 + (state >> 40) as f32 / (1u64 << 24) as f32
+                };
+                [x, 0.0]
+            })
+            .collect()
+    }
+
+    /// Every lane, the remainder and each end against the plain scan, at
+    /// counts around the cap and past it, with the tightest run at the
+    /// start, the end, inside the last eight, or nowhere in particular.
+    #[test]
+    fn narrowest_finds_the_tightest_run() {
+        let k = SeriesDrawRec::COLUMN_SEGMENTS as usize;
+        assert_eq!(narrowest(&uneven(k - 1, 1, None)), f32::INFINITY);
+        for n in [k, k + 1, k + 7, k + 8, k + 9, k + 100, 3 * k + 5] {
+            for (seed, tight) in [
+                (2, None),
+                (3, Some(k - 1)),
+                (4, Some(n - 1)),
+                (5, Some(n - 4)),
+                (6, Some(n / 2)),
+            ] {
+                let points = uneven(n, seed + n as u64, tight.filter(|&end| end >= k - 1));
+                assert_eq!(
+                    narrowest(&points).to_bits(),
+                    plain(&points).to_bits(),
+                    "{n} points, tightest run ending at {tight:?}"
+                );
+            }
+        }
+        // A NaN x is no extent, as f32::min takes it.
+        let mut points = uneven(k + 20, 7, Some(k + 10));
+        points[k + 3][0] = f32::NAN;
+        assert_eq!(narrowest(&points).to_bits(), plain(&points).to_bits());
+    }
 }

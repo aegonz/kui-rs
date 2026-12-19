@@ -1278,3 +1278,224 @@ fn a_series_painted_under_another_row_is_counted_and_draws_nothing() {
     assert_eq!(phases.range_stats().misuse, 1);
     assert_eq!(series_runs(&delta), 0);
 }
+
+/// A series too dense for its pixel columns: one whose column, as the
+/// series shader reads it, may hold more segments than the shader reads
+/// (`SeriesDrawRec::COLUMN_SEGMENTS`, 4,096). A debug build panics; a
+/// release build counts it (`RangeStats::dense`) and still writes and
+/// draws it. A plot 200 points wide at scale 1, its map 1:1 at first, and
+/// 4,400 points with 4,096 in a row spanning `span` / 1,000 of x: a 2 px
+/// line reaches 6 px a column, an area with no line 4 px.
+mod dense {
+    use super::*;
+
+    kui_core::state! {
+        struct DenseState {
+            /// 1,000 times the x that 4,096 points in a row span.
+            span: Local<u16>,
+            /// The x the plot shows, from 0.
+            extent: Local<u16>,
+            /// 10 times the line's width.
+            width: Local<u8>,
+            /// Not 0: an area with no line instead of the line.
+            area: Local<u8>,
+        }
+    }
+
+    const RECT: [f32; 4] = [0.0, 0.0, 200.0, 100.0];
+    const POINTS: usize = 4400;
+
+    struct Dense {
+        st: StateId<DenseState>,
+        rows_set: bool,
+        shown: Option<(u16, Revision)>,
+        points: Vec<[f32; 2]>,
+    }
+
+    impl Body for Dense {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            if !self.rows_set {
+                let node = cx.node();
+                cx.set_rows(node, 1).expect("rows");
+                self.rows_set = true;
+            }
+        }
+
+        fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            let state = rd.state(self.st);
+            let plot = Plot { row: 0, rect: RECT };
+            if *rd.local(&state.area) != 0 {
+                cx.series_area(plot, 0, Area::new(0.0, Paint::slot(2)));
+            } else {
+                let width = f32::from(*rd.local(&state.width)) / 10.0;
+                cx.series_line(plot, 0, Stroke::new(width), Paint::slot(1));
+            }
+        }
+
+        fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+            let state = rd.state(self.st);
+            let span = *rd.local(&state.span);
+            let extent = f64::from(*rd.local(&state.extent));
+            cx.set_plot(
+                0,
+                &PlotMap {
+                    rect: RECT,
+                    base: [0.0, 0.0],
+                    x: 0.0..extent,
+                    y: 0.0..1.0,
+                },
+            );
+            let revision = match self.shown {
+                Some((shown, revision)) if shown == span => revision,
+                _ => {
+                    let step = f32::from(span) / 1000.0 / 4095.0;
+                    self.points = (0..POINTS).map(|i| [i as f32 * step, 0.5]).collect();
+                    let revision = Revision::next();
+                    self.shown = Some((span, revision));
+                    revision
+                }
+            };
+            cx.set_points(
+                0,
+                0,
+                &Points {
+                    points: &self.points,
+                    base: [0.0, 0.0],
+                    revision,
+                },
+            );
+        }
+    }
+
+    /// A drawn chart: 4,096 points in a row span `span` / 1,000, and an
+    /// area with no line when `area`.
+    fn drawn(span: u16, area: bool) -> (Phases, StateId<DenseState>, FrameDelta) {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        phases.set_viewport(400, 200, 1.0);
+        let mut lease = phases.lease();
+        let st = lease.insert_state(|cx| DenseState {
+            span: cx.local(span),
+            extent: cx.local(200),
+            width: cx.local(20),
+            area: cx.local(u8::from(area)),
+        });
+        let root = lease.root();
+        lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(4)).segment(SegmentSpec {
+                    overlay: false,
+                    root: true,
+                }),
+                Dense {
+                    st,
+                    rows_set: false,
+                    shown: None,
+                    points: Vec::new(),
+                },
+            )
+            .expect("mounted");
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 1 << 20,
+            ..CAP
+        });
+        frame(&mut phases, true, &mut delta);
+        assert_eq!(delta.ranges().len(), 1, "the points went up");
+        assert_eq!(phases.range_stats().dense, 0, "not dense at first");
+        (phases, st, delta)
+    }
+
+    /// In a release build (a debug build panicked before): the series was
+    /// counted, and its points were written whole all the same.
+    fn counted(phases: &Phases, delta: &FrameDelta, wrote: bool) {
+        assert!(phases.range_stats().dense > 0, "counted as too dense");
+        let counts: Vec<_> = delta.ranges().iter().map(|w| w.count).collect();
+        let want = if wrote { vec![POINTS as u32] } else { vec![] };
+        assert_eq!(counts, want, "written as they are");
+    }
+
+    /// 4,096 points in a row over 6.03 px under a 2 px line's 6 px reach,
+    /// and over 4.03 px under an area's 4 px: every column fits, frame
+    /// after frame, and nothing is counted.
+    #[test]
+    fn a_series_just_under_the_limit_draws() {
+        for (span, area) in [(6030, false), (4030, true)] {
+            let (mut phases, st, mut delta) = drawn(span, area);
+            phases.lease().update(st, |s, m| s.extent.set(m, 199));
+            frame(&mut phases, false, &mut delta);
+            frame(&mut phases, true, &mut delta);
+            assert_eq!(phases.range_stats().dense, 0);
+        }
+    }
+
+    /// New points, 4,096 of them within 5.8 px (about 700 a pixel): Props
+    /// stops them.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "too dense for its pixel columns")
+    )]
+    fn denser_points() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| s.span.set(m, 5800));
+        frame(&mut phases, false, &mut delta);
+        counted(&phases, &delta, true);
+    }
+
+    /// The same points under a map that shows 210 x over the 200 px: the
+    /// 6.2 x are 5.9 px, and the plot's new map stops them.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "too dense for its pixel columns")
+    )]
+    fn a_map_that_shows_more_x() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| s.extent.set(m, 210));
+        frame(&mut phases, false, &mut delta);
+        counted(&phases, &delta, false);
+    }
+
+    /// The same points under a 2.4 px line, whose columns reach 6.4 px:
+    /// Paint stops them.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "too dense for its pixel columns")
+    )]
+    fn a_wider_line() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| s.width.set(m, 24));
+        frame(&mut phases, false, &mut delta);
+        counted(&phases, &delta, false);
+    }
+
+    /// A map that shows no x empties the plot: its series draw nothing, and
+    /// points however dense stop nothing.
+    #[test]
+    fn a_plot_with_no_x_range_stops_nothing() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| {
+            s.extent.set(m, 0);
+            s.span.set(m, 1000);
+        });
+        frame(&mut phases, false, &mut delta);
+        frame(&mut phases, true, &mut delta);
+        assert_eq!(phases.range_stats().dense, 0);
+    }
+
+    /// An area with no line reaches 4 px a column: 4,096 points in a row
+    /// within 3.8 px stop it.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "too dense for its pixel columns")
+    )]
+    fn an_area_with_no_line() {
+        let (mut phases, st, mut delta) = drawn(4200, true);
+        phases.lease().update(st, |s, m| s.span.set(m, 3800));
+        frame(&mut phases, false, &mut delta);
+        counted(&phases, &delta, true);
+    }
+}

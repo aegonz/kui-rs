@@ -329,6 +329,16 @@ impl SeriesDrawRec {
     /// The series pipeline for a run of flat areas with no line on top
     /// ([`crate::Run::SERIES_AREA`]).
     pub const PIPELINE_AREA: u32 = 2;
+    /// The segments the series shader reads for one pixel column, at
+    /// most. A column reads every segment within its reach: the line's
+    /// width plus 4 pixels, centred on the column. They all fit while no
+    /// 4,096 points in a row of the range lie closer together than that
+    /// reach (about 680 points a pixel for a 2 px line). A column whose
+    /// reach holds more stops after the first 4,096 and may draw without
+    /// the ink of the rest: kui-core counts such a series
+    /// (`RangeStats::dense`; a debug build panics), and F-1300 is the
+    /// scheduled fix. A series thinned to 4 points a pixel is far from it.
+    pub const COLUMN_SEGMENTS: u32 = 4096;
 
     const fn with_mode(range: u32, chunk: u32, paint: Paint, mode: u32, row: RowIndex) -> Self {
         Self {
