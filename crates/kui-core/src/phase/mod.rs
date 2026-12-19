@@ -152,6 +152,7 @@ pub use cx::{BuildCx, Marks, MeasureCx, PaintCx, PinSet, PlaceCx, PropsCx, Rd, S
 pub use dispatch::{CursorCx, EventCx, LastInput, TextInputCx};
 #[cfg(feature = "mutants")]
 pub use edges::EdgeMutant;
+pub use figure::FigureSize;
 pub use hit::HitIndex;
 #[cfg(feature = "mutants")]
 pub use hit::HitMutant;
@@ -171,7 +172,6 @@ pub use state::__state;
 pub use state::{
     ErasedStateId, Lens, LensAt, LensAtMut, MAX_OWNED, State, StateCx, StateId, Tracked, Untracked,
 };
-pub use figure::FigureSize;
 pub use text::{TextConfig, TextSize};
 pub use wake::WakeStats;
 
