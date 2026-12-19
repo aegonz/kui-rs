@@ -1034,13 +1034,10 @@ impl Tree {
         self.popups().is_some_and(|popups| popups.gone != 0)
     }
 
-    /// The pop-up rooted at `root` took the focus from `at`, its return
-    /// target (or its anchor, with none): `at`'s place, kept for its close
-    /// ([`Self::take_place`]).
+    /// Save `place` for the pop-up rooted at `root`, pruning gone roots.
     #[cold]
     #[inline(never)]
-    fn keep_place(&mut self, root: NodeId, at: NodeId) {
-        let place = TabPlace::of(&self.table, at);
+    fn save_place(&mut self, root: NodeId, place: TabPlace) {
         let table = &self.table;
         let Some(popups) = self
             .overlay
@@ -1058,6 +1055,23 @@ impl Tree {
         popups.places.push((root, place));
     }
 
+    /// The place the pop-up rooted at `root` kept when it took the focus,
+    /// without removing it.
+    fn saved_place(&self, root: NodeId) -> Option<TabPlace> {
+        let places = &self.popups()?.places;
+        places.iter().find(|&&(of, _)| of == root).map(|&(_, p)| p)
+    }
+
+    /// The pop-up rooted at `root` took the focus from `at`, its return
+    /// target (or its anchor, with none): `at`'s place, kept for its close
+    /// ([`Self::take_place`]).
+    #[cold]
+    #[inline(never)]
+    fn keep_place(&mut self, root: NodeId, at: NodeId) {
+        let place = TabPlace::of(&self.table, at);
+        self.save_place(root, place);
+    }
+
     /// A pop-up's close gives the focus to no node: neither its return
     /// target `ret` nor its `anchor` can take it (disabled, hidden or
     /// gone). Tab keeps its place, as `AppKit`'s does: the next Tab or
@@ -1065,13 +1079,13 @@ impl Tree {
     /// return target's place taken when the pop-up took the focus (the
     /// target itself while it is mounted, as if it held the focus, else
     /// where it was); with none (a pop-up that took no focus, and the
-    /// focus went in later), from `ret`, else `anchor`, while mounted. The
-    /// focus itself stays nowhere: no control the user did not pick gets
-    /// it. A place Tab cannot start from then (one under a modal root, or
-    /// in a pop-up) is passed over at that Tab ([`Phases::kept_tab_from`]);
-    /// with none, Tab starts at the first stop. A close with no place
-    /// keeps one an earlier close kept (a submenu's, closing with its
-    /// menu, after the menu's).
+    /// focus went in later), from `ret`, else `anchor`, while mounted and
+    /// not fading. The focus itself stays nowhere: no control the user did
+    /// not pick gets it. A place Tab cannot start from then (one under a
+    /// modal root, or in a pop-up) is passed over at that Tab
+    /// ([`Phases::kept_tab_from`]); with none, Tab starts at the first
+    /// stop. A close with no live, non-fading place keeps one an earlier
+    /// close kept (a submenu's, closing with its menu, after the menu's).
     #[cold]
     #[inline(never)]
     pub(super) fn keep_tab_place(
@@ -1080,9 +1094,16 @@ impl Tree {
         anchor: Option<NodeId>,
         place: Option<TabPlace>,
     ) {
-        let mounted = |node: &NodeId| self.table.contains(*node);
-        let place = place.or_else(|| {
-            let at = ret.filter(mounted).or_else(|| anchor.filter(mounted))?;
+        let live_node = |node: &NodeId| self.table.contains(*node) && !self.in_fading_root(*node);
+        let live_place = |place: &TabPlace| {
+            place
+                .levels
+                .iter()
+                .flatten()
+                .any(|&(node, _)| live_node(&node))
+        };
+        let place = place.filter(live_place).or_else(|| {
+            let at = ret.filter(live_node).or_else(|| anchor.filter(live_node))?;
             Some(TabPlace::of(&self.table, at))
         });
         if let Some(place) = place
@@ -2612,14 +2633,16 @@ impl Phases {
         let stale = self
             .pending_restore()
             .is_some_and(|node| tree.logically_in(node, root) || tree.in_fading_root(node));
-        if let Some(to) = ret
+        let target = ret
             .filter(|&node| takes(node))
-            .or_else(|| anchor.filter(|&node| takes(node)))
-        {
+            .or_else(|| anchor.filter(|&node| takes(node)));
+        // Always save Tab's place (and free the pop-up's slot): a restore
+        // that lands in `take_asked` clears it via `set_focus(Some(to))`;
+        // one that fails (hidden in Layout, invalidated in Dismiss) keeps it.
+        let place = self.tree.take_place(root);
+        self.tree.keep_tab_place(ret, anchor, place);
+        if let Some(to) = target {
             self.ask_restore(to, stale);
-        } else {
-            let place = self.tree.take_place(root);
-            self.tree.keep_tab_place(ret, anchor, place);
         }
     }
 
@@ -2636,6 +2659,8 @@ impl Phases {
             .focused()
             .filter(|&node| self.tree.table.contains(node));
         let mut ret = live.or_else(|| self.pending_restore());
+        let mut closing_root = None;
+        let mut closing_took = false;
         for _ in 0..MAX_POPUPS {
             let tree = &self.tree;
             let closing = ret.and_then(|node| {
@@ -2647,6 +2672,8 @@ impl Phases {
             let Some(closing) = closing else {
                 break;
             };
+            closing_root = closing.root;
+            closing_took = closing.took;
             ret = closing.ret;
         }
         if let Some(popups) = self.tree.popups_mut() {
@@ -2656,12 +2683,23 @@ impl Phases {
             return;
         }
         // Where the focus came from, for Tab once its close has no node to
-        // give it back to.
+        // give it back to. Carry over a closing pop-up's saved place when
+        // its return target is already gone (either still in `places`, or
+        // already moved to `tab_from` by `sweep_popups`), and never record
+        // an unmounted node.
         let anchor = || {
             let popups = self.tree.popups()?;
             popups.list[i].spec.anchor.anchor_node()
         };
-        if let Some(at) = ret.or_else(anchor) {
+        let mounted = |node: &NodeId| self.tree.table.contains(*node);
+        if let Some(at) = ret.filter(mounted) {
+            self.tree.keep_place(root, at);
+        } else if let Some(place) = closing_root
+            .and_then(|prev| self.tree.saved_place(prev))
+            .or_else(|| closing_took.then(|| self.tree.tab_from()).flatten())
+        {
+            self.tree.save_place(root, place);
+        } else if let Some(at) = anchor().filter(mounted) {
             self.tree.keep_place(root, at);
         }
         let to = self

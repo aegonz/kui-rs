@@ -2514,7 +2514,7 @@ impl Phases {
     pub(super) fn take_asked(&mut self, stamp: Stamp, now: Instant) {
         // Nothing asked returns at once, the common case: a focus in a
         // fading pop-up always has an ask waiting, its retire's at least.
-        let ask = match std::mem::replace(&mut self.input.asked, Asked::No) {
+        let (ask, is_restore) = match std::mem::replace(&mut self.input.asked, Asked::No) {
             Asked::No => {
                 debug_assert!(
                     !self
@@ -2530,18 +2530,18 @@ impl Phases {
                 self.tree.drop_tab_place();
                 return self.set_focus(None, FocusCause::Program, stamp, now);
             }
-            Asked::To(node, by) => Some((node, by)),
+            Asked::To(node, by) => (Some((node, by)), false),
             // Still waiting, so the focus has not moved since the close.
-            Asked::Restore(node) => Some((node, FocusCause::Program)),
+            Asked::Restore(node) => (Some((node, FocusCause::Program)), true),
             // It moves nothing itself; the check below does.
-            Asked::Retire => None,
+            Asked::Retire => (None, false),
         };
         if let Some((node, by)) = ask
             && has(&self.tree.table, node, NodeFlags::FOCUSABLE)
         {
             let shown = self.tree.entries[node.index() as usize].committed.is_some()
                 || !hidden(&self.tree, node);
-            if shown || self.wants_frame() {
+            if shown || (!is_restore && self.wants_frame()) {
                 // Trust is for a move: an ask for the focus itself, once
                 // hidden, does not renew it.
                 let moves = self.tree.focus != Some(node);

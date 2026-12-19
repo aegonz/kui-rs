@@ -418,6 +418,15 @@ struct Acts {
     /// The port holds a leaf before the anchor and one after it, both
     /// Tab stops ([`Win::flanks`]).
     flank: bool,
+    /// A pop-up's root, hearing its dismissal, disables this node
+    /// (`NodeFlags::POINTER`).
+    disables: Option<NodeId>,
+    /// `Port::measure` skips measuring this child (hides it in Layout).
+    hide_node: Option<NodeId>,
+    /// Focus rule for a submenu declared by a panel.
+    sub_focus: Focus,
+    /// Dismissal rules for a submenu declared by a panel.
+    sub_dismiss: Dismiss,
 }
 
 impl Acts {
@@ -434,6 +443,10 @@ impl Acts {
         by_move: false,
         hears_next: false,
         flank: false,
+        disables: None,
+        hide_node: None,
+        sub_focus: Focus::Keep,
+        sub_dismiss: Dismiss::NONE,
     };
 }
 
@@ -469,9 +482,12 @@ struct Port;
 
 impl Body for Port {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let hide = ACTS.with(std::cell::Cell::get).hide_node;
         let mut child = cx.first_child();
         while let Some(at) = child {
-            cx.measure(at, Constraints::loose(Size::new(PORT_AT[2], PORT_AT[3])));
+            if hide != Some(at) {
+                cx.measure(at, Constraints::loose(Size::new(PORT_AT[2], PORT_AT[3])));
+            }
             child = cx.next_sibling(at);
         }
         Size::new(PORT_AT[2], PORT_AT[3])
@@ -562,10 +578,13 @@ impl Body for Leaf {
         };
         let me = cx.node();
         let log = Arc::clone(&self.log);
+        let acts = ACTS.with(std::cell::Cell::get);
         let pop = Pop {
             tier,
             place: Place::new(Side::Right),
             panel: [50.0, 50.0],
+            focus: acts.sub_focus,
+            dismiss: acts.sub_dismiss,
             exit: panel.exit,
             ..Pop::new(panel.key + 100)
         };
@@ -664,6 +683,11 @@ impl Body for Host {
                 }
                 if let Some(node) = acts.unmounts {
                     cx.lease().unmount(node).expect("the node unmounts");
+                }
+                if let Some(node) = acts.disables {
+                    cx.lease()
+                        .set_flags(node, NodeFlags::POINTER)
+                        .expect("the node stays mounted");
                 }
                 if host.hears {
                     cx.lease().update(host.st, |ui, marks| {
@@ -2590,6 +2614,279 @@ fn a_close_with_no_node_to_give_the_focus_keeps_tabs_place() {
         w.send(&[]);
         w.send(&tab(false));
         assert_eq!(w.focused(), Some(before), "moved {moved}: from the start");
+    }
+}
+
+/// A submenu closing together with its menu (orphaned unmount, or fading
+/// dismissal with a disabled opener) preserves the menu's kept Tab place
+/// rather than clobbering it with the submenu's dead or fading opener.
+/// Closing only the submenu while its menu stays live keeps the item's
+/// place inside the menu.
+#[test]
+fn a_submenu_closing_with_its_menu_keeps_the_menus_tab_place() {
+    // 1. Orphaned unmount (menu opener gone while focus is in submenu).
+    // 2. Fading dismissal (menu and submenu dismiss together while opener is disabled).
+    for fading in [false, true] {
+        for back in [false, true] {
+            acts(|acts| {
+                *acts = Acts::NONE;
+                acts.flank = true;
+                acts.sub_focus = Focus::Into;
+                acts.sub_dismiss = if fading {
+                    Dismiss::ANY_KEY
+                } else {
+                    Dismiss::NONE
+                };
+            });
+            let menu = Pop {
+                focus: Focus::Into,
+                sub: Some(Tier::Float),
+                dismiss: if fading {
+                    Dismiss::ANY_KEY
+                } else {
+                    Dismiss::NONE
+                },
+                exit: if fading { 100 } else { 0 },
+                ..Pop::new(1)
+            };
+            let mut win = Win::new(Some([20.0, 20.0]), vec![]);
+            let (anchor, (before, after_node)) = (win.anchor(), win.flanks());
+            win.phases.lease().focus(Some(anchor));
+            win.send(&[]);
+            win.set_pops(vec![menu]);
+            let start = Instant::now();
+            win.frame_at(false, start);
+            win.phases.rehover(start);
+            assert_eq!(win.stats().open, 2, "control: menu and submenu open");
+            let roots = win.popup_roots();
+            let sub_panel = win.panel(roots[1]);
+            assert_eq!(win.focused(), Some(sub_panel), "control: focus in submenu");
+            if fading {
+                win.phases
+                    .lease()
+                    .set_flags(anchor, NodeFlags::POINTER)
+                    .expect("mounted");
+                win.send_at(&press(Key::Character('a')), start);
+                assert_eq!(win.focused(), None, "fading: focus goes nowhere");
+                win.send_at(&tab(back), start);
+            } else {
+                win.set_anchor(None);
+                win.frame();
+                win.send(&[]);
+                win.settle();
+                assert!(win.popup_roots().is_empty(), "control: both closed");
+                assert_eq!(win.focused(), None, "orphaned: focus goes nowhere");
+                win.send(&tab(back));
+            }
+            let expected = if back { before } else { after_node };
+            assert_eq!(
+                win.focused(),
+                Some(expected),
+                "fading {fading}, back {back}"
+            );
+        }
+    }
+
+    // 3. Control: submenu closes alone while menu stays live and its opener is disabled.
+    acts(|acts| {
+        *acts = Acts::NONE;
+        acts.flank = true;
+        acts.sub_focus = Focus::Into;
+        acts.sub_dismiss = Dismiss::ANY_KEY;
+    });
+    let menu = Pop {
+        focus: Focus::Into,
+        keys: true,
+        second: true,
+        ..Pop::new(1)
+    };
+    let mut win = Win::new(Some([20.0, 20.0]), vec![]);
+    let anchor = win.anchor();
+    win.phases.lease().focus(Some(anchor));
+    win.send(&[]);
+    win.set_pops(vec![menu]);
+    win.settle();
+    let menu_panel = win.panel(win.only_root());
+    assert_eq!(win.focused(), Some(menu_panel), "control: focus in menu");
+    win.set_pops(vec![Pop {
+        sub: Some(Tier::Float),
+        ..menu
+    }]);
+    win.settle();
+    assert_eq!(win.stats().open, 2, "control: menu and submenu open");
+    let menu_second = win
+        .phases
+        .tree
+        .table
+        .node(menu_panel)
+        .and_then(crate::node::NodeRef::next_sibling)
+        .expect("second");
+    win.phases
+        .lease()
+        .set_flags(menu_panel, NodeFlags::POINTER)
+        .expect("mounted");
+    win.send(&press(Key::Character('a')));
+    assert_eq!(win.stats().open, 1, "control: only submenu closed");
+    assert_eq!(win.focused(), None, "no focus in menu");
+    win.send(&tab(false));
+    assert_eq!(
+        win.focused(),
+        Some(menu_second),
+        "submenu place inside menu"
+    );
+}
+
+/// A replacing pop-up whose inherited return target is already gone carries
+/// over the closing pop-up's saved place instead of recording an all-`None`
+/// `TabPlace`.
+#[test]
+fn a_replacing_pop_up_carries_over_its_predecessors_saved_place() {
+    acts(|acts| {
+        *acts = Acts::NONE;
+        acts.flank = true;
+    });
+    let first_pop = Pop {
+        focus: Focus::Into,
+        exit: 100,
+        ..Pop::new(1)
+    };
+    let replacement = Pop {
+        focus: Focus::Into,
+        modal: true,
+        tier: Tier::Modal,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(2)
+    };
+    let mut win = Win::new(Some([20.0, 20.0]), vec![]);
+    let (anchor, (_before, after_node)) = (win.anchor(), win.flanks());
+    win.phases.lease().focus(Some(anchor));
+    win.send(&[]);
+    win.set_pops(vec![first_pop]);
+    let start = Instant::now();
+    win.frame_at(false, start);
+    win.phases.rehover(start);
+    // In one frame: drop `anchor` (owed AnchorGone, not orphaned since Holder owns it)
+    // and open `replacement` while focus is still inside `first_pop`.
+    win.set_anchor(None);
+    win.set_pops(vec![replacement]);
+    win.frame_at(false, after(start, 20));
+    win.phases.rehover(after(start, 20));
+    assert!(
+        !win.phases.nodes().contains(anchor),
+        "control: anchor unmounted before replacement closed"
+    );
+    assert_eq!(win.stats().open, 1, "control: replacement open");
+    let rep_root = win
+        .popup_roots()
+        .into_iter()
+        .last()
+        .expect("replacement root");
+    assert_eq!(
+        win.focused(),
+        Some(win.panel(rep_root)),
+        "control: focus moved into replacement"
+    );
+    win.set_pops(vec![]);
+    win.frame_at(false, after(start, 200));
+    win.phases.rehover(after(start, 200));
+    assert_eq!(win.focused(), None, "replacement closed with no focus");
+    win.send_at(&tab(false), after(start, 200));
+    assert_eq!(win.focused(), Some(after_node), "carried-over place");
+}
+
+/// A return target hidden in Layout during the same frame a pop-up closes
+/// (with or without fade) must not take trusted focus and must keep Tab's
+/// place.
+#[test]
+fn a_same_frame_hide_of_the_return_target_keeps_tabs_place() {
+    for fading in [false, true] {
+        for back in [false, true] {
+            acts(|acts| {
+                *acts = Acts::NONE;
+                acts.flank = true;
+            });
+            let into = Pop {
+                focus: Focus::Into,
+                exit: if fading { 100 } else { 0 },
+                ..Pop::new(1)
+            };
+            let mut win = Win::new(Some([20.0, 20.0]), vec![]);
+            let (anchor, (before, after_node)) = (win.anchor(), win.flanks());
+            win.phases.lease().focus(Some(anchor));
+            win.send(&[]);
+            win.set_pops(vec![into]);
+            let start = Instant::now();
+            win.frame_at(false, start);
+            win.phases.rehover(start);
+            assert_eq!(win.focused(), Some(win.panel(win.only_root())));
+
+            // In one frame: close the pop-up and skip measuring `anchor`.
+            acts(|acts| {
+                acts.flank = true;
+                acts.hide_node = Some(anchor);
+            });
+            win.set_pops(vec![]);
+            win.phases.set_viewport(1000, 801, 1.0);
+            win.frame_at(false, after(start, 10));
+            win.phases.rehover(after(start, 10));
+            assert!(
+                win.phases.tree.entries[anchor.index() as usize]
+                    .committed
+                    .is_none(),
+                "control: anchor hidden by Layout"
+            );
+            assert_eq!(win.focused(), None, "hidden target takes no focus");
+            win.send_at(&tab(back), after(start, 10));
+            let expected = if back { before } else { after_node };
+            assert_eq!(
+                win.focused(),
+                Some(expected),
+                "fading {fading}, back {back}"
+            );
+        }
+    }
+}
+
+/// A `Dismiss` handler that disables or unmounts the return target after
+/// `restore_focus` ran still keeps Tab's place.
+#[test]
+fn a_dismiss_handler_invalidating_the_return_target_keeps_tabs_place() {
+    for unmount in [false, true] {
+        for back in [false, true] {
+            acts(|acts| {
+                *acts = Acts::NONE;
+                acts.flank = true;
+            });
+            let into = Pop {
+                focus: Focus::Into,
+                dismiss: Dismiss::ANY_KEY,
+                ..Pop::new(1)
+            };
+            let mut win = Win::new(Some([20.0, 20.0]), vec![]);
+            let (anchor, (before, after_node)) = (win.anchor(), win.flanks());
+            win.phases.lease().focus(Some(anchor));
+            win.send(&[]);
+            win.set_pops(vec![into]);
+            win.settle();
+            acts(|acts| {
+                acts.flank = true;
+                if unmount {
+                    acts.unmounts = Some(anchor);
+                } else {
+                    acts.disables = Some(anchor);
+                }
+            });
+            win.send(&press(Key::Character('a')));
+            win.settle();
+            assert_eq!(win.focused(), None, "invalidated target takes no focus");
+            win.send(&tab(back));
+            let expected = if back { before } else { after_node };
+            assert_eq!(
+                win.focused(),
+                Some(expected),
+                "unmount {unmount}, back {back}"
+            );
+        }
     }
 }
 
