@@ -540,6 +540,14 @@ mod tests {
     use crate::upload::Fence;
     use kui_records::PropId;
 
+    /// The series shader splits a header's third word where the store
+    /// packs it.
+    #[test]
+    fn the_series_shader_reads_the_count_bits_the_store_packs() {
+        let line = format!("const SERIES_COUNT_BITS: u32 = {COUNT_BITS}u;");
+        assert!(crate::kinds::SERIES_WGSL.contains(&line), "{line}");
+    }
+
     fn frame(done: u64, last: u64, in_place: bool) -> Frame {
         Frame {
             fence: Fence { done, last },

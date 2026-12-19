@@ -8,12 +8,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use image::RgbaImage;
 use kui_oracle::{
-    Glyphs, Item, OracleFrame, OracleReport, OracleTolerance, Scene, clip_share, decode, encode,
-    unorm,
+    Glyphs, Item, OracleFrame, OracleReport, OracleTolerance, Sampling, Scene, SeriesRange,
+    clip_share, decode, encode, unorm,
 };
 use kui_records::{
     AA_PAD_PX, DashEntry, DeltaFlags, FrameDelta, Layer, LineRec, PaletteEntry, PropId, QuadRec,
-    RowIndex, RowKind, RowLocal, RowResolved, SegmentHeader, SegmentId,
+    RangeId, RowIndex, RowKind, RowLocal, RowResolved, SegmentHeader, SegmentId, SeriesDrawRec,
 };
 use kui_render::{
     ApplyReport, DeviceOptions, DeviceShared, FrameReport, RetainedTarget, SLIM_MIN, WindowConfig,
@@ -744,7 +744,28 @@ pub struct OracleScene {
     /// The window's scale (1 unless set): where a line that snaps only on
     /// scale snaps.
     pub scale: f32,
+    /// The series ranges, by range index: each one's plot row, base y and
+    /// points (an empty one is not written).
+    pub ranges: Vec<SceneRange>,
+    /// The series shader's column walk the oracle models
+    /// ([`SeriesRange::walk`]); `None` (the default) draws the rule.
+    pub walk: Option<usize>,
 }
+
+/// A series range of an [`OracleScene`].
+#[derive(Clone, Debug, Default)]
+pub struct SceneRange {
+    /// Its plot row's index in the scene's rows.
+    pub plot: usize,
+    /// The plot base's y.
+    pub base_y: f32,
+    /// The points, x and y less the base, a NaN y for a gap marker.
+    pub points: Vec<[f32; 2]>,
+}
+
+/// A series run's bounds: the whole plane, as paint records them (the plot
+/// row's clip box cuts it).
+pub const SERIES_BOUNDS: [f32; 4] = [-1.0e30, -1.0e30, 1.0e30, 1.0e30];
 
 impl OracleScene {
     /// An empty `width` × `height` scene whose row 0 is `root`.
@@ -756,6 +777,34 @@ impl OracleScene {
             palette,
             segments: Vec::new(),
             scale: 1.0,
+            ranges: Vec::new(),
+            walk: None,
+        }
+    }
+
+    /// Range `index`: `points` under plot row `plot`, its base's y `base_y`.
+    pub fn set_range(&mut self, index: usize, plot: usize, base_y: f32, points: Vec<[f32; 2]>) {
+        if self.ranges.len() <= index {
+            self.ranges.resize(index + 1, SceneRange::default());
+        }
+        self.ranges[index] = SceneRange {
+            plot,
+            base_y,
+            points,
+        };
+    }
+
+    /// Write every range with points.
+    pub fn write_ranges(&self, delta: &mut FrameDelta) {
+        for (index, range) in self.ranges.iter().enumerate() {
+            if range.points.is_empty() {
+                continue;
+            }
+            let id = RangeId::new(index as u32, 1).expect("small index");
+            let plot = PropId::new(range.plot as u32, 0).expect("small index");
+            delta
+                .write_range(id, plot, range.base_y, &range.points, false)
+                .expect("the range fits");
         }
     }
 
@@ -782,8 +831,43 @@ impl OracleScene {
         let mut segment = delta.begin_segment(header);
         let mut quads: Vec<QuadRec> = Vec::new();
         let mut lines: Vec<LineRec> = Vec::new();
+        let mut series: Vec<SeriesDrawRec> = Vec::new();
+        let flush_series = |segment: &mut kui_records::SegmentRecorder<'_>,
+                            series: &mut Vec<SeriesDrawRec>| {
+            if series.is_empty() {
+                return;
+            }
+            let flags = series
+                .iter()
+                .fold(u8::MAX, |flags, draw| flags & draw.run_class());
+            let pad = series
+                .iter()
+                .fold(0.0f32, |pad, draw| pad.max(draw.width * 0.5));
+            segment
+                .push_with_bounds_flagged(series, SERIES_BOUNDS, pad, flags)
+                .expect("one row");
+            series.clear();
+        };
         for item in &self.segments[index] {
+            if !matches!(item, Item::Series(_)) {
+                flush_series(&mut segment, &mut series);
+            }
             match item {
+                Item::Series(draw) => {
+                    if !quads.is_empty() {
+                        segment.push(&quads);
+                        quads.clear();
+                    }
+                    if !lines.is_empty() {
+                        segment.push(&lines);
+                        lines.clear();
+                    }
+                    // One run a range: a series' chunks, in order.
+                    if series.last().is_some_and(|last| last.range != draw.range) {
+                        flush_series(&mut segment, &mut series);
+                    }
+                    series.push(*draw);
+                }
                 Item::Quad(quad) => {
                     if !lines.is_empty() {
                         segment.push(&lines);
@@ -815,6 +899,7 @@ impl OracleScene {
                 }
             }
         }
+        flush_series(&mut segment, &mut series);
         if !quads.is_empty() {
             segment.push(&quads);
         }
@@ -841,6 +926,7 @@ impl OracleScene {
             self.write_row(&mut delta, index);
         }
         delta.write_palette(0, &self.palette).expect("palette fits");
+        self.write_ranges(&mut delta);
         delta
     }
 
@@ -862,6 +948,7 @@ impl OracleScene {
             self.write_row(&mut delta, index);
         }
         delta.write_palette(0, &self.palette).expect("palette fits");
+        self.write_ranges(&mut delta);
         delta
     }
 
@@ -875,7 +962,16 @@ impl OracleScene {
         let rows = self.resolved_rows();
         let dashes = DashEntry::default_table();
         let items: Vec<Item> = self.segments.concat();
-        kui_oracle::render_with_glyphs(
+        let ranges: Vec<SeriesRange<'_>> = self
+            .ranges
+            .iter()
+            .map(|range| SeriesRange {
+                points: &range.points,
+                base_y: range.base_y,
+                walk: self.walk,
+            })
+            .collect();
+        kui_oracle::render_with_ranges(
             &Scene {
                 width: self.width,
                 height: self.height,
@@ -888,7 +984,9 @@ impl OracleScene {
                 scale: self.scale,
                 slots: &[],
             },
+            &ranges,
             &items,
+            Sampling::Native,
         )
     }
 

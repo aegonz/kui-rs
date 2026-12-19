@@ -13,10 +13,13 @@
 //! `kui-render`'s pixel tests draw is covered: quads (fill, radii, inset
 //! border, shadow), lines (width, caps, dashes) and glyphs (a coverage
 //! raster placed, filtered under a transformed row, and tinted:
-//! [`render_with_glyphs`]). Each record is clipped to its row's device box
-//! ([`RowResolved::clip_box`]) as the shaders clip it: what it adds to a
-//! pixel is multiplied by the pixel's share inside the box
-//! ([`clip_share`]), the exact area of the pixel inside it.
+//! [`render_with_glyphs`]) and series draws (lines, areas and areas with a
+//! line, from their ranges' points: [`render_with_ranges`], worked out by
+//! the series rule on thin columns, not by tiny-skia). Each record is
+//! clipped to its row's device box ([`RowResolved::clip_box`]) as the
+//! shaders clip it: what it adds to a pixel is multiplied by the pixel's
+//! share inside the box ([`clip_share`]), the exact area of the pixel
+//! inside it.
 //!
 //! An outline's coverage is tiny-skia's own anti-aliasing, four rows and
 //! four columns a pixel, unless [`render_sampled`] asks for
@@ -35,10 +38,11 @@ mod compare;
 mod glyph;
 mod line;
 mod quad;
+mod series;
 
 use image::RgbaImage;
 use kui_records::{
-    DashEntry, GlyphRec, LineRec, PaletteEntry, QuadRec, Record, RowResolved, flags,
+    DashEntry, GlyphRec, LineRec, PaletteEntry, QuadRec, Record, RowResolved, SeriesDrawRec, flags,
 };
 
 pub use canvas::{
@@ -46,6 +50,7 @@ pub use canvas::{
 };
 pub use compare::{OracleFailure, OracleReport, OracleTolerance, PixelClass, delta};
 pub use glyph::{GlyphSlot, Glyphs};
+pub use series::{SERIES_COLUMNS, SeriesRange};
 
 use crate::quad::Edge;
 
@@ -77,6 +82,8 @@ pub enum Item {
     Line(LineRec),
     /// A glyph, drawn from its slot ([`render_with_glyphs`]).
     Glyph(GlyphRec),
+    /// A series draw, from its range ([`render_with_ranges`]).
+    Series(SeriesDrawRec),
 }
 
 impl From<QuadRec> for Item {
@@ -88,6 +95,12 @@ impl From<QuadRec> for Item {
 impl From<LineRec> for Item {
     fn from(line: LineRec) -> Self {
         Self::Line(line)
+    }
+}
+
+impl From<SeriesDrawRec> for Item {
+    fn from(draw: SeriesDrawRec) -> Self {
+        Self::Series(draw)
     }
 }
 
@@ -157,6 +170,18 @@ pub fn render_sampled(
     items: &[Item],
     sampling: Sampling,
 ) -> OracleFrame {
+    render_with_ranges(scene, glyphs, &[], items, sampling)
+}
+
+/// As [`render_sampled`], each series draw read from `ranges` by its range
+/// index (a range past them draws nothing).
+pub fn render_with_ranges(
+    scene: &Scene<'_>,
+    glyphs: &Glyphs<'_>,
+    ranges: &[SeriesRange<'_>],
+    items: &[Item],
+    sampling: Sampling,
+) -> OracleFrame {
     let frame = PixelRect::frame(scene.width, scene.height);
     let mut canvas = Canvas::new(frame);
     for y in 0..frame.bottom {
@@ -169,6 +194,7 @@ pub fn render_sampled(
             Item::Quad(quad) => draw_quad(&mut canvas, scene, quad, sampling),
             Item::Line(line) => draw_line(&mut canvas, scene, glyphs.scale, line, sampling),
             Item::Glyph(glyph) => draw_glyph(&mut canvas, scene, glyphs, glyph),
+            Item::Series(draw) => series::draw_series(&mut canvas, scene, ranges, draw),
         }
     }
     let image = canvas.to_image();

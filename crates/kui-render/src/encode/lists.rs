@@ -3918,22 +3918,31 @@ mod tests {
             let read = ordered.find("_vertex(vertex, record").expect("reads");
             assert!(test < read, "{entry} tests SKIP before it reads");
         }
-        // Series draws: a spare slot reads no record (record 0 would draw
-        // again, a second blend over its pixels).
-        let series = crate::kinds::SERIES_WGSL
-            .split("fn vs_ordered(")
-            .nth(1)
-            .and_then(|rest| rest.split("\n}\n").next())
-            .expect("series draws have their ordered entry point");
-        let skip = series
-            .split("if kui_skipped(record) {")
-            .nth(1)
-            .and_then(|rest| rest.split('}').next())
-            .expect("tests SKIP");
-        assert!(
-            !skip.contains("series_vertex(") && !skip.contains("kui_series_draws"),
-            "a spare slot reads no series record: {skip}"
-        );
-        assert!(series.contains("return series_vertex(record);"));
+        // Series draws, each pipeline's: a spare slot reads no record
+        // (record 0 would draw again, a second blend over its pixels).
+        for entry in [
+            "fn vs_ordered(",
+            "fn vs_ordered_line(",
+            "fn vs_ordered_area(",
+        ] {
+            let series = crate::kinds::SERIES_WGSL
+                .split(entry)
+                .nth(1)
+                .and_then(|rest| rest.split("\n}\n").next())
+                .expect("each series pipeline has its ordered entry point");
+            let skip = series
+                .split("if kui_skipped(record) {")
+                .nth(1)
+                .and_then(|rest| rest.split('}').next())
+                .expect("tests SKIP");
+            assert!(
+                !skip.contains("series_vertex(") && !skip.contains("kui_series_draws"),
+                "{entry}: a spare slot reads no series record: {skip}"
+            );
+            assert!(
+                series.contains("series_vertex(record, vi)"),
+                "{entry} reads its record"
+            );
+        }
     }
 }

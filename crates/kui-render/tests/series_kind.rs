@@ -1,5 +1,5 @@
 //! Series draws as a drawn kind: each pipeline draws its records' strips
-//! (34 vertices a line's, 40 an area's) and, empty for now, no pixel, in a
+//! (34 vertices a line's, 40 an area's) and, with no range written, no pixel, in a
 //! frame drawn whole or damaged; a run that changes mode draws in its new
 //! pipeline. The slotted group binds each series slab once the window
 //! makes it, and binds it again when it grows; before, the slot table
@@ -127,7 +127,10 @@ fn each_series_mode_draws_its_strips_and_no_pixel() {
         "lines' strips, areas', an area with a line's, and a mixed run's in the pipeline \
          that draws every record"
     );
-    assert_eq!(pixels, empty, "the empty pipelines draw nothing");
+    assert_eq!(
+        pixels, empty,
+        "records whose range holds no points draw nothing"
+    );
     let (vertices, pixels) = draw(&mut window, &target, &shared, &scene(&runs, Some(quad())));
     assert_eq!(vertices - none, 3 * 34 + 5 * 40 + 4, "and the quad's strip");
     assert_ne!(pixels, empty, "the quad draws");

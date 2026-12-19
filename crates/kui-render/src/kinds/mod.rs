@@ -557,52 +557,22 @@ fn pipeline(
     })
 }
 
-/// The series draws' shader, empty for now: it reads each record and puts
-/// every vertex of its strip past the clip box's right edge, so a series
-/// draw changes no pixel; a spare slot of the order ring reads no record.
-/// The override constant `SERIES_PIPELINE` gives each pipeline its index
-/// (one of [`PIPE_GENERAL`], [`PIPE_LINE`], [`PIPE_AREA`], which the
-/// prelude names `SERIES_PIPELINE_GENERAL` and so on); with no default, a
-/// pipeline made without it fails.
-pub(crate) const SERIES_WGSL: &str = "
-override SERIES_PIPELINE: u32;
+/// The series draws' shader (`shaders/series.wgsl`): each record draws 16
+/// device columns of its range under its plot row. The override constant
+/// `SERIES_PIPELINE` gives each pipeline its index (one of
+/// [`PIPE_GENERAL`], [`PIPE_LINE`], [`PIPE_AREA`], which the prelude names
+/// `SERIES_PIPELINE_GENERAL` and so on); with no default, a pipeline made
+/// without it fails. Each pipeline has its own entry points
+/// ([`SERIES_ENTRY_POINTS`]), which hand on only what its mode reads.
+pub(crate) const SERIES_WGSL: &str = include_str!("../shaders/series.wgsl");
 
-struct SeriesOut {
-    @builtin(position) position: vec4<f32>,
-}
-
-fn series_off_clip() -> SeriesOut {
-    var out: SeriesOut;
-    out.position = vec4<f32>(2.0, 2.0, 0.0, 1.0);
-    return out;
-}
-
-fn series_vertex(record: u32) -> SeriesOut {
-    let draw = kui_series_draws[record];
-    var out: SeriesOut;
-    out.position = vec4<f32>(2.0 + f32(SERIES_PIPELINE), 2.0 + f32(min(draw.chunk, 1u)), 0.0, 1.0);
-    return out;
-}
-
-@vertex
-fn vs_direct(@builtin(instance_index) instance: u32) -> SeriesOut {
-    return series_vertex(instance);
-}
-
-@vertex
-fn vs_ordered(@builtin(instance_index) instance: u32) -> SeriesOut {
-    let record = fetch_index(instance);
-    if kui_skipped(record) {
-        return series_off_clip();
-    }
-    return series_vertex(record);
-}
-
-@fragment
-fn fs_series(input: SeriesOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0);
-}
-";
+/// The series pipelines' entry points `[direct, ordered, fragment]`, by
+/// index.
+const SERIES_ENTRY_POINTS: [[&str; 3]; SERIES_PIPES] = [
+    [bindings::VS_DIRECT, bindings::VS_ORDERED, "fs_series"],
+    ["vs_direct_line", "vs_ordered_line", "fs_series_line"],
+    ["vs_direct_area", "vs_ordered_area", "fs_series_area"],
+];
 
 /// The series pipelines from one module, by index ([`PIPE_GENERAL`],
 /// [`PIPE_LINE`], [`PIPE_AREA`]), each with the override value it was made
@@ -621,7 +591,7 @@ fn series_pipelines(
             &module,
             over,
             "kui series",
-            [bindings::VS_DIRECT, bindings::VS_ORDERED, "fs_series"],
+            SERIES_ENTRY_POINTS[pipe],
             &constants,
         )
     });
