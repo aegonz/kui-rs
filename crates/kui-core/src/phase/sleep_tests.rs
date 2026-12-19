@@ -1915,3 +1915,250 @@ fn waking_past_shown_grows_frame_lists_at_frame_end() {
     }
     phases.tree.check_awake();
 }
+
+struct MultiQuad {
+    count: usize,
+}
+
+impl Body for MultiQuad {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(20.0, 10.0)
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        for _ in 0..self.count {
+            cx.fill_rect([0.0, 0.0, 5.0, 5.0], kui_records::Paint::slot(1));
+        }
+    }
+}
+
+fn step_full_frame(phases: &mut Phases, delta: &mut FrameDelta) {
+    delta.reset();
+    phases.frame(true, delta);
+}
+
+#[test]
+fn a_sleeping_page_returns_its_paint_chunks_and_reuses_them() {
+    use kui_records::KindId;
+    let reserve = crate::node::RecordReserve::NONE.records(KindId::Quad, 8);
+    let mut spec = PAINTS;
+    spec.reserve = reserve;
+    let mut phases = Phases::new(Config::default(), || {}, Page);
+    phases.set_viewport(400, 300, 1.0);
+    let st = insert_cells(&mut phases);
+    let (p0, p1, p0_leaves) = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let deck = lease
+            .mount(
+                Some(root),
+                At::End,
+                PLAIN,
+                TwoPassDeck {
+                    st,
+                    show_both: false,
+                },
+            )
+            .unwrap();
+        let p0 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        let p1 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        let mut p0_leaves = Vec::with_capacity(100);
+        for _ in 0..100 {
+            p0_leaves.push(
+                lease
+                    .mount(Some(p0), At::End, spec, MultiQuad { count: 8 })
+                    .unwrap(),
+            );
+        }
+        (p0, p1, p0_leaves)
+    };
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    step_frame(&mut phases, &mut delta);
+    // 100 * 32 blocks (25 blocks rounded to class 5) = 3,200 <= 4,096: 1 page.
+    let pages_0 = phases.tree.paint.stats().pages;
+    let chunks_0 = phases.tree.paint.stats().chunks;
+    assert_eq!(pages_0, 1, "page 0 fits in one 64 KiB store page");
+    assert!(p0_leaves.iter().all(|&id| phases.tree.paint.has_chunk(id)));
+
+    // Switch to p1 (p0 sleeps first, returning all 100 chunks to free lists),
+    // then mount 100 identical leaves on awake p1. Without chunk reuse,
+    // 200 * 32 = 6,400 blocks would open a second 64 KiB store page.
+    phases.lease().update(st, |c, m| c.shown[0].set(m, 1));
+    step_frame(&mut phases, &mut delta);
+    assert!(p0_leaves.iter().all(|&id| !phases.tree.paint.has_chunk(id)));
+    {
+        let mut lease = phases.lease();
+        for _ in 0..100 {
+            lease
+                .mount(Some(p1), At::End, spec, MultiQuad { count: 8 })
+                .unwrap();
+        }
+    }
+    step_frame(&mut phases, &mut delta);
+    assert_eq!(
+        phases.tree.paint.stats().pages,
+        pages_0,
+        "page 1 reused page 0's freed store chunks"
+    );
+    assert_eq!(
+        phases.tree.paint.stats().chunks,
+        chunks_0,
+        "only the awake page holds chunks"
+    );
+
+    // Warm switches back and forth keep one page and steady live chunks.
+    for target in [0, 1, 0, 1] {
+        phases.lease().update(st, |c, m| c.shown[0].set(m, target));
+        step_frame(&mut phases, &mut delta);
+        assert_eq!(phases.tree.paint.stats().pages, pages_0);
+        assert_eq!(phases.tree.paint.stats().chunks, chunks_0);
+    }
+    let _ = (p0, p1);
+}
+
+#[test]
+fn a_sleeping_node_gets_no_chunk_on_mount_or_set_reserve() {
+    use kui_records::KindId;
+    let small = crate::node::RecordReserve::NONE.records(KindId::Quad, 1);
+    let big = crate::node::RecordReserve::NONE.records(KindId::Quad, 8);
+    let mut phases = Phases::new(Config::default(), || {}, Page);
+    phases.set_viewport(400, 300, 1.0);
+    let st = insert_cells(&mut phases);
+    let p1 = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let deck = lease
+            .mount(
+                Some(root),
+                At::End,
+                PLAIN,
+                TwoPassDeck {
+                    st,
+                    show_both: false,
+                },
+            )
+            .unwrap();
+        let _p0 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        lease.mount(Some(deck), At::End, PLAIN, Page).unwrap()
+    };
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    step_frame(&mut phases, &mut delta);
+    let chunks_before = phases.tree.paint.stats().chunks;
+    let mut small_spec = PAINTS;
+    small_spec.reserve = small;
+    let child = {
+        let mut lease = phases.lease();
+        lease
+            .mount(Some(p1), At::End, small_spec, MultiQuad { count: 1 })
+            .unwrap()
+    };
+    phases.tree.set_reserve(child, big).unwrap();
+    assert_eq!(
+        phases.tree.paint.stats().chunks,
+        chunks_before,
+        "mounting and reserving under a sleeping node took a chunk"
+    );
+    assert!(!phases.tree.paint.has_chunk(child));
+    step_frame(&mut phases, &mut delta);
+    assert_eq!(phases.tree.paint.stats().chunks, chunks_before);
+    assert!(!phases.tree.paint.has_chunk(child));
+}
+
+#[test]
+fn sleep_after_full_publish_frees_kept_runs_chunk() {
+    let mut phases = Phases::new(Config::default(), || {}, Page);
+    phases.set_viewport(400, 300, 1.0);
+    let st = insert_cells(&mut phases);
+    let leaf = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let deck = lease
+            .mount(
+                Some(root),
+                At::End,
+                PLAIN,
+                TwoPassDeck {
+                    st,
+                    show_both: false,
+                },
+            )
+            .unwrap();
+        let p0 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        let _p1 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        lease
+            .mount(Some(p0), At::End, PAINTS, MultiQuad { count: 1 })
+            .unwrap()
+    };
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    step_full_frame(&mut phases, &mut delta);
+    let chunks_shown = phases.tree.paint.stats().chunks;
+    assert!(chunks_shown >= 2, "record chunk + kept runs chunk");
+    assert!(phases.tree.paint.has_chunk(leaf));
+
+    phases.lease().update(st, |c, m| c.shown[0].set(m, 1));
+    step_frame(&mut phases, &mut delta);
+    assert!(!phases.tree.paint.has_chunk(leaf));
+    assert_eq!(
+        phases.tree.paint.stats().chunks,
+        chunks_shown - 2,
+        "both record chunk and kept runs chunk freed on sleep"
+    );
+
+    phases.lease().update(st, |c, m| c.shown[0].set(m, 0));
+    step_full_frame(&mut phases, &mut delta);
+    assert!(phases.tree.paint.has_chunk(leaf));
+    assert_eq!(phases.tree.paint.stats().chunks, chunks_shown);
+}
+
+#[test]
+fn waking_a_reserved_node_restores_its_reserve_without_moving() {
+    use kui_records::KindId;
+    let big = crate::node::RecordReserve::NONE.records(KindId::Quad, 8);
+    let mut phases = Phases::new(Config::default(), || {}, Page);
+    phases.set_viewport(400, 300, 1.0);
+    let st = insert_cells(&mut phases);
+    let mut big_spec = PAINTS;
+    big_spec.reserve = big;
+    let leaf = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let deck = lease
+            .mount(
+                Some(root),
+                At::End,
+                PLAIN,
+                TwoPassDeck {
+                    st,
+                    show_both: false,
+                },
+            )
+            .unwrap();
+        let p0 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        let _p1 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        lease
+            .mount(Some(p0), At::End, big_spec, MultiQuad { count: 1 })
+            .unwrap()
+    };
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    step_frame(&mut phases, &mut delta);
+    // Sleep then wake drawing only 1 quad (smaller than the 8-quad reserve).
+    phases.lease().update(st, |c, m| c.shown[0].set(m, 1));
+    step_frame(&mut phases, &mut delta);
+    phases.lease().update(st, |c, m| c.shown[0].set(m, 0));
+    step_frame(&mut phases, &mut delta);
+    let moves_before = phases.tree.paint.stats().chunk_moves;
+    // Growing up to the declared reserve must not move its chunk.
+    phases
+        .lease()
+        .body_mut::<MultiQuad>(leaf)
+        .expect("leaf")
+        .count = 8;
+    phases.lease().update(st, |c, m| c.tick.set(m, 1));
+    dirty(&mut phases.tree.table, &mut phases.tree.work, leaf, PAINT);
+    step_frame(&mut phases, &mut delta);
+    assert_eq!(
+        phases.tree.paint.stats().chunk_moves,
+        moves_before,
+        "waking restored reserve class so drawing up to reserve did not move"
+    );
+}

@@ -1144,9 +1144,10 @@ impl Painter {
     }
 
     /// `id` was just mounted in `table`: its entry, its chunk from its
-    /// reserve, and its origin row queued when it is a root. The scratch
+    /// reserve (unless mounted asleep, where its first Paint after waking
+    /// takes one), and its origin row queued when it is a root. The scratch
     /// grows to the largest reserve.
-    pub(crate) fn mount(&mut self, id: NodeId, table: &NodeTable) {
+    pub(crate) fn mount(&mut self, id: NodeId, table: &NodeTable, asleep: bool) {
         let node = table.node(id).expect("a node just mounted");
         let flags = node.flags();
         let index = id.index() as usize;
@@ -1164,7 +1165,7 @@ impl Painter {
         let reserve = node.reserve();
         let chunk = match reserve_blocks(reserve) {
             0 => Chunk::NONE,
-            blocks if paints => self.alloc(blocks),
+            blocks if paints && !asleep => self.alloc(blocks),
             _ => Chunk::NONE,
         };
         self.dir[index] = Dir {
@@ -1220,8 +1221,15 @@ impl Painter {
     }
 
     /// `id`'s reserve is now `reserve`: its chunk takes the class the
-    /// reserve needs, never smaller than what it holds.
-    pub(crate) fn set_reserve(&mut self, id: NodeId, reserve: RecordReserve, table: &NodeTable) {
+    /// reserve needs, never smaller than what it holds (unless `asleep`, in
+    /// which case its chunk stays free until it wakes and paints).
+    pub(crate) fn set_reserve(
+        &mut self,
+        id: NodeId,
+        reserve: RecordReserve,
+        table: &NodeTable,
+        asleep: bool,
+    ) {
         let Some(&dir) = self.entry(id) else {
             return;
         };
@@ -1229,7 +1237,8 @@ impl Painter {
         self.dir[index].reserve_blocks = reserve_blocks(reserve);
         let blocks = reserve_blocks(reserve).max(dir.len);
         let class = store::class_for(blocks);
-        if dir.paints != Paints::No
+        if !asleep
+            && dir.paints != Paints::No
             && blocks > 0
             && (!dir.chunk.is_some() || class != store::class_for(dir.chunk.blocks()))
         {
@@ -1355,9 +1364,10 @@ impl Painter {
     }
 
     /// `id` draws nothing until its next Paint: it holds no records, its
-    /// published segment is removed at publish, and its kept base is
-    /// forgotten, so that the next Paint climbs for its spot afresh.
-    /// Nothing for a node that paints none.
+    /// published segment is removed at publish, its kept base is forgotten
+    /// so that the next Paint climbs for its spot afresh, and its record and
+    /// kept-run chunks return to the store's free lists. Nothing for a node
+    /// that paints none.
     pub(crate) fn clear(&mut self, id: NodeId) {
         let keep = planted!(self, EmptyKeepsSegment);
         let Some(dir) = entry_in_mut(&mut self.dir, id) else {
@@ -1365,6 +1375,21 @@ impl Painter {
         };
         dir.base_scale = 0.0;
         dir.empty(id, &mut self.removed, keep);
+        let chunk = std::mem::replace(&mut dir.chunk, Chunk::NONE);
+        self.store.free(chunk);
+        if let Some(kept) = self.kept.get_mut(id.index() as usize) {
+            self.store.free(std::mem::replace(kept, Chunk::NONE));
+        }
+    }
+
+    /// Whether `id` currently holds a store chunk for its records or kept
+    /// runs (checked on sleeping nodes by `check_sleep`).
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn has_chunk(&self, id: NodeId) -> bool {
+        let index = id.index() as usize;
+        self.entry(id).is_some_and(|dir| {
+            dir.chunk.is_some() || self.kept.get(index).copied().is_some_and(Chunk::is_some)
+        })
     }
 
     /// Forget `id`'s kept base: it or a non-root above it moved.
@@ -1505,11 +1530,15 @@ impl Painter {
         }
         let mut chunk = stored;
         if len > chunk.blocks() {
-            if chunk.is_some() {
+            let need = if chunk.is_some() {
                 self.stats.chunk_moves += 1;
-            }
-            self.store.free(chunk);
-            chunk = self.alloc(len);
+                self.store.free(chunk);
+                len
+            } else {
+                // Re-acquiring a chunk after waking restores the node's reserve.
+                len.max(reserve)
+            };
+            chunk = self.alloc(need);
         }
         let has_glyphs = self.scratch.has_glyphs;
         self.store.get_mut(chunk)[..len as usize]

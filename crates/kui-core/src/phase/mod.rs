@@ -1466,9 +1466,10 @@ impl Tree {
         spec: MountSpec,
         body: Box<dyn Body>,
     ) -> NodeId {
-        self.paint.mount(node, &self.table);
+        let asleep = Tree::asleep(&self.table, node);
+        self.paint.mount(node, &self.table, asleep);
         self.work.mounted = true;
-        if !Tree::asleep(&self.table, node) && self.paint.note_awake_added(1) {
+        if !asleep && self.paint.note_awake_added(1) {
             self.work.awake_grew = true;
         }
         let index = node.index() as usize;
@@ -1819,7 +1820,8 @@ impl Tree {
     ) -> Result<RecordReserve, NodeError> {
         let old = self.table.set_reserve(node, reserve)?;
         let Self { table, paint, .. } = self;
-        paint.set_reserve(node, reserve, table);
+        let asleep = Tree::asleep(table, node);
+        paint.set_reserve(node, reserve, table, asleep);
         Ok(old)
     }
 

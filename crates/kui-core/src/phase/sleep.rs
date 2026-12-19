@@ -450,6 +450,10 @@ impl Tree {
                 !self.paint.has_records(node),
                 "{node:?} sleeps and holds records"
             );
+            assert!(
+                !self.paint.has_chunk(node),
+                "{node:?} sleeps and still holds a paint chunk"
+            );
         }
         assert_eq!(
             self.paint.awake(),
