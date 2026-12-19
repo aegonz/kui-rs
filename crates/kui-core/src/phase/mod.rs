@@ -266,6 +266,10 @@ pub struct Config {
     pub cells: usize,
     /// Nodes the table holds before it allocates.
     pub nodes: usize,
+    /// Nodes expected awake in one frame (frame-list reserve). `None` uses
+    /// `nodes`. Clamped to `nodes` at construction; waking or mounting more
+    /// nodes awake grows the frame lists at the end of that frame.
+    pub shown: Option<usize>,
     /// Property rows the table holds before it allocates.
     pub rows: usize,
     /// The events one frame's ingest applies, all inboxes and latest maps
@@ -305,6 +309,7 @@ impl Default for Config {
         Self {
             cells: 1024,
             nodes: 4096,
+            shown: None,
             rows: 4096,
             ingest: Budget::events(4096),
             strict_phase_writes: true,
@@ -312,6 +317,28 @@ impl Default for Config {
             recheck_memos: false,
             text: None,
             menu_bar: &CheckedBar::STANDARD,
+        }
+    }
+}
+
+impl Config {
+    /// These settings with `shown` nodes reserved for frame lists (awake
+    /// nodes at once). Values above `self.nodes` are clamped when the window
+    /// is made.
+    #[must_use]
+    pub fn with_shown(self, shown: usize) -> Self {
+        Self {
+            shown: Some(shown),
+            ..self
+        }
+    }
+
+    /// The frame-list reserve: `shown` clamped to `nodes`, or `nodes` when
+    /// `shown` is `None`.
+    pub(crate) const fn shown_nodes(&self) -> usize {
+        match self.shown {
+            Some(shown) if shown < self.nodes => shown,
+            _ => self.nodes,
         }
     }
 }
@@ -526,8 +553,11 @@ struct Work {
     /// unmount sets them all, a list's drop clears its own.
     stale: u8,
     /// A node was mounted since the last frame's end: that frame fits the
-    /// lists' room to the table ([`Phases::fit_room`]).
+    /// kept lists to the table and refreshes awake room ([`Phases::fit_room`]).
     mounted: bool,
+    /// Awake high-water passed the fitted awake room since the last frame's
+    /// end: packed in the padding beside `mounted` (0 B growth to `Work`).
+    awake_grew: bool,
     /// The nodes unmounted since every list's last drop
     /// ([`Self::unmounted`]).
     unmounts: u32,
@@ -637,20 +667,23 @@ impl Work {
     /// Room in every list for `slots` nodes, each listed once: the window's
     /// declared nodes when it is made, the table's slots at the end of a
     /// frame that mounted (F-746). A reserve that grows a list doubles it,
-    /// so a window built one node a frame grows a list only as its slots
-    /// double, and in a frame that mounts. The check flags and rule 2's
-    /// walks are by node too. An unmount still drops stale entries
-    /// ([`Self::unmounted`]): room is not a reason to keep them.
-    fn fit(&mut self, slots: usize) {
-        self.build.reserve(slots.saturating_sub(self.build.len()));
-        self.measure
-            .reserve(slots.saturating_sub(self.measure.len()));
-        self.place.reserve(slots.saturating_sub(self.place.len()));
-        for list in &mut self.flat {
-            reserve_to(list, slots);
-        }
+    /// Room in the kept per-slot check flags (`node.index()`-indexed).
+    fn fit_kept(&mut self, slots: usize) {
         reserve_to(&mut self.check, slots);
-        reserve_to(&mut self.dry_walks, slots);
+    }
+
+    /// Room in the dense awake frame lists (`build`, `measure`, `place`,
+    /// `flat[0..3]`, `dry_walks`). An unmount still drops stale entries
+    /// ([`Self::unmounted`]): room is not a reason to keep them.
+    fn fit_awake(&mut self, awake: usize) {
+        self.build.reserve(awake.saturating_sub(self.build.len()));
+        self.measure
+            .reserve(awake.saturating_sub(self.measure.len()));
+        self.place.reserve(awake.saturating_sub(self.place.len()));
+        for list in &mut self.flat {
+            reserve_to(list, awake);
+        }
+        reserve_to(&mut self.dry_walks, awake);
     }
 
     /// `lane`'s list is full. Drop its stale entries ([`Self::drop_lane`]);
@@ -1433,6 +1466,9 @@ impl Tree {
     ) -> NodeId {
         self.paint.mount(node, &self.table);
         self.work.mounted = true;
+        if !Tree::asleep(&self.table, node) && self.paint.note_awake_added(1) {
+            self.work.awake_grew = true;
+        }
         let index = node.index() as usize;
         if self.bodies.len() <= index {
             self.bodies.resize_with(index + 1, || None);
@@ -1840,7 +1876,10 @@ impl Tree {
             overlay,
             ..
         } = self;
-        let count = table.unmount(node, |node| {
+        let count = table.unmount_with_lanes(node, |node, lanes| {
+            if !lanes.contains(sleep::ASLEEP) {
+                paint.note_awake_removed(1);
+            }
             gone.push(node.id);
             Self::gone_hooks(overlay, bodies, node.flags, node.id);
             if paint.unmount(&node) {
@@ -2427,7 +2466,7 @@ pub struct Phases {
 // tag, so a growth that only a release build has stops here. The crate's
 // own tests are left out: their build carries the overflow counters too.
 #[cfg(not(any(test, debug_assertions, feature = "mutants", feature = "counters")))]
-const _: () = assert!(size_of::<Phases>() == 3632);
+const _: () = assert!(size_of::<Phases>() == 3648);
 
 /// Zero-sized placeholder mounted at the root node by [`Phases::unrooted`]
 /// until [`Unrooted::root`] installs the real body.
@@ -2527,9 +2566,10 @@ impl Phases {
         // locals' ids start past it.
         let capacity = changes.capacity();
         let cells = u32::try_from(capacity).expect("Config::cells fits a u32");
+        let shown = config.shown_nodes();
         let mut tree = Tree {
             table: NodeTable::with_capacity(config.nodes, config.rows),
-            paint: Box::new(Painter::new(config.nodes)),
+            paint: Box::new(Painter::new(config.nodes, shown)),
             bodies: Vec::with_capacity(config.nodes),
             spare_bodies: Box::default(),
             rects: Vec::with_capacity(config.nodes),
@@ -2548,7 +2588,8 @@ impl Phases {
                     dry_used: Vec::with_capacity(config.nodes),
                     ..Work::default()
                 };
-                work.fit(config.nodes);
+                work.fit_kept(config.nodes);
+                work.fit_awake(shown);
                 work
             },
             anim: Box::new(AnimState::new(config.nodes)),
@@ -2595,13 +2636,13 @@ impl Phases {
                 by_id: vec![u32::MAX; capacity],
                 ..Inboxes::default()
             }),
-            queue: Queue::with_capacity(crate::paint::props_asks(config.nodes)),
+            queue: Queue::with_capacity(crate::paint::props_asks(shown)),
             marks: Marks::with_bar(config.menu_bar).with_room(MARKS_ROOM),
             levels: vec![Log::new()],
-            layout: Layout::new(config.nodes),
+            layout: Layout::new(config.nodes, shown),
             prev: Vec::new(),
             gone: Vec::new(),
-            walk: Vec::with_capacity(config.nodes),
+            walk: Vec::with_capacity(shown),
             changed: Vec::with_capacity(capacity),
             deferred: Vec::new(),
             pass: 0,
@@ -3753,9 +3794,12 @@ impl Phases {
         }
         self.tree.semantics_stale = !self.tree.semantics;
         #[cfg(debug_assertions)]
-        self.tree.check_sleep();
+        {
+            self.tree.check_awake_bounds();
+            self.tree.check_sleep();
+        }
         self.text_after_frame();
-        if self.tree.work.mounted {
+        if self.tree.work.mounted || self.tree.work.awake_grew {
             self.fit_room();
         }
         debug_assert!(
@@ -3816,14 +3860,22 @@ impl Phases {
     #[cold]
     #[inline(never)]
     fn fit_room(&mut self) {
-        self.tree.work.mounted = false;
+        let mounted = std::mem::take(&mut self.tree.work.mounted);
+        let awake_grew = std::mem::take(&mut self.tree.work.awake_grew);
         let slots = self.tree.table.slots() as usize;
-        self.tree.work.fit(slots);
-        self.layout.fit(slots);
-        self.tree.paint.fit(slots);
-        self.queue.fit(crate::paint::props_asks(slots));
-        reserve_to(&mut self.walk, slots);
-        self.edges.fit(slots);
+        if mounted {
+            self.tree.work.fit_kept(slots);
+            self.tree.paint.fit_kept(slots);
+            self.edges.fit(slots);
+        }
+        if mounted || awake_grew {
+            let awake = self.tree.paint.awake_high_water() as usize;
+            self.tree.work.fit_awake(awake);
+            self.layout.fit(slots, awake);
+            self.tree.paint.fit_awake(awake);
+            self.queue.fit(crate::paint::props_asks(awake));
+            reserve_to(&mut self.walk, awake);
+        }
     }
 
     /// The Place→Paint boundary's wake work, in a window with a wake
@@ -4978,13 +5030,15 @@ impl Phases {
                 continue;
             };
             while let Some(id) = nodes.next() {
-                if !tree.entries[id.index() as usize].paints {
-                    // Nothing below it paints.
+                let node = tree.table.node(id).expect("a preorder walks mounted nodes");
+                if node.lanes().contains(sleep::ASLEEP) || !tree.entries[id.index() as usize].paints
+                {
+                    // Sleeping subtrees hold no records, and nothing below a
+                    // non-painting node paints.
                     nodes.skip_children();
                     continue;
                 }
                 walk.push(id);
-                let node = tree.table.node(id).expect("a preorder walks mounted nodes");
                 if node.flags().contains(NodeFlags::ORIGIN) {
                     nodes.skip_children();
                 }

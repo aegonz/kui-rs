@@ -657,11 +657,16 @@ impl Layout {
     /// at most once a frame, so they get room for the window's declared
     /// nodes (`Config::nodes`, room, not a limit), as the walk does: 48
     /// bytes a node (a [`Touched`] is 24, each id 8; 64 in a debug build),
-    /// 192 KiB at `Config::default`'s 4,096 nodes. The deferred read lists
-    /// and their tails, and the Build requests, get [`deferred`]'s room.
-    /// Nothing is written until a frame lists it.
-    pub(crate) fn new(nodes: usize) -> Self {
-        let deferred = deferred(nodes);
+    /// Room for `kept` table slots and `shown` awake nodes. `touched` and
+    /// `resized` receive both the outgoing (hidden) and incoming (shown)
+    /// pages in a single switch frame, so they reserve `(2 * shown).min(kept)`
+    /// (zero mid-switch allocation while scaling with the active page, not
+    /// total pages). The deferred read lists and their tails, and the Build
+    /// requests, get [`deferred`]'s room. Nothing is written until a frame
+    /// lists it.
+    pub(crate) fn new(kept: usize, shown: usize) -> Self {
+        let deferred = deferred(shown);
+        let switch = shown.saturating_mul(2).min(kept);
         Self {
             root: Constraints::tight(Size::ZERO),
             scale: 1.0,
@@ -670,12 +675,12 @@ impl Layout {
             rescaled: false,
             run: 0,
             frame: 0,
-            touched: Vec::with_capacity(nodes),
-            resized: Vec::with_capacity(nodes),
+            touched: Vec::with_capacity(switch),
+            resized: Vec::with_capacity(switch),
             hides: false,
             shows: false,
-            moved: Vec::with_capacity(nodes),
-            paint_moved: Vec::with_capacity(nodes),
+            moved: Vec::with_capacity(shown),
+            paint_moved: Vec::with_capacity(shown),
             commits: Vec::with_capacity(deferred),
             tails: Vec::with_capacity(deferred * DEFERRED_READS),
             requests: Vec::with_capacity(deferred),
@@ -692,18 +697,19 @@ impl Layout {
         }
     }
 
-    /// Room for `slots` nodes in the frame lists [`Self::new`] reserves for
-    /// the window's declared nodes, at the end of a frame that mounted
-    /// (F-746): a window with more nodes than it declared grows them in
-    /// the frame that mounts them, not in its first resize or crossing. A
-    /// reserve that grows a list doubles it.
-    pub(crate) fn fit(&mut self, slots: usize) {
+    /// Room for `awake` nodes (and `(2 * awake).min(slots)` for `touched` and
+    /// `resized`, which hold both hidden and shown pages during a switch) at
+    /// the end of a frame that mounted or grew awake high-water (F-746): a
+    /// window grows them in that frame, not in its first resize or crossing.
+    /// A reserve that grows a list doubles it.
+    pub(crate) fn fit(&mut self, slots: usize, awake: usize) {
         use super::reserve_to;
-        reserve_to(&mut self.touched, slots);
-        reserve_to(&mut self.resized, slots);
-        reserve_to(&mut self.moved, slots);
-        reserve_to(&mut self.paint_moved, slots);
-        let deferred = deferred(slots);
+        let switch = awake.saturating_mul(2).min(slots);
+        reserve_to(&mut self.touched, switch);
+        reserve_to(&mut self.resized, switch);
+        reserve_to(&mut self.moved, awake);
+        reserve_to(&mut self.paint_moved, awake);
+        let deferred = deferred(awake);
         reserve_to(&mut self.commits, deferred);
         reserve_to(&mut self.tails, deferred * DEFERRED_READS);
         reserve_to(&mut self.requests, deferred);

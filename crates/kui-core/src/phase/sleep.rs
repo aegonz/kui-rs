@@ -129,6 +129,10 @@ impl BuildCx<'_> {
     ///   nothing. A debug build stops. So wake a child in the Build whose
     ///   Measure shows it, and put it to sleep in the one whose Measure
     ///   leaves it out.
+    /// - **Put pages to sleep before waking the next.** Waking a new child
+    ///   before putting the old one to sleep momentarily counts both as awake
+    ///   and spikes the window's awake high-water (growing frame lists to the
+    ///   sum).
     /// - **Put it to sleep before a Measure hides it.** The constraints its
     ///   Builds read are kept when it loses its layout asleep; one hidden
     ///   first keeps none, and a list in it builds twice when it is shown. A
@@ -193,6 +197,8 @@ impl Tree {
         Pages::page(overlay, &self.table, root);
         let mut walk = std::mem::take(&mut overlay.pages.walk);
         self.walk_awake(root, ASLEEP, &mut walk);
+        let slept = u32::try_from(walk.len()).expect("awake count fits u32");
+        self.paint.note_awake_removed(slept);
         let mut listed = 0;
         for &node in &walk {
             let lanes = self.table.lanes_mut(node).expect("a walk's node");
@@ -234,8 +240,13 @@ impl Tree {
             table,
             work,
             entries,
+            paint,
             ..
         } = self;
+        let woke = u32::try_from(walk.len()).expect("awake count fits u32");
+        if paint.note_awake_added(woke) {
+            work.awake_grew = true;
+        }
         for &node in &walk {
             let lanes = table.lanes_mut(node).expect("a walk's node");
             *lanes = LaneBits::NONE;
@@ -353,6 +364,42 @@ impl Tree {
         (free && self.table.contains(node) && !Self::asleep(&self.table, node)).then_some(node)
     }
 
+    /// O(1) awake-count bounds check run after every frame in debug builds,
+    /// whether or not the window holds pages.
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn check_awake_bounds(&self) {
+        let awake = self.paint.awake();
+        let high = self.paint.awake_high_water();
+        let live = u32::try_from(self.table.len()).unwrap_or(u32::MAX);
+        assert!(
+            awake <= high,
+            "awake {awake} exceeds awake_high_water {high}"
+        );
+        assert!(awake <= live, "awake {awake} exceeds live nodes {live}");
+    }
+
+    /// Full slot scan verifying `self.paint.awake()` matches the count of
+    /// mounted nodes without `ASLEEP` (for tests on windows with or without
+    /// pages).
+    #[cfg(test)]
+    pub(super) fn check_awake(&self) {
+        self.check_awake_bounds();
+        let mut live_awake = 0_u32;
+        for index in 0..self.table.slots() {
+            let Some(node) = self.table.id_at(index) else {
+                continue;
+            };
+            if !Self::asleep(&self.table, node) {
+                live_awake += 1;
+            }
+        }
+        assert_eq!(
+            self.paint.awake(),
+            live_awake,
+            "tracked awake count does not match mounted awake nodes"
+        );
+    }
+
     /// That every sleeping node has every lane's bit set (no pass took it),
     /// is in no list, has no layout and holds no records: what makes a
     /// mark's test of one bit enough, and a hidden page blank. A debug build
@@ -365,6 +412,7 @@ impl Tree {
         if overlay.pages.list.is_empty() {
             return;
         }
+        let mut live_awake = 0_u32;
         let hotkey = self.table.hotkey_node();
         assert_eq!(
             self.table.hotkey_asleep(),
@@ -386,6 +434,7 @@ impl Tree {
             };
             let lanes = self.table.node(node).map_or(LaneBits::NONE, NodeRef::lanes);
             if !lanes.contains(ASLEEP) {
+                live_awake += 1;
                 continue;
             }
             assert_eq!(
@@ -402,6 +451,11 @@ impl Tree {
                 "{node:?} sleeps and holds records"
             );
         }
+        assert_eq!(
+            self.paint.awake(),
+            live_awake,
+            "tracked awake count does not match mounted awake nodes"
+        );
     }
 }
 

@@ -1454,3 +1454,464 @@ fn a_window_whose_pages_sleep_shows_what_one_whose_do_not_shows() {
         }
     }
 }
+
+/// Shift its single child down by `tick` points so moving it puts the child
+/// into `layout.paint_moved` without changing the child's size.
+struct Shift(StateId<Cells>);
+
+impl Body for Shift {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let _ = *rd.local(&rd.state(self.0).tick);
+        if let Some(child) = cx.first_child() {
+            let _ = cx.measure(child, cx.constraints());
+        }
+        cx.constraints().max
+    }
+
+    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let y = *rd.local(&rd.state(self.0).tick) as f32 * 10.0;
+        if let Some(child) = cx.first_child() {
+            cx.place(child, 0.0, y);
+        }
+    }
+}
+
+fn insert_cells(phases: &mut Phases) -> StateId<Cells> {
+    phases.lease().insert_state(|cx| Cells {
+        shown: [cx.local(0), cx.local(0)],
+        tick: cx.local(0),
+        half: cx.memo(half),
+        late: cx.local(0),
+    })
+}
+
+/// Two-pass deck: puts inactive children to sleep before waking the shown one
+/// so `awake_high_water` stays at one page (C4).
+struct TwoPassDeck {
+    st: StateId<Cells>,
+    show_both: bool,
+}
+
+impl Body for TwoPassDeck {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let shown = *rd.local(&rd.state(self.st).shown[0]);
+        let children: Vec<_> = cx
+            .nodes()
+            .children(cx.node())
+            .into_iter()
+            .flatten()
+            .collect();
+        for (i, &child) in children.iter().enumerate() {
+            let awake = self.show_both || i == shown;
+            if !awake {
+                cx.set_child_awake(child, false);
+            }
+        }
+        for (i, &child) in children.iter().enumerate() {
+            let awake = self.show_both || i == shown;
+            if awake {
+                cx.set_child_awake(child, true);
+            }
+        }
+    }
+
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let shown = *rd.local(&rd.state(self.st).shown[0]);
+        let children: Vec<_> =
+            std::iter::successors(cx.first_child(), |&c| cx.next_sibling(c)).collect();
+        for (i, &child) in children.iter().enumerate() {
+            if self.show_both || i == shown {
+                let _ = cx.measure(child, cx.constraints());
+            }
+        }
+        cx.constraints().constrain(Size::new(100.0, 100.0))
+    }
+}
+
+fn awake_capacities(phases: &Phases) -> [usize; 15] {
+    let w = phases.tree.work.room();
+    let p = phases.tree.paint.room();
+    let l = &phases.layout;
+    [
+        w[0].1,
+        w[1].1,
+        w[2].1,
+        w[3].1,
+        w[4].1,
+        w[5].1,
+        w[7].1,
+        p[0].1,
+        p[1].1,
+        p[2].1,
+        p[3].1,
+        l.touched.capacity(),
+        l.resized.capacity(),
+        l.moved.capacity(),
+        l.paint_moved.capacity(),
+    ]
+}
+
+fn step_frame(phases: &mut Phases, delta: &mut FrameDelta) {
+    delta.reset();
+    phases.frame(false, delta);
+}
+
+#[test]
+fn config_shown_defaults_to_nodes_and_clamps_above_nodes() {
+    let reduced = Config {
+        nodes: 256,
+        ..Config::default()
+    };
+    assert_eq!(reduced.shown, None);
+    assert_eq!(reduced.shown_nodes(), 256);
+
+    let clamped = Config {
+        nodes: 64,
+        ..Config::default().with_shown(256)
+    };
+    assert_eq!(clamped.shown, Some(256));
+    assert_eq!(clamped.shown_nodes(), 64);
+
+    let explicit = Config {
+        nodes: 512,
+        ..Config::default().with_shown(128)
+    };
+    assert_eq!(explicit.shown_nodes(), 128);
+}
+
+#[test]
+fn a_sleeping_page_does_not_grow_frame_lists() {
+    let config = Config {
+        nodes: 512,
+        ..Config::default().with_shown(128)
+    };
+    let mut phases = Phases::new(config, || {}, Page);
+    phases.set_viewport(800, 600, 1.0);
+    let st = insert_cells(&mut phases);
+    let (deck, p0, p1) = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let deck = lease
+            .mount(
+                Some(root),
+                At::End,
+                PLAIN,
+                TwoPassDeck {
+                    st,
+                    show_both: false,
+                },
+            )
+            .unwrap();
+        let p0 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        let p1 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        for _ in 0..95 {
+            lease
+                .mount(Some(p0), At::End, PAINTS, Row::new(st))
+                .unwrap();
+        }
+        (deck, p0, p1)
+    };
+    let mut delta = FrameDelta::new();
+    step_frame(&mut phases, &mut delta);
+    phases.tree.check_awake();
+    assert_eq!(phases.tree.paint.awake(), 98);
+
+    // Switch to p1 (puts p0 to sleep), then mount 95 children into awake p1.
+    phases.lease().update(st, |c, m| c.shown[0].set(m, 1));
+    step_frame(&mut phases, &mut delta);
+    {
+        let mut lease = phases.lease();
+        for _ in 0..95 {
+            lease
+                .mount(Some(p1), At::End, PAINTS, Row::new(st))
+                .unwrap();
+        }
+    }
+    step_frame(&mut phases, &mut delta);
+    phases.tree.check_awake();
+
+    // Switch back to p0 and back to p1: awake never exceeds 128.
+    for target in [0, 1] {
+        phases.lease().update(st, |c, m| c.shown[0].set(m, target));
+        step_frame(&mut phases, &mut delta);
+        phases.tree.check_awake();
+    }
+    let _ = (deck, p0);
+    assert!(phases.tree.paint.awake_high_water() <= 128);
+    assert_eq!(phases.walk.capacity(), 128);
+    // `touched` (11) and `resized` (12) hold both outgoing (hidden) and
+    // incoming (shown) pages during a switch frame: `(2 * 128).min(512) = 256`.
+    // The other 13 awake lists stay strictly at `128`.
+    for (i, cap) in awake_capacities(&phases).into_iter().enumerate() {
+        let want = if i == 11 || i == 12 { 256 } else { 128 };
+        assert_eq!(cap, want, "awake list {i} grew to {cap} (want {want})");
+    }
+    // Kept lists stay at `config.nodes` (512).
+    assert_eq!(phases.tree.work.room()[6].1, 512, "Work::check");
+    assert_eq!(phases.tree.paint.room()[4].1, 512, "Painter::removed_rows");
+}
+
+#[test]
+fn mounting_under_a_sleeping_node_counts_zero_awake() {
+    let config = Config {
+        nodes: 512,
+        ..Config::default().with_shown(64)
+    };
+    let mut phases = Phases::new(config, || {}, Page);
+    phases.set_viewport(800, 600, 1.0);
+    let st = insert_cells(&mut phases);
+    let p1 = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let deck = lease
+            .mount(
+                Some(root),
+                At::End,
+                PLAIN,
+                TwoPassDeck {
+                    st,
+                    show_both: false,
+                },
+            )
+            .unwrap();
+        let _p0 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        lease.mount(Some(deck), At::End, PLAIN, Page).unwrap()
+    };
+    let mut delta = FrameDelta::new();
+    step_frame(&mut phases, &mut delta);
+    let awake_before = phases.tree.paint.awake();
+    let high_before = phases.tree.paint.awake_high_water();
+    {
+        let mut lease = phases.lease();
+        for _ in 0..100 {
+            lease
+                .mount(Some(p1), At::End, PAINTS, Row::new(st))
+                .unwrap();
+        }
+    }
+    assert_eq!(phases.tree.paint.awake(), awake_before);
+    assert_eq!(phases.tree.paint.awake_high_water(), high_before);
+    phases.tree.check_awake();
+    step_frame(&mut phases, &mut delta);
+    assert_eq!(phases.tree.paint.awake(), awake_before);
+    assert_eq!(phases.tree.paint.awake_high_water(), high_before);
+    phases.tree.check_awake();
+    assert_eq!(phases.walk.capacity(), 64);
+}
+
+#[test]
+fn moving_an_ancestor_of_a_sleeping_page_walks_nothing_asleep() {
+    let config = Config {
+        nodes: 512,
+        ..Config::default().with_shown(64)
+    };
+    let mut phases = Phases::new(config, || {}, Page);
+    phases.set_viewport(800, 600, 1.0);
+    let st = insert_cells(&mut phases);
+    let p1 = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let shift = lease.mount(Some(root), At::End, PLAIN, Shift(st)).unwrap();
+        let deck = lease
+            .mount(
+                Some(shift),
+                At::End,
+                PLAIN,
+                TwoPassDeck {
+                    st,
+                    show_both: false,
+                },
+            )
+            .unwrap();
+        let _p0 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        lease.mount(Some(deck), At::End, PLAIN, Page).unwrap()
+    };
+    let mut delta = FrameDelta::new();
+    step_frame(&mut phases, &mut delta);
+    {
+        let mut lease = phases.lease();
+        for _ in 0..400 {
+            lease
+                .mount(Some(p1), At::End, PAINTS, Row::new(st))
+                .unwrap();
+        }
+    }
+    step_frame(&mut phases, &mut delta);
+    assert_eq!(phases.walk.capacity(), 64);
+    let walked_before = phases.tree.paint.stats().move_walked;
+
+    // Move `deck` (ancestor of sleeping `p1` whose 400 leaves set `paints`).
+    phases.lease().update(st, |c, m| c.tick.set(m, 1));
+    step_frame(&mut phases, &mut delta);
+    let walked = phases.tree.paint.stats().move_walked - walked_before;
+    assert!(walked < 16, "move walked {walked} nodes into sleeping page");
+    assert_eq!(phases.walk.capacity(), 64, "Phases::walk grew past shown");
+    phases.tree.check_awake();
+}
+
+#[test]
+fn unmounting_a_mixed_awake_and_sleeping_subtree_keeps_awake_exact() {
+    let config = Config {
+        nodes: 512,
+        ..Config::default().with_shown(64)
+    };
+    let mut phases = Phases::new(config, || {}, Page);
+    phases.set_viewport(800, 600, 1.0);
+    let st = insert_cells(&mut phases);
+    let (deck, p1) = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let deck = lease
+            .mount(
+                Some(root),
+                At::End,
+                PLAIN,
+                TwoPassDeck {
+                    st,
+                    show_both: false,
+                },
+            )
+            .unwrap();
+        let p0 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        let p1 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        for _ in 0..10 {
+            lease
+                .mount(Some(p0), At::End, PAINTS, Row::new(st))
+                .unwrap();
+        }
+        (deck, p1)
+    };
+    let mut delta = FrameDelta::new();
+    step_frame(&mut phases, &mut delta);
+    {
+        let mut lease = phases.lease();
+        for _ in 0..20 {
+            lease
+                .mount(Some(p1), At::End, PAINTS, Row::new(st))
+                .unwrap();
+        }
+    }
+    // root + deck + p0 + 10 awake leaves = 13 (p1 and its 20 leaves sleep).
+    assert_eq!(phases.tree.paint.awake(), 13);
+    phases.tree.check_awake();
+    phases.lease().unmount(deck).unwrap();
+    // Only the root remains awake.
+    assert_eq!(phases.tree.paint.awake(), 1);
+    phases.tree.check_awake();
+}
+
+#[test]
+fn unmounting_a_whole_sleeping_page_keeps_awake_and_room_kept() {
+    let config = Config {
+        nodes: 512,
+        ..Config::default().with_shown(64)
+    };
+    let mut phases = Phases::new(config, || {}, Page);
+    phases.set_viewport(800, 600, 1.0);
+    let st = insert_cells(&mut phases);
+    let p1 = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let deck = lease
+            .mount(
+                Some(root),
+                At::End,
+                PLAIN,
+                TwoPassDeck {
+                    st,
+                    show_both: false,
+                },
+            )
+            .unwrap();
+        let _p0 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        lease.mount(Some(deck), At::End, PLAIN, Page).unwrap()
+    };
+    let mut delta = FrameDelta::new();
+    step_frame(&mut phases, &mut delta);
+    let awake_before = phases.tree.paint.awake();
+    {
+        let mut lease = phases.lease();
+        for _ in 0..400 {
+            lease
+                .mount(Some(p1), At::End, PAINTS, Row::new(st))
+                .unwrap();
+        }
+    }
+    step_frame(&mut phases, &mut delta);
+    phases.lease().unmount(p1).unwrap();
+    assert_eq!(phases.tree.paint.awake(), awake_before);
+    assert_eq!(
+        phases.tree.paint.room()[4].1,
+        512,
+        "removed_rows stayed kept"
+    );
+    assert_eq!(phases.walk.capacity(), 64);
+    phases.tree.check_awake();
+}
+
+#[test]
+fn waking_past_shown_grows_frame_lists_at_frame_end() {
+    let config = Config {
+        nodes: 512,
+        ..Config::default().with_shown(64)
+    };
+    let mut phases = Phases::new(config, || {}, Page);
+    phases.set_viewport(800, 600, 1.0);
+    let st = insert_cells(&mut phases);
+    let (deck, p1) = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let deck = lease
+            .mount(
+                Some(root),
+                At::End,
+                PLAIN,
+                TwoPassDeck {
+                    st,
+                    show_both: false,
+                },
+            )
+            .unwrap();
+        let p0 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        let p1 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        for _ in 0..50 {
+            lease
+                .mount(Some(p0), At::End, PAINTS, Row::new(st))
+                .unwrap();
+        }
+        (deck, p1)
+    };
+    let mut delta = FrameDelta::new();
+    step_frame(&mut phases, &mut delta);
+    // Mount 50 leaves under sleeping p1, settle `mounted`.
+    {
+        let mut lease = phases.lease();
+        for _ in 0..50 {
+            lease
+                .mount(Some(p1), At::End, PAINTS, Row::new(st))
+                .unwrap();
+        }
+    }
+    step_frame(&mut phases, &mut delta);
+    assert_eq!(phases.walk.capacity(), 64);
+    assert_eq!(phases.tree.paint.awake(), 53);
+
+    // Wake p1 alongside p0 with zero mounts in this frame.
+    phases
+        .tree
+        .body_mut::<TwoPassDeck>(deck)
+        .expect("deck")
+        .show_both = true;
+    phases.lease().update(st, |c, m| c.shown[0].set(m, 1));
+    step_frame(&mut phases, &mut delta);
+    assert_eq!(phases.tree.paint.awake(), 104);
+    assert!(
+        phases.walk.capacity() >= 104,
+        "walk: {}",
+        phases.walk.capacity()
+    );
+    for (i, cap) in awake_capacities(&phases).into_iter().enumerate() {
+        assert!(cap >= 104, "awake list {i} did not grow: {cap}");
+    }
+    phases.tree.check_awake();
+}

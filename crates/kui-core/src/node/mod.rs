@@ -978,6 +978,17 @@ impl NodeTable {
         id: NodeId,
         mut on_unmount: impl FnMut(Unmounted),
     ) -> Result<u32, NodeError> {
+        self.unmount_with_lanes(id, |gone, _| on_unmount(gone))
+    }
+
+    /// As [`Self::unmount`], also passing each removed node's lane bits as
+    /// they were before freeing its slot (for tracking awake counts across
+    /// mixed awake and sleeping subtrees).
+    pub(crate) fn unmount_with_lanes(
+        &mut self,
+        id: NodeId,
+        mut on_unmount: impl FnMut(Unmounted, LaneBits),
+    ) -> Result<u32, NodeError> {
         let root = self.index_of(id).ok_or(NodeError::Stale)?;
         self.links.unlink(self.parent[root as usize], root);
         let next = self.links.first_leaf(root);
@@ -991,8 +1002,8 @@ impl NodeTable {
             walk.leave_one();
         }
         let mut removed = 0;
-        while let Some(gone) = walk.step() {
-            on_unmount(gone);
+        while let Some((gone, lanes)) = walk.step() {
+            on_unmount(gone, lanes);
             removed += 1;
         }
         Ok(removed)
@@ -1634,7 +1645,7 @@ struct Unmounting<'t> {
 
 impl Unmounting<'_> {
     #[inline]
-    fn step(&mut self) -> Option<Unmounted> {
+    fn step(&mut self) -> Option<(Unmounted, LaneBits)> {
         let current = self.next;
         if current == NIL {
             return None;
@@ -1648,7 +1659,8 @@ impl Unmounting<'_> {
                 sibling => links.first_leaf(sibling),
             }
         };
-        Some(self.table.free(current))
+        let lanes = self.table.lanes[current as usize];
+        Some((self.table.free(current), lanes))
     }
 }
 

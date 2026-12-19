@@ -990,6 +990,15 @@ pub(crate) struct Painter {
     /// stays 80 bytes for the loops that walk it every frame.
     /// Grown by a FULL publish only.
     kept: Vec<Chunk>,
+    /// Live nodes without `sleep::ASLEEP`. Kept inside the boxed `Painter`
+    /// so `Tree` and `Phases` stay their pinned size.
+    awake: u32,
+    /// Highest `awake` seen since the window was made.
+    awake_high_water: u32,
+    /// Awake count the frame lists are fitted to (`Config::shown_nodes()`
+    /// initially; raised in `Phases::fit_room` when `awake_high_water` passes
+    /// it).
+    fitted_awake: u32,
     stats: PaintStats,
     /// Runs a FULL publish pushed as they were kept. Counted only in
     /// this crate's tests, in a cell, as [`Self::write_runs`] holds `&self`
@@ -1001,21 +1010,24 @@ pub(crate) struct Painter {
 }
 
 impl Painter {
-    /// A painter reserved for `nodes` nodes.
-    pub(crate) fn new(nodes: usize) -> Self {
+    /// A painter reserved for `kept` table slots and `shown` awake nodes.
+    pub(crate) fn new(kept: usize, shown: usize) -> Self {
         Self {
             store: Store::new(),
-            dir: Vec::with_capacity(nodes),
-            scratch: Scratch::new(nodes),
-            queue: Vec::with_capacity(nodes),
-            removed: Vec::with_capacity(nodes),
-            removed_rows: Vec::with_capacity(nodes),
-            keys: Vec::with_capacity(nodes),
-            origins: Vec::with_capacity(nodes),
+            dir: Vec::with_capacity(kept),
+            scratch: Scratch::new(shown),
+            queue: Vec::with_capacity(shown),
+            removed: Vec::with_capacity(shown),
+            removed_rows: Vec::with_capacity(kept),
+            keys: Vec::with_capacity(shown),
+            origins: Vec::with_capacity(shown),
             palette: Vec::new(),
             palette_dirty: None,
             scale: 0.0,
             kept: Vec::new(),
+            awake: 0,
+            awake_high_water: 0,
+            fitted_awake: u32::try_from(shown).unwrap_or(u32::MAX),
             stats: PaintStats::default(),
             #[cfg(test)]
             kept_pushes: std::cell::Cell::new(0),
@@ -1024,34 +1036,76 @@ impl Painter {
         }
     }
 
+    /// Count `count` live nodes becoming awake; returns whether
+    /// `awake_high_water` passed `fitted_awake`, so frame end fits the awake
+    /// lists.
+    #[inline]
+    pub(crate) fn note_awake_added(&mut self, count: u32) -> bool {
+        self.awake = self.awake.checked_add(count).expect("awake count fits u32");
+        if self.awake > self.awake_high_water {
+            self.awake_high_water = self.awake;
+        }
+        self.awake_high_water > self.fitted_awake
+    }
+
+    /// Count `count` live awake nodes sleeping or unmounting.
+    #[inline]
+    pub(crate) fn note_awake_removed(&mut self, count: u32) {
+        debug_assert!(
+            self.awake >= count,
+            "awake underflow: {} < {count}",
+            self.awake
+        );
+        self.awake -= count;
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    #[inline]
+    pub(crate) const fn awake(&self) -> u32 {
+        self.awake
+    }
+
+    #[inline]
+    pub(crate) const fn awake_high_water(&self) -> u32 {
+        self.awake_high_water
+    }
+
     /// Plant `mutant` (`mutants`).
     #[cfg(feature = "mutants")]
     pub(crate) const fn plant(&mut self, mutant: PaintMutant) {
         self.mutant = Some(mutant);
     }
 
-    /// Room for `slots` nodes in the lists a frame fills at most once a
-    /// node (the segments and keys to write, the origin rows, the segments
-    /// to remove: a slot's node is published once between two publishes)
-    /// and for their `Props` asks ([`props_asks`]), at the end of a frame
-    /// that mounted (F-746): a window with more nodes than it declared
-    /// grows them in the frame that mounts them, not in a later resize,
-    /// crossing or unmount. The freed rows get room for a row a slot, as
-    /// [`Self::new`] gives them for the declared nodes. A reserve that
-    /// grows a list doubles it.
-    pub(crate) fn fit(&mut self, slots: usize) {
+    /// Room for `slots` kept table slots in `removed_rows`, at the end of a
+    /// frame that mounted: unmounting a whole sleeping page pushes its freed
+    /// rows here without allocating.
+    pub(crate) fn fit_kept(&mut self, slots: usize) {
         use crate::phase::reserve_to;
-        reserve_to(&mut self.queue, slots);
-        reserve_to(&mut self.keys, slots);
-        reserve_to(&mut self.origins, slots);
-        reserve_to(&mut self.removed, slots);
         reserve_to(&mut self.removed_rows, slots);
-        reserve_to(&mut self.scratch.props_asks, props_asks(slots));
     }
 
-    /// The length and capacity of each list [`Self::fit`] gives a node's
-    /// room (F-746's growth test): the segments and keys to write, the
-    /// origin rows, the segments and rows to remove.
+    /// Room for `awake` nodes in the lists a frame fills at most once per
+    /// awake node (the segments and keys to write, the origin rows, the
+    /// segments to remove: every published node was awake at the previous
+    /// publish boundary) and for their `Props` asks ([`props_asks`]), at the
+    /// end of a frame that mounted or grew awake high-water (F-746): a
+    /// window grows them in that frame, not in a later resize, crossing or
+    /// unmount. A reserve that grows a list doubles it.
+    pub(crate) fn fit_awake(&mut self, awake: usize) {
+        use crate::phase::reserve_to;
+        reserve_to(&mut self.queue, awake);
+        reserve_to(&mut self.keys, awake);
+        reserve_to(&mut self.origins, awake);
+        reserve_to(&mut self.removed, awake);
+        reserve_to(&mut self.scratch.props_asks, props_asks(awake));
+        self.fitted_awake = self
+            .fitted_awake
+            .max(u32::try_from(awake).unwrap_or(u32::MAX));
+    }
+
+    /// The length and capacity of each list [`Self::fit_awake`] and
+    /// [`Self::fit_kept`] size (F-746's growth test): the segments and keys
+    /// to write, the origin rows, the segments and rows to remove.
     #[cfg(test)]
     pub(crate) fn room(&self) -> [(usize, usize); 5] {
         [
@@ -2184,7 +2238,7 @@ mod palette_dedup_tests {
     #[test]
     fn equal_palette_write_emits_empty_incremental_delta_but_full_still_emits() {
         let table = NodeTable::new();
-        let mut painter = Painter::new(16);
+        let mut painter = Painter::new(16, 16);
         let mut delta = FrameDelta::with_capacity(CAP);
 
         let a = PaletteEntry {

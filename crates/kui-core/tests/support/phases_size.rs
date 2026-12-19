@@ -33,17 +33,20 @@
 //! bodies' in the tree and the states' and the memos' in their tables: 8 B
 //! each in every build (3656 -> 3680, 3664 -> 3688, 3600 -> 3624). The
 //! window's locale facts are one box in its states, 8 B in every build
-//! (3680 -> 3688, 3688 -> 3696, 3624 -> 3632).
+//! (3680 -> 3688, 3688 -> 3696, 3624 -> 3632). `Config::shown` is an
+//! `Option<usize>`, 16 B in every build, while the awake counts sit inside
+//! the boxed `Painter` and `awake_grew` fits `Work`'s padding
+//! (3688 -> 3704, 3696 -> 3712, 3632 -> 3648).
 
 /// `size_of::<Phases>()` in a debug build with neither the `mutants` nor
 /// the `counters` feature: each id carries its debug tag.
-pub const PHASES_BYTES: usize = 3688;
+pub const PHASES_BYTES: usize = 3704;
 
 /// `size_of::<Phases>()` in a debug build with the `mutants` feature alone.
-pub const PHASES_BYTES_MUTANTS: usize = 3696;
+pub const PHASES_BYTES_MUTANTS: usize = 3712;
 
 /// `size_of::<Phases>()` in a release build with neither feature: the ids
 /// carry no tag. The crate pins the same number itself (the const check
 /// beside `Phases`), which a re-pin moves with this one. A release build
 /// with the `mutants` feature is not pinned.
-pub const PHASES_BYTES_RELEASE: usize = 3632;
+pub const PHASES_BYTES_RELEASE: usize = 3648;

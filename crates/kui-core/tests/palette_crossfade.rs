@@ -682,7 +682,10 @@ fn a_fade_of_every_theme_block_up_to_the_last_theme_slot_allocates_nothing() {
 /// from a list by node index and a plot from a list by row index, and paint's
 /// lookups are counted; still no allocation until a chart writes. Counting
 /// over-dense series (`RangeStats::dense`) adds 8 bytes to that counter table
-/// in the animations' box, still with no allocation until a chart writes.
+/// in the animations' box, still with no allocation until a chart writes. The
+/// three `u32` awake counters inside the boxed `Painter` add 16 bytes in the
+/// default build (8 bytes under `mutants`, filling existing padding) and 0
+/// bytes to `Phases`.
 #[test]
 fn a_default_window_is_made_with_a_pinned_room() {
     drop(Phases::new(Config::default(), || {}, ()));
@@ -695,16 +698,134 @@ fn a_default_window_is_made_with_a_pinned_room() {
     #[cfg(all(debug_assertions, not(any(feature = "mutants", feature = "counters"))))]
     assert_eq!(
         room,
-        (93, 3_073_727, 0),
+        (93, 3_073_743, 0),
         "Phases::new(Config::default()): allocations, bytes allocated, bytes freed"
     );
     #[cfg(all(debug_assertions, feature = "mutants", not(feature = "counters")))]
     assert_eq!(
         room,
-        (93, 3_188_423, 0),
+        (93, 3_188_431, 0),
         "Phases::new(Config::default()) under mutants: allocations, bytes allocated, bytes freed"
     );
     let _ = room;
+}
+
+/// Lowering `Config::shown` from 4,096 to 1,024 saves the 14 single-page awake
+/// lists (`176 B/slot` debug, `124 B/slot` release over 3,072 slots) plus
+/// `Layout::{touched, resized}` at `(2 * 1,024).min(4,096)` (`40 B/slot` debug,
+/// `32 B/slot` release over 2,048 slots), with zero change to `deferred` or
+/// `props_asks` (both capped at 1,024).
+#[test]
+fn a_reduced_shown_window_saves_the_exact_frame_room() {
+    drop(Phases::new(Config::default(), || {}, ()));
+    let measure = |cfg: Config| {
+        let before = Snapshot::now();
+        let phases = Phases::new(cfg, || {}, ());
+        let since = Snapshot::now().since(before);
+        drop(phases);
+        (0..REGIONS).fold(0_u64, |sum, r| sum + since.region(r).alloc_bytes)
+    };
+    let full = measure(Config::default());
+    let reduced = measure(Config::default().with_shown(1_024));
+    let expected: u64 = if cfg!(debug_assertions) {
+        3_072 * 176 + 2_048 * 40
+    } else {
+        3_072 * 124 + 2_048 * 32
+    };
+    assert_eq!(
+        full - reduced,
+        expected,
+        "full={full} reduced={reduced} expected={expected}"
+    );
+}
+
+/// Unmounting a whole 400-node sleeping page under `shown: Some(64)` allocates
+/// nothing once `gone` and `spare_bodies` are warmed (both start empty in a
+/// fresh window), because `removed_rows` stays sized to `config.nodes`.
+#[test]
+fn unmounting_a_whole_sleeping_page_allocates_nothing() {
+    use kui_core::layout::Size;
+    use kui_core::node::{MountSpec, NodeKind, SegmentSpec};
+    use kui_core::phase::{Body, BuildCx, MeasureCx, Rd, lane};
+    use kui_core::slots::At;
+
+    struct SleepChildren;
+    impl Body for SleepChildren {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            let children: Vec<_> = cx
+                .nodes()
+                .children(cx.node())
+                .into_iter()
+                .flatten()
+                .collect();
+            for &page in &children {
+                cx.set_child_awake(page, false);
+            }
+        }
+
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().max
+        }
+    }
+
+    struct Leaf;
+    impl Body for Leaf {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+            Size::new(10.0, 10.0)
+        }
+    }
+
+    let cfg = Config {
+        nodes: 512,
+        ..Config::default().with_shown(64)
+    };
+    let mut phases = Phases::new(cfg, || {}, SleepChildren);
+    phases.set_viewport(800, 600, 1.0);
+    let plain = MountSpec::new(NodeKind::new(1));
+    let paints = plain.segment(SegmentSpec {
+        overlay: false,
+        root: false,
+    });
+    let mut delta = FrameDelta::with_capacity(CAP);
+    // Warm the pre-existing `Phases::gone` list and `spare_bodies` pool
+    // shelf with one 400-node unmount before measuring the sleeping page.
+    let warm = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        lease.mount(Some(root), At::End, plain, Leaf).unwrap()
+    };
+    phases.frame(false, &mut delta);
+    {
+        let mut lease = phases.lease();
+        for _ in 0..400 {
+            lease.mount(Some(warm), At::End, plain, Leaf).unwrap();
+        }
+    }
+    delta.reset();
+    phases.frame(false, &mut delta);
+    phases.lease().unmount(warm).unwrap();
+
+    let page = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        lease.mount(Some(root), At::End, plain, Leaf).unwrap()
+    };
+    delta.reset();
+    phases.frame(false, &mut delta);
+    {
+        let mut lease = phases.lease();
+        for _ in 0..400 {
+            lease.mount(Some(page), At::End, paints, Leaf).unwrap();
+        }
+    }
+    delta.reset();
+    phases.frame(false, &mut delta);
+
+    let before = Snapshot::now();
+    phases.lease().unmount(page).unwrap();
+    let since = Snapshot::now().since(before);
+    let allocs = (0..REGIONS).fold(0_u64, |sum, r| sum + since.region(r).allocs);
+    assert_eq!(allocs, 0, "unmounting a 400-node sleeping page allocated");
 }
 
 /// Drive frames the way a host does, only when the core asks, and return how
