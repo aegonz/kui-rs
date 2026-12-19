@@ -1049,11 +1049,7 @@ impl Fed {
             let (pump, control) = Pump::new(table.worker, table.tx.clone(), Columns, out);
             (themes, st, table.tx, pump, control)
         };
-        let phases = unrooted.root(themes.root(FedScreen {
-            st,
-            figures,
-            text,
-        }));
+        let phases = unrooted.root(themes.root(FedScreen { st, figures, text }));
         let mut fed = Self {
             phases,
             st,
@@ -1419,13 +1415,19 @@ fn a_source_swapped_to_no_cursor_cell_drops_the_cell() {
     }
     fn show_plain(fed: &mut Fed, plain: bool) {
         let st = fed.st;
-        fed.phases.lease().update(st, |s, marks| s.plain.set(marks, plain));
+        fed.phases
+            .lease()
+            .update(st, |s, marks| s.plain.set(marks, plain));
         fed.frame();
     }
     let mut fed = Fed::new(1_000);
     fed.select(Some(fed.keys[4]));
     let key = fed.keys[5];
-    assert_ne!(bare_select(&mut fed, key), 0, "control: the cell asks Rows' Build");
+    assert_ne!(
+        bare_select(&mut fed, key),
+        0,
+        "control: the cell asks Rows' Build"
+    );
     show_plain(&mut fed, true);
     let key = fed.keys[6];
     assert_eq!(bare_select(&mut fed, key), 0, "no cell: no Build");
