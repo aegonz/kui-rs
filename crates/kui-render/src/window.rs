@@ -1450,10 +1450,10 @@ fn apply_ranges(
         report.in_place = true;
         rebind = true;
     }
-    // Until the series-draw slab is made the group binds the slot table in
-    // the three places ([`series_buffers_of`]): a range slab made or grown
-    // changes nothing in it, and the series-draw slab's making binds the
-    // range slabs made before it.
+    // Until the series-draw slab is made no series bind group exists: a
+    // range slab made or grown changes nothing in it, and the series-draw
+    // slab's making creates the series group over the range slabs made
+    // before it.
     if rebind && uploader.has_slab(SlabId::SeriesDraws) {
         // The group names the slabs it was made over: series draws read
         // the new ones only through a group made again.
@@ -2397,9 +2397,9 @@ impl WindowRenderer {
             .then(|| self.uploader.buffer(SlabId::SeriesDraws).clone())
     }
 
-    /// The device's zeroed buffer the slotted group binds, once the window
-    /// draws series, for a range slab it has not made yet: `None` until the
-    /// device's first window that draws series makes it.
+    /// The device's zeroed buffer the series bind group binds, once the
+    /// window draws series, for a range slab it has not made yet: `None`
+    /// until the device's first window that draws series makes it.
     #[cfg(feature = "testing")]
     pub fn series_stand_in(&self) -> Option<wgpu::Buffer> {
         self.shared
@@ -2408,8 +2408,7 @@ impl WindowRenderer {
             .then(|| self.shared.kinds.stand_in(self.shared.device()).clone())
     }
 
-    /// The slot table's buffer, which the slotted group binds for the three
-    /// series bindings until the window makes its series-draw slab.
+    /// The slot table's buffer, distinct from the series stand-in.
     #[cfg(feature = "testing")]
     pub fn slot_table_buffer(&self) -> wgpu::Buffer {
         self.uploader.buffer(SlabId::Slots).clone()

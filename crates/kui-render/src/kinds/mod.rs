@@ -3,9 +3,10 @@
 //! storage slab: no vertex buffers, no per-draw uniforms, no dynamic
 //! offsets. Every pipeline has the main group; a kind drawn through the
 //! slot table or the series ranges ([`SLOTTED`]) also has the slotted
-//! group, which a pass sets only when it draws such a kind. The other kinds
-//! have a second pair of pipelines over both groups, which a pass draws
-//! them with once it has set the slotted group.
+//! group, and series draws also have the series group (bind group 2), each
+//! set by a pass only when it draws such a kind. The other kinds have a
+//! second pair of pipelines over the main and slotted groups, which a pass
+//! draws them with once it has set the slotted group.
 
 pub(crate) mod emitter;
 pub(crate) mod glyph;
@@ -46,6 +47,12 @@ pub(crate) const fn slot(kind: KindId) -> Option<usize> {
 /// pays on every run it classifies.
 #[inline]
 pub(crate) const fn slot_in<const K: usize>(kind: KindId) -> Option<usize> {
+    const {
+        assert!(
+            K == CHART_FREE || K == ALL_KINDS,
+            "slot_in takes CHART_FREE or ALL_KINDS"
+        );
+    }
     let id = kind as usize;
     if id < CHART_FREE {
         Some(id)
@@ -384,10 +391,7 @@ pub(crate) fn unmet_requirement(
     }
     let offered = limits.max_bind_groups;
     (offered < BIND_GROUPS).then(|| {
-        format!(
-            "it allows {offered} bind groups, and the glyph and series pipelines have \
-             {BIND_GROUPS}"
-        )
+        format!("it allows {offered} bind groups, and the series pipelines have {BIND_GROUPS}")
     })
 }
 
@@ -602,7 +606,7 @@ fn series_pipelines(
 /// largest element the three bindings read.
 const STAND_IN_BYTES: u64 = size_of::<SeriesDrawRec>() as u64;
 
-/// A zeroed buffer the slotted group binds, once a window draws series,
+/// A zeroed buffer the series bind group binds, once a window draws series,
 /// for each range binding whose slab it has not made yet (wgpu zeroes a
 /// buffer at creation, and nothing writes this one): every index reads
 /// zeros, so a range that is not live reads as no points. It is made with
@@ -857,10 +861,10 @@ impl Kinds {
         }
     }
 
-    /// The bind groups `pipeline`, one of these, lays out: 2 when it has
-    /// the slotted group, else 1. Test builds only: the draw loop counts
-    /// a pass's switches between group sets with it
-    /// ([`crate::EncodeStats::group_switches`]).
+    /// The bind groups `pipeline`, one of these, lays out: 3 for series
+    /// pipelines, 2 when it has the slotted group, else 1. Test builds
+    /// only: the draw loop counts a pass's switches between group sets with
+    /// it ([`crate::EncodeStats::group_switches`]).
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn groups_of(&self, pipeline: &wgpu::RenderPipeline) -> usize {
         let kinds = [

@@ -1,21 +1,22 @@
 //! Series draws as a drawn kind: each pipeline draws its records' strips
 //! (34 vertices a line's, 40 an area's) and, with no range written, no pixel, in a
 //! frame drawn whole or damaged; a run that changes mode draws in its new
-//! pipeline. The slotted group binds each series slab once the window
-//! makes it, and binds it again when it grows; before, the slot table
-//! until the window draws series, then a zeroed stand-in for a range slab
-//! not made yet. A window with no chart makes no slab, and a device with no
-//! chart no stand-in. A slab a frame makes is made at the
-//! size the frame needs (the series-draw slab with room to spare), with no
-//! growth after it, and waits for no GPU.
+//! pipeline. The series bind group (group 2) binds each series slab once the
+//! window makes it, and binds it again when it grows; before the window draws
+//! series no series bind group exists, and once it draws series a zeroed
+//! stand-in fills any range slab not made yet. A window with no chart makes no
+//! slab, and a device with no chart no stand-in. A slab a frame makes is made
+//! at the size the frame needs (the series-draw slab with room to spare), with
+//! no growth after it, and waits for no GPU.
 
 mod common;
 
 use std::time::Duration;
 
 use kui_records::{
-    DeltaFlags, FrameDelta, Layer, Paint, PaletteEntry, PropId, QuadRec, RangeId, RowIndex,
-    SegmentHeader, SegmentId, SeriesDrawRec,
+    DeltaFlags, EmitterBlend, EmitterCurve, EmitterRec, FrameDelta, Layer, Paint, PaletteEntry,
+    PresentTime, PropId, QuadRec, RangeId, RingSpec, RowIndex, RowKind, RowLocal, SegmentHeader,
+    SegmentId, SeriesDrawRec,
 };
 use kui_render::{DeviceShared, Outcome, RetainedTarget, WindowConfig, WindowRenderer};
 
@@ -410,14 +411,13 @@ fn range_write(flags: DeltaFlags, index: u32, count: u32) -> FrameDelta {
     delta
 }
 
-/// A window with no chart makes no series slab: the slotted group binds
-/// the slot table for all three series bindings, which no shader reads
-/// while no series draw runs. A frame with series makes the series-draw
-/// slab, and the group binds it, with the device's zeroed stand-in for
-/// each range slab not made yet, so a range that is not live reads as no
-/// points. A range write makes the range slabs, and the group binds each
-/// once made, and the grown one after each growth: a group left naming the
-/// old slab would draw from it.
+/// A window with no chart makes no series slab and no series bind group. A
+/// frame with series makes the series-draw slab and builds the series bind
+/// group (group 2), with the device's zeroed stand-in for each range slab
+/// not made yet, so a range that is not live reads as no points. A range
+/// write makes the range slabs, and the series group binds each once made,
+/// and the grown one after each growth: a group left naming the old slab
+/// would draw from it.
 #[test]
 fn the_slotted_group_binds_each_series_slab_once_made_and_again_when_it_grows() {
     let shared = common::shared();
@@ -530,8 +530,8 @@ fn points_now(
 /// A window's first range, past the points slab's first size, makes the
 /// slab at the size the range needs: no growth follows, so the apply
 /// waits for no GPU and copies nothing, and the points land. With no chart
-/// yet the slotted group binds the slot table for all three series
-/// bindings; the window's first series draw binds the slab made before it.
+/// yet no series bind group exists; the window's first series draw creates
+/// the series bind group and binds the slab made before it.
 #[test]
 fn a_first_range_past_the_first_slab_makes_the_slab_at_its_size() {
     let shared = common::shared();
@@ -574,8 +574,8 @@ fn a_first_range_past_the_first_slab_makes_the_slab_at_its_size() {
 
 /// A window's first range at an index past the headers slab's first size
 /// makes that slab at the size the index needs: the apply waits for no
-/// GPU, and the slotted group binds it from the window's first series
-/// draw (until then, the slot table).
+/// GPU, and the series bind group binds it once the window's first series
+/// draw creates the group (no series bind group exists until then).
 #[test]
 fn a_first_range_past_the_first_headers_makes_their_slab_at_its_size() {
     let shared = common::shared();
@@ -634,5 +634,188 @@ fn a_series_run_past_budget_uploads_from_its_transient_region() {
         vertices - none,
         u64::from(count) * 34,
         "the transient series run still draws its strips"
+    );
+}
+
+/// Build a flat 64x64 plot row at row index 1 and two horizontal series
+/// ranges (range 0 at y = 12, range 1 at y = 52) into `delta`, with
+/// palette slots 1 = red, 2 = green, 3 = blue.
+fn interleaved_setup(delta: &mut FrameDelta) -> RowIndex {
+    delta.flags.insert(DeltaFlags::FULL);
+    delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    let plot_prop = PropId::new(1, 0).expect("row 1");
+    let mut plot_row = RowLocal::new(Some(RowIndex::ZERO), RowKind::Clip).with_affine([
+        [1.0, 0.0],
+        [0.0, 1.0],
+        [0.0, 0.0],
+    ]);
+    plot_row.params = [0.0, 0.0, SIZE as f32, SIZE as f32];
+    delta.write_row(plot_prop, plot_row);
+    delta
+        .write_palette(
+            0,
+            &[
+                PaletteEntry {
+                    rgba: [0.0, 0.0, 0.0, 0.0],
+                },
+                PaletteEntry {
+                    rgba: [1.0, 0.0, 0.0, 1.0],
+                },
+                PaletteEntry {
+                    rgba: [0.0, 1.0, 0.0, 1.0],
+                },
+                PaletteEntry {
+                    rgba: [0.0, 0.0, 1.0, 1.0],
+                },
+            ],
+        )
+        .expect("palette fits");
+    let top: Vec<[f32; 2]> = (0..=SIZE).map(|x| [x as f32, 12.0]).collect();
+    let bot: Vec<[f32; 2]> = (0..=SIZE).map(|x| [x as f32, 52.0]).collect();
+    delta
+        .write_range(range(0), plot_prop, 0.0, &top, false)
+        .expect("range 0 fits");
+    delta
+        .write_range(range(1), plot_prop, 0.0, &bot, false)
+        .expect("range 1 fits");
+    RowIndex::new(1).expect("row 1")
+}
+
+fn push_series_in(
+    delta: &mut FrameDelta,
+    index: u32,
+    layer: Layer,
+    range_index: u32,
+    paint: Paint,
+    plot: RowIndex,
+) {
+    let chunks = ((SIZE as f32 + 1.0) / 16.0).ceil() as u32;
+    let records: Vec<SeriesDrawRec> = (0..chunks)
+        .map(|chunk| SeriesDrawRec::line(range_index, chunk, paint, 4.0, plot))
+        .collect();
+    let flags = records
+        .iter()
+        .fold(u8::MAX, |flags, draw| flags & draw.run_class());
+    let mut seg = delta.begin_segment(SegmentHeader {
+        id: SegmentId::new(index, 0).expect("small index"),
+        layer,
+        root_row: RowIndex::ZERO,
+        order_key: u64::from(index),
+        clip_group: 0,
+    });
+    seg.push_with_bounds_flagged(&records, BOX, 2.0, flags)
+        .expect("one row");
+    seg.finish();
+}
+
+/// A single retained pass switching `Series (3 groups) -> Quad (2 groups) ->
+/// Series (3 groups)` preserves and rebinds `SERIES_GROUP` across layout
+/// transitions so every item inks its own pixels.
+#[test]
+fn interleaved_series_quad_series_draws_every_item_in_one_pass() {
+    let shared = common::shared();
+    let (mut window, target) = common::window(&shared, SIZE, SIZE);
+    let mut delta = FrameDelta::new();
+    let plot = interleaved_setup(&mut delta);
+    push_series_in(&mut delta, 0, Layer::Base, 0, Paint::slot(1), plot);
+    let mut mid = delta.begin_segment(header(1));
+    mid.push(&[QuadRec::new(
+        [16.0, 26.0, 48.0, 38.0],
+        Paint::slot(3),
+        RowIndex::ZERO,
+    )]);
+    mid.finish();
+    push_series_in(&mut delta, 2, Layer::Base, 1, Paint::slot(2), plot);
+
+    window.apply(&delta);
+    let switches_before = window.counters().encode.group_switches;
+    window.render_full(&target);
+    let switches = window.counters().encode.group_switches - switches_before;
+    assert!(
+        switches >= 2,
+        "expected 3 -> 2 -> 3 layout switches in one pass, got {switches}"
+    );
+    let img = common::read_image(&shared, &target);
+    let top = img.get_pixel(32, 12).0;
+    let mid_px = img.get_pixel(32, 32).0;
+    let bot = img.get_pixel(32, 52).0;
+    assert!(
+        top[0] > 200 && top[1] < 10 && top[2] < 10 && top[3] > 200,
+        "first series line should be red: {top:?}"
+    );
+    assert!(
+        mid_px[2] > 200 && mid_px[0] < 10 && mid_px[1] < 10 && mid_px[3] > 200,
+        "middle quad should be blue: {mid_px:?}"
+    );
+    assert!(
+        bot[1] > 200 && bot[0] < 10 && bot[2] < 10 && bot[3] > 200,
+        "second series line after 3 -> 2 -> 3 switch should be green: {bot:?}"
+    );
+}
+
+/// An overlay-band pass switching `Series -> Emitter -> Series` resets
+/// `Bound::series` on the emitter pipeline so the trailing series rebinds
+/// `SERIES_GROUP` and draws its pixels cleanly after the emitter.
+#[test]
+fn overlay_band_series_emitter_series_rebinds_series_group_after_emitter() {
+    let shared = common::shared();
+    let (mut window, target) = common::window(&shared, SIZE, SIZE);
+    let start_ns = 1_000_000_000u64;
+    let eval_ns = start_ns + 100_000_000;
+    let mut delta = FrameDelta::new();
+    delta.target = PresentTime { host_ns: eval_ns };
+    let plot = interleaved_setup(&mut delta);
+    push_series_in(&mut delta, 0, Layer::Overlay, 0, Paint::slot(1), plot);
+    let mut emit_seg = delta.begin_segment(SegmentHeader {
+        id: SegmentId::new(1, 0).expect("small index"),
+        layer: Layer::Overlay,
+        root_row: RowIndex::ZERO,
+        order_key: 1,
+        clip_group: 0,
+    });
+    emit_seg.push(&[EmitterRec::ring(RingSpec {
+        anchor: [32.0, 32.0],
+        from_r: 4.0,
+        to_r: 12.0,
+        width: [6.0, 6.0],
+        ease: EmitterCurve::Linear,
+        fade: EmitterCurve::Linear,
+        palette_slot: 3,
+        blend: EmitterBlend::Over,
+        start_ns,
+        life_ms: 500,
+        row: RowIndex::ZERO,
+    })
+    .with_alpha(255)]);
+    emit_seg.finish();
+    push_series_in(&mut delta, 2, Layer::Overlay, 1, Paint::slot(2), plot);
+
+    window.apply(&delta);
+    window.render_full(&target);
+    assert!(
+        window.has_band() && window.has_band_emitters(),
+        "overlay band holds series and emitter"
+    );
+    let img = common::read_composited(&shared, &mut window, &target);
+    let top = img.get_pixel(32, 12).0;
+    let bot = img.get_pixel(32, 52).0;
+    let blue_emitter_pixels = (20..44)
+        .flat_map(|y| (20..44).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let p = img.get_pixel(x, y).0;
+            p[2] > 100 && p[0] < 10 && p[1] < 10
+        })
+        .count();
+    assert!(
+        top[0] > 200 && top[1] < 10 && top[2] < 10 && top[3] > 200,
+        "first overlay series should be red: {top:?}"
+    );
+    assert!(
+        blue_emitter_pixels > 20,
+        "middle overlay emitter should draw blue pixels: {blue_emitter_pixels}"
+    );
+    assert!(
+        bot[1] > 200 && bot[0] < 10 && bot[2] < 10 && bot[3] > 200,
+        "second overlay series after emitter should be green: {bot:?}"
     );
 }
