@@ -740,11 +740,19 @@ fn the_oldest_groups_go_past_the_byte_limit() {
         rig.check();
         let live = rig.history.arena.len() - rig.history.dead;
         assert!(live <= (1 << 20), "{live} bytes kept");
+        assert!(
+            rig.history.arena.len() <= 2 << 20,
+            "the arena stays within twice the byte limit: {} bytes",
+            rig.history.arena.len()
+        );
     }
     let kept = rig.history.entries.len();
     assert_eq!(kept, 16);
-    assert!(
-        rig.history.arena.len() < 24 << 16,
+    // Chunk 31 reaches half dead (16 dead, 16 live) and compacts, leaving
+    // the 8 chunks after it as a dead prefix (16 live + 8 dead = 24).
+    assert_eq!(
+        rig.history.arena.len(),
+        24 << 16,
         "the dead prefix moved out: {} bytes",
         rig.history.arena.len()
     );
@@ -831,6 +839,26 @@ fn the_history_stops_growing_past_its_limits() {
         (rig.history.arena.capacity(), rig.history.entries.capacity()),
         grown
     );
+}
+
+/// With default limits (256 groups) and one-byte groups, the arena compacts
+/// once its dead prefix reaches half (at group 512), so group 513 does not
+/// double the arena past twice the live bytes.
+#[test]
+fn single_byte_groups_compact_at_half_the_arena() {
+    let limits = HistoryLimits::DEFAULT;
+    let mut rig = Rig::with("", true, limits);
+    rig.history.reserve_first();
+    for k in 0..2 * usize::from(limits.groups) {
+        let _ = rig.edit(insert(["a", "b"][k % 2]), Paste);
+    }
+    let grown = rig.history.arena.capacity();
+    assert_eq!(rig.history.dead, 0, "compacted at half the arena");
+    for k in 0..1_024 {
+        let _ = rig.edit(insert(["a", "b"][k % 2]), Paste);
+        rig.check();
+    }
+    assert_eq!(rig.history.arena.capacity(), grown);
 }
 
 /// What the random edits insert.

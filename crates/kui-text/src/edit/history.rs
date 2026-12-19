@@ -29,7 +29,7 @@
 //!   another.
 //! - **Bounds.** Past [`HistoryLimits`], the oldest groups go first. Their
 //!   bytes become a dead prefix of the arena, moved out by one copy of the
-//!   live bytes once it passes half the arena: on average a constant cost
+//!   live bytes once it reaches half the arena: on average a constant cost
 //!   per byte recorded, though the one edit that moves it copies up to the
 //!   byte limit.
 //! - **Undo** puts back the removed bytes and the selection before;
@@ -629,13 +629,13 @@ impl TextHistory {
 
     /// Drop the oldest groups past the byte limit, keeping the newest (the
     /// group limit holds as each group is pushed); move the dead prefix out
-    /// once it passes half the arena.
+    /// once it reaches half the arena.
     fn evict(&mut self) {
         let bytes = self.limits.bytes as usize;
         while self.entries.len() > 1 && self.arena.len() - self.dead > bytes {
             self.drop_oldest();
         }
-        if self.dead > 0 && self.dead * 2 > self.arena.len() {
+        if self.dead > 0 && self.dead * 2 >= self.arena.len() {
             let dead = self.dead;
             self.arena.copy_within(dead.., 0);
             self.arena.truncate(self.arena.len() - dead);
