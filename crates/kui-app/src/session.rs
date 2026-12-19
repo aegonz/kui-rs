@@ -244,8 +244,11 @@ mod run {
             super::tests::step(&role, super::tests::Step::Pull);
             {
                 let mut batch = batch.lock().unwrap_or_else(PoisonError::into_inner);
-                // Changes a pull that panicked part way (kui-persist catches
-                // it) left: written first.
+                // Changes a pull that panicked before its apply (kui-persist
+                // catches it) left: written first. A panic inside the apply
+                // loses the rest of the list it was on (a drain drops what it
+                // has not given out as it unwinds); those values wait for
+                // their next change.
                 if !batch.is_empty() {
                     save_remembered(file, &role, epoch, &run, &mut batch);
                 }
