@@ -1,13 +1,23 @@
 //! The frames of `kui-render-bench ab`'s and perfcheck's
-//! `widgets/field_type_2k` (design 2.1 §5.2): a keystroke in a focused text
-//! field, the row its undo history is measured against. Not API.
+//! `widgets/field_type_2k`, `widgets/field_group_2k` and
+//! `widgets/field_undo_2k` (design 2.1 §5.2): a keystroke, or an Undo and a
+//! Redo, in a focused text field with its undo history at its bound. Not
+//! API.
 //!
 //! A single-line field holds 2,048 bytes of words, with the focus and its
-//! caret at the end. Each frame is one keystroke, down and up: [`RUN`] "x"s
-//! typed, then as many Backspaces, and again, so the text is 2,048 to 2,064
-//! bytes. Typing in runs times the common keystroke, one that goes on with
-//! what the keystroke before it did (an undo history's join); a run's first
-//! keystroke, one frame in [`RUN`], opens a group.
+//! caret at the end. Each frame is one step ([`FieldStep`]), so the text is
+//! 2,048 to 2,064 bytes:
+//! - `field_type_2k`: a keystroke, down and up: [`RUN`] "x"s typed, then as
+//!   many Backspaces, and again. Typing in runs times the common keystroke,
+//!   one that goes on with what the keystroke before it did (an undo
+//!   history's join); a run's first keystroke, one frame in [`RUN`], opens
+//!   a group.
+//! - `field_group_2k`: "x" and a Backspace in turn, so each keystroke opens
+//!   an undo group, with its stamp and its report to the window, and drops
+//!   the history's oldest: the costliest plain keystroke. Its bar (design
+//!   2.1 §5.2): at most twice `field_type_2k`'s instructions.
+//! - `field_undo_2k`: the Edit menu's Undo and Redo in turn, of the newest
+//!   group, a run of [`RUN`] Backspaces: the run's "x"s come back and go.
 //!
 //! What a frame times: the key's dispatch to the focused field, the splice,
 //! the caret stops, the scroll, and the field's Paint and Props. Not
@@ -17,8 +27,8 @@
 //! design 2.1 §9.2), which allocates and would bury the history's budget;
 //! that cost is not in this row.
 //!
-//! [`FieldTypeLoad::new`] types [`WARM_CYCLES`] runs and their deletes
-//! before the row counts, twice the groups an undo history keeps, so a
+//! [`FieldTypeLoad::of`] types [`WARM_CYCLES`] runs and their deletes (of
+//! one keystroke each for `field_group_2k`) before the row counts, twice the groups an undo history keeps, so a
 //! history is at its bound, dropping its oldest group in place, with its
 //! storage at its high-water mark (design 2.1 §5.1): the row's frames
 //! allocate nothing.
@@ -35,7 +45,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kui_core::input::{Input, Key, Modifiers, NamedKey, Pending, Stamp, Text as InputText};
+use kui_core::input::{
+    Command, Input, Key, Modifiers, NamedKey, Pending, Stamp, Text as InputText,
+};
 use kui_core::node::{NodeFlags, NodeId};
 use kui_core::phase::{BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId, TextConfig};
 use kui_core::visits::Visits;
@@ -60,9 +72,12 @@ const SETTLE: usize = 64;
 /// The keystrokes of a run: this many "x"s, then this many Backspaces.
 const RUN: usize = 16;
 /// The runs, each typed and then deleted (two undo groups), that
-/// [`FieldTypeLoad::new`] types before the row counts: 512 groups, twice
+/// [`FieldTypeLoad::of`] types before the row counts: 512 groups, twice
 /// the 256 an undo history keeps.
 const WARM_CYCLES: usize = 256;
+/// The Undo and Redo pairs [`FieldStep::Undo`]'s load runs before the row
+/// counts.
+const WARM_UNDOS: usize = 32;
 /// A keystroke frame's visits: Build, Measure, Place, Paint and Props.
 /// The field paints its text again and writes its props (the scroll);
 /// nothing builds, measures or places.
@@ -107,31 +122,58 @@ fn words() -> String {
     text
 }
 
-/// A focused field of 2,048 bytes and its keystroke frame.
+/// What each frame of a [`FieldTypeLoad`] does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldStep {
+    /// `widgets/field_type_2k`: runs of [`RUN`] "x"s typed, then deleted.
+    Type,
+    /// `widgets/field_group_2k`: "x" and a Backspace in turn, each a group
+    /// of its own.
+    Group,
+    /// `widgets/field_undo_2k`: Undo and Redo in turn, of a run of [`RUN`]
+    /// Backspaces.
+    Undo,
+}
+
+/// A focused field of 2,048 bytes and its frame.
 pub struct FieldTypeLoad {
     phases: Phases,
     delta: FrameDelta,
     pending: Pending,
     now: Instant,
     st: StateId<FieldPage>,
-    /// The "x"s typed past [`BYTES`], 0 to [`RUN`].
+    /// What each frame does.
+    step: FieldStep,
+    /// The keystrokes of a run: [`RUN`], or 1 for [`FieldStep::Group`].
+    run: usize,
+    /// The "x"s past [`BYTES`], 0 to `run`.
     typed: usize,
     /// The run is being deleted (else it is typed).
     deleting: bool,
 }
 
 impl FieldTypeLoad {
+    /// [`Self::of`] for `widgets/field_type_2k`.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::of`].
+    #[must_use]
+    pub fn new(fonts: Arc<FontLibrary>) -> Self {
+        Self::of(FieldStep::Type, fonts)
+    }
+
     /// The field, its text shaped from `fonts`, focused with its caret at
     /// the end, come to rest, and warmed: [`WARM_CYCLES`] runs typed and
-    /// deleted.
+    /// deleted, then for [`FieldStep::Undo`] [`WARM_UNDOS`] Undos and
+    /// Redos.
     ///
     /// # Panics
     ///
     /// When the mount does not come to rest, the field is not the window's
-    /// one focusable node, or a warm-up keystroke does other work than a
-    /// keystroke's.
+    /// one focusable node, or a warm-up step does other work than its own.
     #[must_use]
-    pub fn new(fonts: Arc<FontLibrary>) -> Self {
+    pub fn of(step: FieldStep, fonts: Arc<FontLibrary>) -> Self {
         let mut styles = DeclaredStyles::new();
         let line = TextStyle::default().font_size(13.0).max_lines(1);
         let style = styles.declare(&line.overflow(TextOverflow::Visible));
@@ -162,6 +204,8 @@ impl FieldTypeLoad {
             pending: Pending::new(),
             now: Instant::now(),
             st,
+            step,
+            run: if step == FieldStep::Group { 1 } else { RUN },
             typed: 0,
             deleting: false,
         };
@@ -177,10 +221,15 @@ impl FieldTypeLoad {
         load.end();
         load.settle();
         load.check();
-        for _ in 0..WARM_CYCLES * 2 * RUN {
-            let _ = load.frame();
+        for _ in 0..WARM_CYCLES * 2 * load.run {
+            let _ = load.keystroke();
         }
         assert_eq!(load.typed, 0, "whole runs");
+        if step == FieldStep::Undo {
+            for _ in 0..2 * WARM_UNDOS {
+                let _ = load.frame();
+            }
+        }
         load
     }
 
@@ -295,13 +344,40 @@ impl FieldTypeLoad {
         }
     }
 
-    /// One timed frame: a keystroke, the run's next "x" or Backspace, then
-    /// the frame; checked.
+    /// One timed frame: the step, then the frame; checked.
     ///
     /// # Panics
     ///
-    /// When the frame did other work than the keystroke's.
+    /// When the frame did other work than the step's.
     pub fn frame(&mut self) -> Visits {
+        if self.step == FieldStep::Undo {
+            self.undo_or_redo()
+        } else {
+            self.keystroke()
+        }
+    }
+
+    /// One frame: the Edit menu's Undo of the run's Backspaces, or their
+    /// Redo, in turn; checked.
+    fn undo_or_redo(&mut self) -> Visits {
+        let command = if self.typed == 0 {
+            Command::Undo
+        } else {
+            Command::Redo
+        };
+        self.typed = self.run - self.typed;
+        self.pending.push(Input::Command {
+            command,
+            text: InputText::EMPTY,
+            seen: 0,
+            repeat: false,
+            stamp: Stamp::at(self.now),
+        });
+        self.settled()
+    }
+
+    /// One frame: a keystroke, the run's next "x" or Backspace; checked.
+    fn keystroke(&mut self) -> Visits {
         if self.deleting {
             self.press(Key::Named(NamedKey::Backspace), "");
             self.typed -= 1;
@@ -309,21 +385,27 @@ impl FieldTypeLoad {
         } else {
             self.press(Key::Character('x'), "x");
             self.typed += 1;
-            self.deleting = self.typed == RUN;
+            self.deleting = self.typed == self.run;
         }
+        self.settled()
+    }
+
+    /// The queued step dispatched, then the frame; checked.
+    fn settled(&mut self) -> Visits {
         self.phases.dispatch(&mut self.pending, self.now);
         let v = self.run();
         self.check();
         assert_eq!(
             lanes(v),
             FRAME_LANES,
-            "a keystroke: the field's text and scroll, and nothing else"
+            "a step: the field's text and scroll, and nothing else"
         );
         assert_eq!(
             (self.delta.segments().len(), self.delta.rows().len()),
             (1, 1),
-            "a keystroke writes the field's segment and its scroll row, and nothing else"
+            "a step writes the field's segment and its scroll row, and nothing else"
         );
+        assert!(!self.phases.take_beep(), "the field answered the step");
         v
     }
 }
@@ -335,7 +417,7 @@ mod tests {
     use kui_core::input::{Key, NamedKey};
     use kui_core::phase::PAINT;
 
-    use super::{BYTES, FieldTypeLoad, RUN, WARM_CYCLES, words};
+    use super::{BYTES, FieldStep, FieldTypeLoad, RUN, WARM_CYCLES, words};
 
     /// The words end "mp" ([`FieldTypeLoad::check`] reads it), and are
     /// 2 KiB.
@@ -362,6 +444,38 @@ mod tests {
                 let _ = load.frame();
                 assert_eq!(load.text(), words() + &"x".repeat(typed));
             }
+        }
+    }
+
+    /// A group step types "x" and deletes it in turn, warmed by 512 of
+    /// them.
+    #[test]
+    fn group_steps_type_and_delete_in_turn() {
+        let fonts = Arc::new(kui_text::testing::plex_sans());
+        let mut load = FieldTypeLoad::of(FieldStep::Group, fonts);
+        assert_eq!(load.text(), words());
+        let warm = u64::try_from(WARM_CYCLES * 2).expect("a count");
+        assert!(load.phases.visits().lane(PAINT) >= warm, "warmed");
+        for _ in 0..4 {
+            let _ = load.frame();
+            assert_eq!(load.text(), words() + "x");
+            let _ = load.frame();
+            assert_eq!(load.text(), words());
+        }
+    }
+
+    /// An undo step puts back the run's "x"s, and the next takes them away
+    /// again: Undo and Redo of the run of Backspaces, the field answering.
+    #[test]
+    fn undo_steps_put_back_the_run_and_take_it_away() {
+        let fonts = Arc::new(kui_text::testing::plex_sans());
+        let mut load = FieldTypeLoad::of(FieldStep::Undo, fonts);
+        assert_eq!(load.text(), words(), "warmed by whole pairs");
+        for _ in 0..4 {
+            let _ = load.frame();
+            assert_eq!(load.text(), words() + &"x".repeat(RUN), "undone");
+            let _ = load.frame();
+            assert_eq!(load.text(), words(), "redone");
         }
     }
 

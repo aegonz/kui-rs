@@ -25,7 +25,10 @@
 //! `widgets/field_type_2k` types runs of 16 "x"s at the end of a focused
 //! field of 2,048 bytes and deletes them, one keystroke a frame, every text
 //! it makes already shaped; it warms past an undo history's bound before
-//! it counts (`kui_widgets::ab::FieldTypeLoad`).
+//! it counts (`kui_widgets::ab::FieldTypeLoad`). `widgets/field_group_2k`
+//! types "x" and a Backspace in turn, each a group of its own at the
+//! history's bound, and `widgets/field_undo_2k` undoes and redoes a run of
+//! Backspaces (`kui_widgets::ab::FieldStep`).
 //!
 //! `widgets/owned_state_churn_100` replaces 100 rows, each a component with
 //! a state of its own, in every frame (`kui_widgets::ab::OwnedChurnLoad`).
@@ -50,11 +53,11 @@ use std::time::Duration;
 use criterion::{Criterion, criterion_group, criterion_main};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
-use kui_widgets::ab::FieldTypeLoad;
 use kui_widgets::ab::{
     BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, IconPaintLoad,
     OwnedChurnLoad, RebindLoad, RebindStep, SpinnerLoad,
 };
+use kui_widgets::ab::{FieldStep, FieldTypeLoad};
 use kui_widgets::menu::ab::MenuHoverLoad;
 
 #[global_allocator]
@@ -182,8 +185,14 @@ fn widgets_alloc(c: &mut Criterion) {
     }
     let menu = || MenuHoverLoad::new(40, Arc::new(kui_text::testing::plex_sans()));
     row(&mut group, "menu_hover_40", menu, MenuHoverLoad::frame);
-    let field = || FieldTypeLoad::new(Arc::new(kui_text::testing::plex_sans()));
-    row(&mut group, "field_type_2k", field, FieldTypeLoad::frame);
+    for (name, step) in [
+        ("field_group_2k", FieldStep::Group),
+        ("field_type_2k", FieldStep::Type),
+        ("field_undo_2k", FieldStep::Undo),
+    ] {
+        let field = move || FieldTypeLoad::of(step, Arc::new(kui_text::testing::plex_sans()));
+        row(&mut group, name, field, FieldTypeLoad::frame);
+    }
     group.finish();
 }
 

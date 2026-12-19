@@ -53,7 +53,7 @@ use crate::{
     ScrollState, Spinner, Ui, Widget,
 };
 
-pub use crate::field::ab::FieldTypeLoad;
+pub use crate::field::ab::{FieldStep, FieldTypeLoad};
 
 /// The chart catalog's colour shape, under the test id.
 ///

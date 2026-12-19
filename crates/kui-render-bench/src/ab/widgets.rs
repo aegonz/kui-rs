@@ -49,6 +49,13 @@
 //!   scroll, Paint and Props, with every text it makes already shaped (no
 //!   shaping: a new text's shape is not in this row). The row a field's
 //!   undo history is measured against (design 2.1 §5.2).
+//! - `widgets/field_group_2k`: the same field, each frame "x" and a
+//!   Backspace in turn, so each keystroke opens an undo group (its stamp
+//!   and its report) and drops the oldest of the 256 its history holds:
+//!   the costliest plain keystroke. Its bar (design 2.1 §5.2): at most
+//!   twice `widgets/field_type_2k`'s instructions, 0 allocations.
+//! - `widgets/field_undo_2k`: the same field, each frame the Edit menu's
+//!   Undo or Redo, in turn, of a run of 16 Backspaces.
 //! - `widgets/icon_paint_1k`: a thousand icon widgets at 2x in five
 //!   sizes, bound to one cell; each frame it flips to another icon: one
 //!   Paint and one glyph written for each, and nothing else.
@@ -72,9 +79,9 @@ use std::sync::Arc;
 
 use kui_widgets::ab::{
     AppRootInputLoad, BuilderLoad, BusyBarLoad, CHART_SHAPE, ColourArm, ColourPaintLoad,
-    DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, FieldTypeLoad, IconPaintLoad,
-    ReleaseEaseLoad, RoomPaintLoad, SchemeFadeLoad, SchemeFadeStep, SpinnerLoad, ThemeLoad,
-    ThemeStep,
+    DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, FieldStep, FieldTypeLoad,
+    IconPaintLoad, ReleaseEaseLoad, RoomPaintLoad, SchemeFadeLoad, SchemeFadeStep, SpinnerLoad,
+    ThemeLoad, ThemeStep,
 };
 use kui_widgets::list::ab::{ListLoad, ListStep};
 use kui_widgets::menu::ab::MenuHoverLoad;
@@ -143,8 +150,14 @@ const SPINNER_TICK: &str = "widgets/spinner_tick";
 /// One busy bar moving on a page of 1,000 keys ([`BusyBarLoad`]).
 const BUSY_BAR_TICK: &str = "widgets/busy_bar_tick";
 
+/// A keystroke that opens an undo group in a focused field of 2 KiB
+/// ([`FieldTypeLoad`], [`FieldStep::Group`]).
+const FIELD_GROUP: &str = "widgets/field_group_2k";
 /// A keystroke in a focused field of 2 KiB ([`FieldTypeLoad`]).
 const FIELD_TYPE: &str = "widgets/field_type_2k";
+/// An Undo or a Redo in a focused field of 2 KiB ([`FieldTypeLoad`],
+/// [`FieldStep::Undo`]).
+const FIELD_UNDO: &str = "widgets/field_undo_2k";
 /// A menu's hover step at 40 and 256 rows ([`MenuHoverLoad`]): name and
 /// rows.
 const MENUS: &[(&str, u32)] = &[
@@ -192,7 +205,9 @@ pub const NAMES: &[&str] = &[
     ROOM_PAINT,
     SPINNER_TICK,
     BUSY_BAR_TICK,
+    FIELD_GROUP,
     FIELD_TYPE,
+    FIELD_UNDO,
     ICON_PAINT,
     MENUS[0].0,
     MENUS[1].0,
@@ -257,8 +272,15 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
             black_box(load.frame());
         });
     }
-    if name == FIELD_TYPE {
-        let mut load = FieldTypeLoad::new(Arc::new(kui_text::testing::plex_sans()));
+    if let Some(step) = [
+        (FIELD_GROUP, FieldStep::Group),
+        (FIELD_TYPE, FieldStep::Type),
+        (FIELD_UNDO, FieldStep::Undo),
+    ]
+    .into_iter()
+    .find_map(|(row, step)| (name == row).then_some(step))
+    {
+        let mut load = FieldTypeLoad::of(step, Arc::new(kui_text::testing::plex_sans()));
         return measure(name, advisory, |_| {
             black_box(load.frame());
         });

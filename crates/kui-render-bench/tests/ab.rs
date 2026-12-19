@@ -212,7 +212,7 @@ widgets/feel_switch_parts\nwidgets/feel_switch_generic\n\
 widgets/declared_part_paint_1k\nwidgets/declared_part_paint_1k_styled\n\
 widgets/declared_part_paint_1k_lent\nwidgets/room_paint_switch\n\
 widgets/spinner_tick\nwidgets/busy_bar_tick\n\
-widgets/field_type_2k\n\
+widgets/field_group_2k\nwidgets/field_type_2k\nwidgets/field_undo_2k\n\
 widgets/icon_paint_1k\n\
 widgets/menu_hover_40\nwidgets/menu_hover_256\n\
 widgets/app_root_input\n\
@@ -579,7 +579,9 @@ fn the_widgets_workloads_allocate_nothing_once_warm() {
             "widgets/room_paint_switch",
             "widgets/spinner_tick",
             "widgets/busy_bar_tick",
+            "widgets/field_group_2k",
             "widgets/field_type_2k",
+            "widgets/field_undo_2k",
             "widgets/icon_paint_1k",
             "widgets/menu_hover_40",
             "widgets/menu_hover_256",

@@ -46,6 +46,7 @@ use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::edit::HistoryLimits;
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_types::PASTE_CEILING;
+use kui_widgets::ab::{FieldStep, FieldTypeLoad};
 use kui_widgets::feel::Recipe;
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
@@ -779,6 +780,29 @@ fn warm_typing_and_its_undo_and_redo_allocate_nothing() {
     assert!(!rig.phases.take_beep(), "the field answered every command");
     let lease = rig.phases.lease();
     assert_eq!(lease.state(rig.st).unwrap().a.text(&lease), before);
+}
+
+/// The timing check's field rows (`widgets/field_type_2k`,
+/// `widgets/field_group_2k`, `widgets/field_undo_2k`) allocate nothing once
+/// their load is warmed: 1,024 frames each, past the history's arena
+/// compactions, after a planted control.
+#[test]
+fn the_field_rows_allocate_nothing_once_warm() {
+    let fonts = Arc::new(kui_text::testing::plex_sans());
+    for step in [FieldStep::Type, FieldStep::Group, FieldStep::Undo] {
+        let mut load = FieldTypeLoad::of(step, Arc::clone(&fonts));
+        let (planted, ()) = allocations(|| {
+            let _ = load.frame();
+            drop(std::hint::black_box(Box::new(7_u64)));
+        });
+        assert_eq!(planted, 1, "{step:?}: the planted control");
+        let (allocs, ()) = allocations(|| {
+            for _ in 0..1_024 {
+                let _ = load.frame();
+            }
+        });
+        assert_eq!(allocs, 0, "{step:?}");
+    }
 }
 
 /// The clipboard's order costs only its writes, each count with a
