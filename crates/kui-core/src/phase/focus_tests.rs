@@ -886,6 +886,152 @@ fn tab_makes_one_lap_in_tree_order_within_the_focus_root() {
     );
 }
 
+/// Keep Tab's place as a pop-up's close that gave the focus to no node
+/// does ([`Tree::keep_tab_place`]): `node`'s place, taken before `gone`
+/// (`node` or an ancestor of it) unmounts.
+fn keep_place(w: &mut Win, node: NodeId, gone: Option<NodeId>) {
+    w.phases.tree.overlay.get_or_insert_with(Box::default);
+    let place = super::popups::TabPlace::of(&w.phases.tree.table, node);
+    if let Some(gone) = gone {
+        w.phases.lease().unmount(gone).expect("mounted");
+    }
+    w.phases.tree.keep_tab_place(None, None, Some(place));
+}
+
+/// Tab (Shift-Tab with `back`) from no focus; the focus it lands on,
+/// cleared again by the app, which drops the place.
+fn tab_from_nowhere(w: &mut Win, back: bool) -> Option<NodeId> {
+    assert_eq!(w.phases.focused(), None);
+    let modifiers = if back {
+        Modifiers::SHIFT
+    } else {
+        Modifiers::NONE
+    };
+    press(w, TAB, modifiers);
+    let to = w.phases.focused();
+    w.phases.lease().focus(None);
+    w.send(&[]);
+    to
+}
+
+/// With no focus, Tab counts from the place a pop-up's close kept: from
+/// its node, as if it held the focus, while that node is mounted; else
+/// from the gap the place's nearest gone level left under the nearest one
+/// mounted: forward from the node before it (the previous sibling's last
+/// descendant, or the parent when the gap was its first child), back from
+/// the node after it (what follows a parent whose last child it was; at
+/// the root's end, the last stop). A close with no place keeps one; a
+/// focus on a node drops it, and a place in another root than the one Tab
+/// starts in is passed over.
+#[test]
+fn with_no_focus_tab_counts_from_a_kept_place() {
+    let mut win = Win::new();
+    let root = win.root();
+    let first = win.add(root, "a", [0.0, 0.0, 50.0, 50.0], field());
+    let left = win.add(root, "left", [100.0, 0.0, 100.0, 50.0], PLAIN);
+    let in_left = win.add(left, "b", [0.0, 0.0, 50.0, 50.0], field());
+    let left_end = win.add(left, "x", [50.0, 0.0, 50.0, 50.0], PLAIN);
+    let mid = win.add(root, "y", [200.0, 0.0, 50.0, 50.0], PLAIN);
+    let right = win.add(root, "right", [300.0, 0.0, 100.0, 50.0], PLAIN);
+    let right_first = win.add(right, "z", [0.0, 0.0, 50.0, 50.0], PLAIN);
+    let in_right = win.add(right, "c", [50.0, 0.0, 50.0, 50.0], field());
+    let last_stop = win.add(root, "d", [400.0, 0.0, 50.0, 50.0], field());
+    let tail = win.add(root, "e", [500.0, 0.0, 50.0, 50.0], PLAIN);
+    win.frame();
+    assert_eq!(
+        tab_from_nowhere(&mut win, false),
+        Some(first),
+        "control: none kept"
+    );
+    assert_eq!(
+        tab_from_nowhere(&mut win, true),
+        Some(last_stop),
+        "control: none kept"
+    );
+    for back in [false, true] {
+        keep_place(&mut win, mid, None);
+        let to = tab_from_nowhere(&mut win, back);
+        assert_eq!(
+            to,
+            Some(if back { in_left } else { in_right }),
+            "a node, back {back}"
+        );
+    }
+    // A close after it with no place keeps it; one with no place taken
+    // (its pop-up took no focus) counts from its return target.
+    keep_place(&mut win, mid, None);
+    win.phases.tree.keep_tab_place(None, None, None);
+    assert_eq!(tab_from_nowhere(&mut win, false), Some(in_right), "kept");
+    win.phases.tree.keep_tab_place(Some(mid), None, None);
+    assert_eq!(
+        tab_from_nowhere(&mut win, true),
+        Some(in_left),
+        "its return target"
+    );
+    // The last child of `left` goes: forward from `left`'s last
+    // descendant, back from what follows `left`.
+    let place = super::popups::TabPlace::of(&win.phases.tree.table, left_end);
+    win.phases.lease().unmount(left_end).expect("mounted");
+    for back in [false, true] {
+        win.phases.tree.keep_tab_place(None, None, Some(place));
+        let to = tab_from_nowhere(&mut win, back);
+        assert_eq!(
+            to,
+            Some(if back { in_left } else { in_right }),
+            "a last child, back {back}"
+        );
+    }
+    // Between `left` and `right`: forward from `left`'s last descendant.
+    keep_place(&mut win, mid, Some(mid));
+    assert_eq!(tab_from_nowhere(&mut win, false), Some(in_right), "past b");
+    // The first child of `right`: forward from `right`.
+    keep_place(&mut win, right_first, Some(right_first));
+    assert_eq!(
+        tab_from_nowhere(&mut win, false),
+        Some(in_right),
+        "from its parent"
+    );
+    // The root's last child: back from its end.
+    keep_place(&mut win, tail, Some(tail));
+    assert_eq!(
+        tab_from_nowhere(&mut win, true),
+        Some(last_stop),
+        "the root's end"
+    );
+    // `c` goes with its parent: the gap `right` left, in the root.
+    let place = super::popups::TabPlace::of(&win.phases.tree.table, in_right);
+    win.phases.lease().unmount(right).expect("mounted");
+    for back in [false, true] {
+        win.phases.tree.keep_tab_place(None, None, Some(place));
+        let to = tab_from_nowhere(&mut win, back);
+        assert_eq!(
+            to,
+            Some(if back { in_left } else { last_stop }),
+            "a level up, back {back}"
+        );
+    }
+    // A focus on a node drops the place: that node gone, the focus is
+    // nowhere again, and Tab starts at the first stop.
+    keep_place(&mut win, left, None);
+    win.phases.lease().focus(Some(last_stop));
+    win.send(&[]);
+    assert_eq!(win.phases.focused(), Some(last_stop), "control");
+    win.phases.lease().unmount(last_stop).expect("mounted");
+    win.frame();
+    win.phases.rehover(win.now);
+    assert_eq!(tab_from_nowhere(&mut win, false), Some(first), "dropped");
+    // A root that takes the keys, mounted since: Tab starts in it.
+    let keys = win.add_root("keys", how(KEYS, false));
+    let in_keys = win.add(keys, "k", [0.0, 600.0, 50.0, 50.0], field());
+    win.frame();
+    keep_place(&mut win, in_left, None);
+    assert_eq!(
+        tab_from_nowhere(&mut win, false),
+        Some(in_keys),
+        "passed over"
+    );
+}
+
 /// With no focus, Tab focuses the first `FOCUSABLE` node (Shift-Tab the
 /// last) in the last root with `KEYS`, or else in the window's first
 /// root: later roots without `KEYS` (a modal's, a tooltip's) are passed.

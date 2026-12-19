@@ -44,9 +44,12 @@
 //! or with no focus when it took one, the focus goes back to that target
 //! if it can still take it (mounted, focusable, laid out, not under a
 //! newer modal root), else to the anchor, else nowhere; a pop-up that
-//! keeps the focus ([`Focus::Keep`]) gives back nothing it did not take. A
-//! modal pop-up keeps the focus: while one is up, nothing below it can
-//! take it.
+//! keeps the focus ([`Focus::Keep`]) gives back nothing it did not take.
+//! Nowhere, Tab keeps its place, as `AppKit`'s does: the next Tab or
+//! Shift-Tab goes on from the return target as if it still held the
+//! focus, or, gone, from where it was, until the focus moves to a node or
+//! the app clears it. A modal pop-up
+//! keeps the focus: while one is up, nothing below it can take it.
 //!
 //! **Motion.** The core draws a pop-up's enter and exit ([`Motion`]) on
 //! its placement row, on the frame clock: one row write a frame while it

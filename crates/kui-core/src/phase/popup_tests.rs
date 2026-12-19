@@ -149,6 +149,8 @@ struct Root {
     /// The holder and the anchor it named last.
     holder: Option<NodeId>,
     anchor: Option<NodeId>,
+    /// The leaves either side of the anchor ([`Acts::flank`]).
+    flanks: Option<(NodeId, NodeId)>,
 }
 
 impl Body for Root {
@@ -156,7 +158,8 @@ impl Body for Root {
         let st = self.st.expect("attached");
         let at = *rd.local(&rd.state(st).anchor);
         let log = Arc::clone(&self.log);
-        let (mut holder, mut named) = (None, None);
+        let flank = ACTS.with(std::cell::Cell::get).flank;
+        let (mut holder, mut named, mut flanks) = (None, None, None);
         cx.children(|kids| {
             let props = PortProps {
                 at: at.unwrap_or_default(),
@@ -166,6 +169,14 @@ impl Body for Root {
                 .child_with(1, port_spec(), props, || Port)
                 .expect("the port");
             let mut inner = kids.nest(port);
+            let before = flank.then(|| {
+                let made = Arc::clone(&log);
+                inner
+                    .child_with(8, leaf_spec(), Panel::sized(ANCHOR), || {
+                        Leaf::new("before", &made)
+                    })
+                    .expect("a flank")
+            });
             let mut anchor = None;
             if at.is_some() {
                 let made = Arc::clone(&log);
@@ -178,6 +189,15 @@ impl Body for Root {
                 );
             }
             named = anchor;
+            if let Some(before) = before {
+                let made = Arc::clone(&log);
+                let after = inner
+                    .child_with(9, leaf_spec(), Panel::sized(ANCHOR), || {
+                        Leaf::new("after", &made)
+                    })
+                    .expect("a flank");
+                flanks = Some((before, after));
+            }
             let made = Arc::clone(&log);
             let props = HolderProps { anchor, st };
             holder = Some(
@@ -188,6 +208,7 @@ impl Body for Root {
         });
         self.holder = holder;
         self.anchor = named;
+        self.flanks = flanks;
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -394,6 +415,9 @@ struct Acts {
     /// The anchor's Build asks for a call at the next dispatch
     /// ([`BuildCx::hear_next`]).
     hears_next: bool,
+    /// The port holds a leaf before the anchor and one after it, both
+    /// Tab stops ([`Win::flanks`]).
+    flank: bool,
 }
 
 impl Acts {
@@ -409,6 +433,7 @@ impl Acts {
         gains: false,
         by_move: false,
         hears_next: false,
+        flank: false,
     };
 }
 
@@ -830,6 +855,15 @@ impl Win {
             .body::<Root>(self.phases.root())
             .expect("the root");
         root.holder.expect("a holder")
+    }
+
+    /// The leaves before and after the anchor ([`Acts::flank`]).
+    fn flanks(&self) -> (NodeId, NodeId) {
+        let root = self
+            .phases
+            .body::<Root>(self.phases.root())
+            .expect("the root");
+        root.flanks.expect("flanked")
     }
 
     fn anchor(&self) -> NodeId {
@@ -2466,6 +2500,97 @@ fn a_pop_up_that_keeps_the_focus_gives_none() {
     w.set_pops(vec![]);
     w.settle();
     assert_eq!(w.focused(), None, "closed by its owner");
+}
+
+/// Tab, or Shift-Tab with `back`, pressed and let go.
+fn tab(back: bool) -> [Input; 2] {
+    let modifiers = if back {
+        Modifiers::SHIFT
+    } else {
+        Modifiers::NONE
+    };
+    press(Key::Named(NamedKey::Tab)).map(|mut input| {
+        if let Input::Key {
+            modifiers: held, ..
+        } = &mut input
+        {
+            *held = modifiers;
+        }
+        input
+    })
+}
+
+/// A close with no node to give the focus to keeps Tab's place: the
+/// focus stays nowhere, and Tab, or Shift-Tab, goes on from the return
+/// target as if it still held the focus, to the stop after it, or the one
+/// before. A return target turned off keeps its own place; one that
+/// unmounted with its anchor, the gap it left (its close's dismissal
+/// comes at the next dispatch). A focus on a node drops the place, and so
+/// does the app's clear: Tab then starts at the window's first stop.
+#[test]
+fn a_close_with_no_node_to_give_the_focus_keeps_tabs_place() {
+    acts(|acts| acts.flank = true);
+    let into = Pop {
+        focus: Focus::Into,
+        ..Pop::new(1)
+    };
+    for gone in [false, true] {
+        for back in [false, true] {
+            let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+            let (anchor, (before, after)) = (w.anchor(), w.flanks());
+            w.phases.lease().focus(Some(anchor));
+            w.send(&[]);
+            w.set_pops(vec![into]);
+            w.settle();
+            let root = w.only_root();
+            assert_eq!(w.focused(), Some(w.panel(root)), "control: into it");
+            if gone {
+                w.set_anchor(None);
+                w.frame();
+                w.send(&[]);
+                assert!(!w.phases.nodes().contains(anchor), "control: gone");
+            } else {
+                w.phases
+                    .lease()
+                    .set_flags(anchor, NodeFlags::POINTER)
+                    .expect("mounted");
+                w.set_pops(vec![]);
+            }
+            w.settle();
+            assert!(!w.phases.nodes().contains(root), "control: closed");
+            assert_eq!(w.focused(), None, "no control the user did not pick");
+            w.send(&tab(back));
+            let next = if back { before } else { after };
+            assert_eq!(w.focused(), Some(next), "gone {gone}, back {back}");
+        }
+    }
+
+    // Dropped by a focus on a node, then the app's clear; and by the clear
+    // alone.
+    for moved in [true, false] {
+        let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+        let (anchor, (before, after)) = (w.anchor(), w.flanks());
+        w.phases.lease().focus(Some(anchor));
+        w.send(&[]);
+        w.set_pops(vec![into]);
+        w.settle();
+        w.phases
+            .lease()
+            .set_flags(anchor, NodeFlags::POINTER)
+            .expect("mounted");
+        w.set_pops(vec![]);
+        w.settle();
+        assert_eq!(w.focused(), None);
+        if moved {
+            w.phases.lease().focus(Some(after));
+            w.send(&[]);
+            assert_eq!(w.focused(), Some(after));
+        }
+        w.phases.lease().focus(None);
+        w.send(&[]);
+        w.send(&tab(false));
+        assert_eq!(w.focused(), Some(before), "moved {moved}: from the start");
+    }
 }
 
 /// A key that closes the pop-up holding the focus goes on to the focus

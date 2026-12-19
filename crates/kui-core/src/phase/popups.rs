@@ -339,6 +339,37 @@ impl Heard {
     }
 }
 
+/// How many levels a [`TabPlace`] keeps: its node and ancestors up to
+/// this many. A place whose every level went counts from nothing.
+const PLACE_LEVELS: usize = 8;
+
+/// Where a node was, for Tab to count from once it may be gone
+/// ([`Tree::keep_tab_place`]): the node, then its ancestors, the nearest
+/// first, each with the sibling that followed it when the place was
+/// taken. The nearest level still mounted is the place: the node itself
+/// while it is mounted (Tab counts from it as if it held the focus), else
+/// the gap the level below it left, before that level's next sibling
+/// ([`Phases::kept_tab_from`]). Taken when a pop-up takes the focus, as a
+/// reconcile moves the children it unmounts to the end of their parent's
+/// list first: their place is gone by their unmount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TabPlace {
+    /// `(node, next sibling)`, the node first; `None` past its root.
+    pub(super) levels: [Option<(NodeId, Option<NodeId>)>; PLACE_LEVELS],
+}
+
+impl TabPlace {
+    /// `node`'s place now.
+    pub(super) fn of(table: &crate::node::NodeTable, node: NodeId) -> Self {
+        let mut levels = [None; PLACE_LEVELS];
+        for (level, up) in levels.iter_mut().zip(table.ancestors(node)) {
+            let next = table.node(up).and_then(crate::node::NodeRef::next_sibling);
+            *level = Some((up, next));
+        }
+        Self { levels }
+    }
+}
+
 /// The window's pop-up table (in its [`super::overlay::Overlay`]).
 #[derive(Debug, Default)]
 pub(super) struct Popups {
@@ -380,6 +411,16 @@ pub(super) struct Popups {
     /// The nodes that asked for a call, in ask order, one entry a node;
     /// room for [`MAX_HEARD`] reserved at the first, so it never grows.
     heard: Vec<Heard>,
+    /// Where Tab counts from while the focus is nowhere after a close
+    /// that gave it to no node ([`Tree::keep_tab_place`]); dropped when
+    /// the focus moves to a node or the app clears it.
+    tab_from: Option<TabPlace>,
+    /// The places of the return targets of the pop-ups that took the
+    /// focus, by their roots, for their closes ([`Tree::take_place`]):
+    /// beside the entries, which the anchor pass copies and which stay
+    /// small. Pruned of roots gone at each push, so it holds at most one a
+    /// pop-up; room for [`MAX_POPUPS`] reserved at the first.
+    places: Vec<(NodeId, TabPlace)>,
     /// Each node that asked lately, with the last frame it asked in and
     /// how many frames in a row it has asked: a debug build's check.
     #[cfg(debug_assertions)]
@@ -993,6 +1034,88 @@ impl Tree {
         self.popups().is_some_and(|popups| popups.gone != 0)
     }
 
+    /// The pop-up rooted at `root` took the focus from `at`, its return
+    /// target (or its anchor, with none): `at`'s place, kept for its close
+    /// ([`Self::take_place`]).
+    #[cold]
+    #[inline(never)]
+    fn keep_place(&mut self, root: NodeId, at: NodeId) {
+        let place = TabPlace::of(&self.table, at);
+        let table = &self.table;
+        let Some(popups) = self
+            .overlay
+            .as_deref_mut()
+            .map(|overlay| &mut overlay.popups)
+        else {
+            return;
+        };
+        if popups.places.capacity() == 0 {
+            popups.places.reserve_exact(MAX_POPUPS);
+        }
+        popups
+            .places
+            .retain(|&(of, _)| table.contains(of) && of != root);
+        popups.places.push((root, place));
+    }
+
+    /// A pop-up's close gives the focus to no node: neither its return
+    /// target `ret` nor its `anchor` can take it (disabled, hidden or
+    /// gone). Tab keeps its place, as `AppKit`'s does: the next Tab or
+    /// Shift-Tab with the focus still nowhere counts from `place`, the
+    /// return target's place taken when the pop-up took the focus (the
+    /// target itself while it is mounted, as if it held the focus, else
+    /// where it was); with none (a pop-up that took no focus, and the
+    /// focus went in later), from `ret`, else `anchor`, while mounted. The
+    /// focus itself stays nowhere: no control the user did not pick gets
+    /// it. A place Tab cannot start from then (one under a modal root, or
+    /// in a pop-up) is passed over at that Tab ([`Phases::kept_tab_from`]);
+    /// with none, Tab starts at the first stop. A close with no place
+    /// keeps one an earlier close kept (a submenu's, closing with its
+    /// menu, after the menu's).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn keep_tab_place(
+        &mut self,
+        ret: Option<NodeId>,
+        anchor: Option<NodeId>,
+        place: Option<TabPlace>,
+    ) {
+        let mounted = |node: &NodeId| self.table.contains(*node);
+        let place = place.or_else(|| {
+            let at = ret.filter(mounted).or_else(|| anchor.filter(mounted))?;
+            Some(TabPlace::of(&self.table, at))
+        });
+        if let Some(place) = place
+            && let Some(popups) = self.popups_mut()
+        {
+            popups.tab_from = Some(place);
+        }
+    }
+
+    /// The place the pop-up rooted at `root` kept when it took the focus
+    /// ([`Self::keep_place`]): once.
+    pub(super) fn take_place(&mut self, root: NodeId) -> Option<TabPlace> {
+        let places = &mut self.popups_mut()?.places;
+        let i = places.iter().position(|&(of, _)| of == root)?;
+        Some(places.swap_remove(i).1)
+    }
+
+    /// The place a close kept for Tab ([`Self::keep_tab_place`]), as kept.
+    pub(super) fn tab_from(&self) -> Option<TabPlace> {
+        self.popups()?.tab_from
+    }
+
+    /// The focus moved to a node, or the app cleared it: Tab's kept place
+    /// goes.
+    #[inline]
+    pub(super) fn drop_tab_place(&mut self) {
+        if let Some(popups) = self.popups_mut()
+            && popups.tab_from.is_some()
+        {
+            popups.tab_from = None;
+        }
+    }
+
     /// The end of an unmount whose walk met an owner or an anchor: the
     /// pop-ups of an owner that left close at once, with no event (their
     /// owner is gone), and their own pop-ups with them; an open pop-up whose
@@ -1043,6 +1166,17 @@ impl Tree {
                     let popup = popups.list.remove(i);
                     popups.recount();
                     if let Some(root) = popup.root.filter(|&root| self.table.contains(root)) {
+                        // The focus in it goes nowhere: Tab keeps the place
+                        // it came from.
+                        let inside = match self.focus.filter(|&node| self.table.contains(node)) {
+                            Some(node) => self.logically_in(node, root),
+                            None => popup.took,
+                        };
+                        if inside {
+                            let place = self.take_place(root);
+                            let anchor = popup.spec.anchor.anchor_node();
+                            self.keep_tab_place(popup.ret, anchor, place);
+                        }
                         // The pop-ups declared inside it are orphaned by
                         // its walk, and settled by that unmount.
                         let _ =
@@ -2483,6 +2617,9 @@ impl Phases {
             .or_else(|| anchor.filter(|&node| takes(node)))
         {
             self.ask_restore(to, stale);
+        } else {
+            let place = self.tree.take_place(root);
+            self.tree.keep_tab_place(ret, anchor, place);
         }
     }
 
@@ -2517,6 +2654,15 @@ impl Phases {
         }
         if focus == Focus::Keep {
             return;
+        }
+        // Where the focus came from, for Tab once its close has no node to
+        // give it back to.
+        let anchor = || {
+            let popups = self.tree.popups()?;
+            popups.list[i].spec.anchor.anchor_node()
+        };
+        if let Some(at) = ret.or_else(anchor) {
+            self.tree.keep_place(root, at);
         }
         let to = self
             .tree

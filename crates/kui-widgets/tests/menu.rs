@@ -50,6 +50,8 @@ kui_core::state! {
         list: Local<u8>,
         /// A row the page turns off while the menu is open: 0 none.
         off: Local<u8>,
+        /// The page takes its menu button away.
+        gone: Local<bool>,
     }
 }
 
@@ -215,6 +217,9 @@ struct PageView {
     /// A [`MenuButton`] of the first list ("menu button") in place of the
     /// anchor and its pop-up.
     button: bool,
+    /// With `button`: a focusable probe before it ("before", in a column of
+    /// its own) and one after it ("after").
+    flanked: bool,
 }
 
 impl Component for PageView {
@@ -223,6 +228,7 @@ impl Component for PageView {
         let menu = *ui.read(&page.menu);
         let which = *ui.read(&page.list);
         let off = *ui.read(&page.off);
+        let gone = *ui.read(&page.gone);
         let enabled = if off == 0 {
             self.enabled
         } else {
@@ -230,9 +236,21 @@ impl Component for PageView {
         };
         ui.column().show(|ui| {
             if self.button {
-                let pick = Action::new(self.st, (), pick);
-                let button = MenuButton::new("Actions", &self.lists[0], self.style, pick);
-                note("menu button", ui.add(button.enabled(enabled)));
+                let flank = || Probe {
+                    flags: NodeFlags::FOCUSABLE,
+                    preempt: false,
+                };
+                if self.flanked {
+                    ui.column().show(|ui| note("before", ui.add(flank())));
+                }
+                if !gone {
+                    let pick = Action::new(self.st, (), pick);
+                    let button = MenuButton::new("Actions", &self.lists[0], self.style, pick);
+                    note("menu button", ui.add(button.enabled(enabled)));
+                }
+                if self.flanked {
+                    note("after", ui.add(flank()));
+                }
                 return;
             }
             let Some(anchor) = ui.add(PushButton::new(Action::new(self.st, (), press))) else {
@@ -309,6 +327,9 @@ struct Options {
     probes: Option<bool>,
     /// A menu button in place of the anchor ([`PageView::button`]).
     button: bool,
+    /// Focusable probes either side of the menu button
+    /// ([`PageView::flanked`]).
+    flanked: bool,
     /// The window's one text style's size.
     font_size: f32,
 }
@@ -325,6 +346,7 @@ impl Default for Options {
             inline: false,
             probes: None,
             button: false,
+            flanked: false,
             font_size: 13.0,
         }
     }
@@ -361,6 +383,7 @@ impl Window {
                 picked: cx.local(Vec::new()),
                 list: cx.local(0),
                 off: cx.local(0),
+                gone: cx.local(false),
             });
             (themes, st)
         };
@@ -375,6 +398,7 @@ impl Window {
             inline: options.inline,
             probes: options.probes,
             button: options.button,
+            flanked: options.flanked,
         };
         let mut window = Self {
             phases: unrooted.root(AppRoot::new(themes, view)),
@@ -2066,6 +2090,7 @@ impl BigWindow {
                 picked: cx.local(Vec::new()),
                 list: cx.local(0),
                 off: cx.local(0),
+                gone: cx.local(false),
             });
             (themes, st)
         };
@@ -2458,9 +2483,10 @@ fn a_menu_button_with_nothing_to_pick_does_not_open() {
 /// (its one row that can be picked turned off, the keys on it) closes the
 /// menu with no pick, at the dispatch after that frame, with no input (the
 /// test's frame runs one, as a window does), and the close asks for its
-/// frames; then the focus is nowhere (a disabled button takes none) and the
-/// window asks for no frame; enabled again, the button opens nothing by
-/// itself.
+/// frames; then the focus is nowhere (a disabled button takes none; Tab
+/// keeps its place, [`a_menu_button_gone_while_open_keeps_tabs_place`])
+/// and the window asks for no frame; enabled again, the button opens
+/// nothing by itself.
 #[test]
 fn a_menu_button_disabled_while_open_closes_with_no_pick() {
     let mut w = Window::new(Options {
@@ -2502,6 +2528,56 @@ fn a_menu_button_disabled_while_open_closes_with_no_pick() {
     w.settle();
     assert!(!w.popup_up(), "enabled again, it opens nothing");
     assert!(w.picked().is_empty());
+}
+
+/// A menu button turned off, or taken away, while its menu is open keeps
+/// Tab's place (the core's rule for a close with no node to give the
+/// focus to): the focus stays nowhere, and Tab goes to the stop after the
+/// button, Shift-Tab to the one before it, as if it still held the focus.
+#[test]
+fn a_menu_button_gone_while_open_keeps_tabs_place() {
+    for gone in [false, true] {
+        for back in [false, true] {
+            let mut w = Window::new(Options {
+                enabled: RowMask::NONE.with(1, true),
+                button: true,
+                flanked: true,
+                ..Options::default()
+            });
+            let button = w.focus_menu_button();
+            w.key(NamedKey::ArrowDown);
+            w.settle();
+            assert!(w.popup_up(), "the menu opened");
+            let st = w.st;
+            w.phases.lease().update(st, |page, marks| {
+                if gone {
+                    page.gone.set(marks, true);
+                } else {
+                    page.off.edit(marks, |off| *off = 1);
+                }
+            });
+            w.frame();
+            w.settle();
+            assert!(!w.popup_mounted(), "closed, gone {gone}");
+            assert_eq!(w.phases.nodes().contains(button), !gone);
+            assert_eq!(
+                w.phases.focused(),
+                None,
+                "no control the user did not pick, gone {gone}"
+            );
+            let modifiers = if back {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::NONE
+            };
+            w.push(Window::key_input(NamedKey::Tab, true, modifiers));
+            w.push(Window::key_input(NamedKey::Tab, false, modifiers));
+            w.dispatch();
+            w.frame();
+            let next = node(if back { "before" } else { "after" });
+            assert_eq!(w.phases.focused(), Some(next), "gone {gone}, back {back}");
+        }
+    }
 }
 
 /// Design 1.4 §4.4: a resize closes a menu button's menu, with no pick.

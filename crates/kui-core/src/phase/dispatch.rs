@@ -345,7 +345,7 @@ use crate::input::{
     WheelPhase,
 };
 use crate::layout::Size;
-use crate::node::{NodeFlags, NodeId, NodeTable};
+use crate::node::{NodeFlags, NodeId, NodeRef, NodeTable};
 use crate::overlay::Dismiss;
 use crate::visits::Visits;
 
@@ -2525,7 +2525,11 @@ impl Phases {
                 );
                 return;
             }
-            Asked::Clear => return self.set_focus(None, FocusCause::Program, stamp, now),
+            Asked::Clear => {
+                // The app's clear: Tab starts over.
+                self.tree.drop_tab_place();
+                return self.set_focus(None, FocusCause::Program, stamp, now);
+            }
             Asked::To(node, by) => Some((node, by)),
             // Still waiting, so the focus has not moved since the close.
             Asked::Restore(node) => Some((node, FocusCause::Program)),
@@ -4178,6 +4182,10 @@ impl Phases {
         if matches!(self.input.asked, Asked::Restore(_)) {
             self.input.asked = Asked::No;
         }
+        // A focus on a node ends the place a close kept for Tab.
+        if to.is_some() {
+            self.tree.drop_tab_place();
+        }
         if let (Some(from), Some(to)) = (from, to)
             && self.popup_rules().contains(Dismiss::FOCUS_OUT)
         {
@@ -4801,6 +4809,9 @@ impl Phases {
     /// From a focus scope's member that takes text, Tab steps among the
     /// scope's members first ([`Self::tab_in_scope`]): the text keeps the
     /// arrows the scope steps with.
+    ///
+    /// With no focus after a pop-up's close that gave it to no node, Tab
+    /// counts from the place that close kept ([`Self::kept_tab_from`]).
     #[inline(never)]
     fn tab(&mut self, back: bool, stamp: Stamp, now: Instant) {
         let focus = self.tree.focus;
@@ -4816,10 +4827,70 @@ impl Phases {
             }
             _ => None,
         };
-        let to = step.or_else(|| self.tab_pick(focus, back));
+        let from = focus.or_else(|| self.kept_tab_from(back));
+        let to = step.or_else(|| self.tab_pick(from, back));
         if to.is_some() {
             self.set_focus(to, FocusCause::Keyboard, stamp, now);
         }
+    }
+
+    /// The node Tab counts from with no focus, `back` or not, when a
+    /// pop-up's close kept a place ([`Tree::keep_tab_place`]) in the root
+    /// Tab starts in: none otherwise (a pop-up that takes keys opened
+    /// since, a modal root, a place gone), and Tab starts at the first
+    /// stop, or the last. The place's nearest level still mounted counts:
+    /// its node itself; else, under it, the gap the level below left,
+    /// before that level's next sibling: forward from the node before the
+    /// gap (that sibling's previous one's last descendant, or the parent),
+    /// back from the node after it (that sibling, or what follows the
+    /// parent's subtree; none at the root's end, the last stop's place
+    /// too).
+    #[cold]
+    #[inline(never)]
+    fn kept_tab_from(&self, back: bool) -> Option<NodeId> {
+        let place = self.tree.tab_from()?;
+        let table = &self.tree.table;
+        let start = self.key_root().unwrap_or(self.root);
+        let parent_of = |node: NodeId| table.node(node).and_then(NodeRef::parent);
+        let last_of = |node: NodeId| {
+            table
+                .preorder(node)
+                .and_then(Iterator::last)
+                .unwrap_or(node)
+        };
+        // The next sibling of the level below, once that level is gone.
+        let mut gone_next = None;
+        for (k, level) in place.levels.iter().enumerate() {
+            let (node, next) = (*level)?;
+            if !table.contains(node) {
+                gone_next = next;
+                continue;
+            }
+            if table.ancestors(node).last() != Some(start) {
+                return None;
+            }
+            if k == 0 {
+                return Some(node);
+            }
+            let next = gone_next.filter(|&next| parent_of(next) == Some(node));
+            return if back {
+                next.or_else(|| {
+                    table
+                        .ancestors(node)
+                        .take_while(|&up| up != start)
+                        .find_map(|up| table.node(up).and_then(NodeRef::next_sibling))
+                })
+            } else {
+                Some(match next {
+                    Some(next) => table
+                        .node(next)
+                        .and_then(NodeRef::prev_sibling)
+                        .map_or(node, last_of),
+                    None => last_of(node),
+                })
+            };
+        }
+        None
     }
 
     /// Tab's pick from `focus` (see [`Self::tab`]).
