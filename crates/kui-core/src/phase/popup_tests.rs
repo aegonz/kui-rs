@@ -2640,7 +2640,6 @@ fn a_submenu_closing_with_its_menu_keeps_the_menus_tab_place() {
             });
             let menu = Pop {
                 focus: Focus::Into,
-                sub: Some(Tier::Float),
                 dismiss: if fading {
                     Dismiss::ANY_KEY
                 } else {
@@ -2653,14 +2652,20 @@ fn a_submenu_closing_with_its_menu_keeps_the_menus_tab_place() {
             let (anchor, (before, after_node)) = (win.anchor(), win.flanks());
             win.phases.lease().focus(Some(anchor));
             win.send(&[]);
-            win.set_pops(vec![menu]);
+            // Two-step open so submenu's return target is `menu_panel` (inside `menu_root`).
             let start = Instant::now();
+            win.set_pops(vec![menu]);
+            win.frame_at(false, start);
+            win.phases.rehover(start);
+            assert_eq!(win.focused(), Some(win.panel(win.only_root())));
+            win.set_pops(vec![Pop {
+                sub: Some(Tier::Float),
+                ..menu
+            }]);
             win.frame_at(false, start);
             win.phases.rehover(start);
             assert_eq!(win.stats().open, 2, "control: menu and submenu open");
-            let roots = win.popup_roots();
-            let sub_panel = win.panel(roots[1]);
-            assert_eq!(win.focused(), Some(sub_panel), "control: focus in submenu");
+            assert_eq!(win.focused(), Some(win.panel(win.popup_roots()[1])));
             if fading {
                 win.phases
                     .lease()
