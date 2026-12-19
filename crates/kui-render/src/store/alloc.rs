@@ -138,6 +138,12 @@ impl KindAlloc {
         self.high_water
     }
 
+    /// Whether it holds nothing: no live block and no freed one waiting
+    /// for its reader.
+    pub(crate) const fn idle(&self) -> bool {
+        self.live == 0 && self.queued == 0
+    }
+
     /// How many more frees the queue takes.
     pub(crate) const fn pending_room(&self) -> usize {
         self.pending.len() - self.queued

@@ -583,18 +583,26 @@ impl Index {
             && other.range_bound <= self.ranges.capacity()
     }
 
+    #[inline]
     fn reset(&mut self) {
         self.segment_bound = 0;
         self.prop_bound = 0;
         self.range_bound = 0;
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            // Once every 2^32 resets: stale stamps could match again.
-            self.segments.fill(STALE_SEGMENT);
-            self.props.fill(STALE_PROP);
-            self.ranges.fill(STALE_PROP);
-            self.epoch = 1;
+            self.restamp();
         }
+    }
+
+    /// Once every 2^32 resets: stale stamps could match again. Out of
+    /// line, so the per-frame reset stays small enough to inline.
+    #[cold]
+    #[inline(never)]
+    fn restamp(&mut self) {
+        self.segments.fill(STALE_SEGMENT);
+        self.props.fill(STALE_PROP);
+        self.ranges.fill(STALE_PROP);
+        self.epoch = 1;
     }
 }
 
@@ -653,13 +661,21 @@ impl SlotIndex {
         self.positions.len() >= GLYPH_SLOTS as usize
     }
 
+    #[inline]
     fn reset(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            // Once every 2^32 resets: stale stamps could match again.
-            self.positions.fill(STALE_POSITION);
-            self.epoch = 1;
+            self.restamp();
         }
+    }
+
+    /// Once every 2^32 resets: stale stamps could match again. Out of
+    /// line, as [`Index::restamp`].
+    #[cold]
+    #[inline(never)]
+    fn restamp(&mut self) {
+        self.positions.fill(STALE_POSITION);
+        self.epoch = 1;
     }
 }
 
@@ -846,7 +862,9 @@ impl FrameDelta {
         }
     }
 
-    /// Empty the delta for reuse, keeping every capacity.
+    /// Empty the delta for reuse, keeping every capacity. Inline: an app
+    /// resets a delta every frame, and the reset is a handful of stores.
+    #[inline]
     pub fn reset(&mut self) {
         self.seq = 0;
         self.target = PresentTime::default();
@@ -860,6 +878,7 @@ impl FrameDelta {
     /// Drop every segment, run, removal, order edit, rekey, row, range
     /// write and free, and slot assignment, keeping the palette writes and
     /// the arena.
+    #[inline]
     pub(crate) fn clear_changes(&mut self) {
         self.segments.clear();
         self.runs.clear();
@@ -900,6 +919,7 @@ impl FrameDelta {
     }
 
     /// Drop every slot assignment.
+    #[inline]
     pub(crate) fn clear_slots(&mut self) {
         self.slots.clear();
         self.slot_index.reset();

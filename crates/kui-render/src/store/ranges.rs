@@ -377,6 +377,21 @@ impl RangeStore {
         self.alloc.unsubmitted(last);
     }
 
+    /// Whether it holds nothing a frame must still see to: no live range,
+    /// no block live or waiting for its reader, no write, header, growth or
+    /// damage note left over.
+    pub(crate) fn idle(&self) -> bool {
+        self.live == 0
+            && self.alloc.idle()
+            && self.placed.is_empty()
+            && self.headers_dirty.is_empty()
+            && self.damaged.is_empty()
+            && !self.damage_overflow
+            && !self.band_changed
+            && self.grow.is_none()
+            && self.headers_grow.is_none()
+    }
+
     /// How many more frees the queue takes.
     pub(crate) fn pending_room(&self) -> usize {
         self.alloc.pending_room()

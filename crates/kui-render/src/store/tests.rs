@@ -615,6 +615,78 @@ fn a_write_that_brings_the_first_series_run_starts_over_with_every_kind() {
     assert_eq!(store.kinds_placed, CHART_FREE as u8, "no chart again");
 }
 
+/// The store holds a chart while a series record is placed or its block
+/// waits for its reader: once the last one is gone and given back, the
+/// per-frame steps pass the series kind again, and the next series run
+/// brings the chart back.
+#[test]
+fn the_chart_ends_once_its_last_series_block_is_given_back() {
+    let mut store = Store::new(config(1024, u64::MAX));
+    let mut delta = FrameDelta::new();
+    write(&mut delta, 0, 0, 2);
+    apply(&mut store, &delta, idle(0));
+    assert!(!store.chart(), "no chart");
+    let series = |delta: &mut FrameDelta| {
+        let mut segment = delta.begin_segment(header(1));
+        push_series(&mut segment, &series_lines(2));
+        segment.finish();
+    };
+    delta.reset();
+    series(&mut delta);
+    apply(&mut store, &delta, idle(1));
+    assert!(store.chart() && store.holds_series(), "a chart");
+    delta.reset();
+    delta.remove_segment(header(1).id);
+    // Submissions up to 2 are in flight: the freed block waits for the
+    // one this frame opens.
+    apply(&mut store, &delta, busy(1, 2));
+    assert!(!store.holds_series(), "no series draw");
+    delta.reset();
+    apply(&mut store, &delta, busy(2, 3));
+    assert!(store.chart(), "its block still read");
+    apply(&mut store, &delta, idle(3));
+    assert!(!store.chart(), "given back: no chart");
+    assert_eq!(store.free_room(), 1 << 12, "the series kind passed");
+    series(&mut delta);
+    apply(&mut store, &delta, idle(4));
+    assert!(store.chart() && store.holds_series(), "a chart again");
+}
+
+/// A range brings a chart too, which ends once the range is freed and its
+/// block given back.
+#[test]
+fn the_chart_ends_once_its_last_range_is_given_back() {
+    let mut store = Store::new(config(1024, u64::MAX));
+    let id = kui_records::RangeId::new(0, 1).expect("small");
+    let plot = kui_records::PropId::new(4, 1).expect("small");
+    // As the window's apply does: ranges applied when the delta changes
+    // one, their writes and growth then taken by the upload.
+    let apply_ranges = |store: &mut Store, delta: &FrameDelta, frame: Frame| {
+        store.retire(frame.fence);
+        if delta.has_range_changes() {
+            store.apply_ranges(delta, frame);
+        }
+        if let Some(ranges) = store.ranges_mut() {
+            let _ = ranges.take_grows();
+            ranges.written();
+        }
+    };
+    let mut delta = FrameDelta::new();
+    delta
+        .write_range(id, plot, 0.5, &[[0.0, 1.0], [1.0, 2.0]], false)
+        .expect("fits");
+    apply_ranges(&mut store, &delta, idle(0));
+    assert!(store.chart(), "a range");
+    delta.reset();
+    delta.free_range(id);
+    apply_ranges(&mut store, &delta, busy(0, 1));
+    delta.reset();
+    apply_ranges(&mut store, &delta, busy(1, 1));
+    assert!(store.chart(), "its block still read");
+    apply_ranges(&mut store, &delta, idle(2));
+    assert!(!store.chart(), "given back: no chart");
+}
+
 /// A segment removed is noted gone for damage run by run, its series run
 /// with its quads, so the chart's box is drawn again; an effect barrier
 /// draws nothing and is not noted.

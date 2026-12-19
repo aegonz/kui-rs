@@ -865,12 +865,29 @@ pub(crate) struct Store {
     ranges: Option<Box<RangeStore>>,
     /// The drawn kinds the last delta's segment writes were placed over:
     /// every kind while the store holds a series draw or the delta brings
-    /// one, else the chart-free ones ([`CHART_FREE`]). For tests.
+    /// one, else the chart-free ones ([`CHART_FREE`]). A delta that changes
+    /// no segment places nothing and leaves it as it was: the timing
+    /// check's build has this feature, and its structure-free frames pay
+    /// nothing for it. For tests.
     #[cfg(any(test, feature = "testing"))]
     kinds_placed: u8,
     /// A series run was kept with no place (its slab past its limit) since
     /// the last FULL delta.
     series_unplaced: bool,
+    /// The window holds a chart: a series run took a place (or was kept
+    /// with none) or a range was written or freed, and the series kind's
+    /// space or the ranges still hold something ([`Self::chart_idle`]).
+    /// Set where a series record or a range comes in, cleared by
+    /// [`Self::retire`] once the last of them is gone and given back.
+    /// While it is clear the series kind's space and the ranges hold
+    /// nothing, and the per-frame steps (retire, room, bounds, the
+    /// transient uploads, the ranges, the kinds walked) pass them at this
+    /// one test: a window with no chart, or whose charts all closed, pays
+    /// nothing else for them.
+    chart: bool,
+    /// A placement asked a slab to grow ([`Self::note_grow`]) since the
+    /// last [`Self::take_grows`]: the apply's one test for it.
+    grew: bool,
 }
 
 impl Store {
@@ -943,6 +960,8 @@ impl Store {
             #[cfg(any(test, feature = "testing"))]
             kinds_placed: CHART_FREE as u8,
             series_unplaced: false,
+            chart: false,
+            grew: false,
         }
     }
 
@@ -950,6 +969,7 @@ impl Store {
     /// overlay band marks the band changed.
     #[inline(never)]
     pub(crate) fn apply_ranges(&mut self, delta: &FrameDelta, frame: Frame) {
+        self.chart = true;
         let pending = self.emitter_cfg.2;
         let noting = self.notes.on;
         let ranges = self
@@ -962,11 +982,6 @@ impl Store {
         {
             band.changed = true;
         }
-    }
-
-    /// Whether a range was ever written or freed.
-    pub(crate) const fn has_ranges(&self) -> bool {
-        self.ranges.is_some()
     }
 
     /// The series ranges, once a range was written or freed.
@@ -1037,13 +1052,35 @@ impl Store {
         stats
     }
 
-    /// Bytes the budget counts as held: live and retiring blocks.
+    /// Bytes the budget counts as held: live and retiring blocks. The
+    /// series kind's hold none while the window holds no chart. Each arm
+    /// keeps its kind count constant so the sum unrolls with no loop or
+    /// stack spill of [`SIZES`].
+    #[inline]
     fn held(&self) -> u64 {
-        self.allocs
+        if self.chart {
+            self.held_over::<ALL_KINDS>()
+        } else {
+            self.held_over::<CHART_FREE>()
+        }
+    }
+
+    /// [`Self::held`] summed over the first `K` drawn kinds.
+    #[inline]
+    fn held_over<const K: usize>(&self) -> u64 {
+        self.allocs[..K]
             .iter()
             .zip(SIZES)
             .map(|(alloc, size)| (alloc.live_records() + alloc.retiring_records()) * size as u64)
             .sum()
+    }
+
+    /// Whether the window holds a chart: the series kind's space or the
+    /// ranges may hold something. While it does not, the per-frame steps
+    /// pass them.
+    #[inline]
+    pub(crate) const fn chart(&self) -> bool {
+        self.chart
     }
 
     /// The window waited for the GPU to make room in the free queue.
@@ -1053,15 +1090,34 @@ impl Store {
 
     /// Hand back every freed block whose submission is done.
     pub(crate) fn retire(&mut self, fence: Fence) {
-        for alloc in &mut self.allocs {
+        for alloc in &mut self.allocs[..CHART_FREE] {
             alloc.retire(fence.done);
         }
         if self.band.is_some() {
             self.retire_band(fence.done);
         }
-        if let Some(ranges) = self.ranges.as_deref_mut() {
-            ranges.retire(fence.done);
+        if self.chart {
+            self.allocs[SERIES as usize].retire(fence.done);
+            if let Some(ranges) = self.ranges.as_deref_mut() {
+                ranges.retire(fence.done);
+            }
+            // The last series record and range gone and given back: the
+            // window walks the chart-free kinds again.
+            self.chart = !self.chart_idle();
         }
+    }
+
+    /// Whether the series kind's space and the ranges hold nothing a frame
+    /// must still see to: no series block live or waiting for its reader,
+    /// no series record in the transient region, no series run kept with
+    /// no place, and the ranges idle ([`RangeStore::idle`]). (A growth the
+    /// last apply asked for was taken by its window before this one.)
+    fn chart_idle(&self) -> bool {
+        let slot = SERIES as usize;
+        self.allocs[slot].idle()
+            && self.transient[slot].live() == 0
+            && !self.series_unplaced
+            && self.ranges.as_deref().is_none_or(RangeStore::idle)
     }
 
     #[cold]
@@ -1075,21 +1131,23 @@ impl Store {
     /// The frame ended with no submission: what it freed waits only for
     /// the submissions up to `last`.
     pub(crate) fn unsubmitted(&mut self, last: u64) {
-        for alloc in &mut self.allocs {
+        for alloc in &mut self.allocs[..CHART_FREE] {
             alloc.unsubmitted(last);
         }
         if let Some(band) = self.band.as_deref_mut() {
             band.emitter_alloc.unsubmitted(last);
         }
-        if let Some(ranges) = self.ranges.as_deref_mut() {
-            ranges.unsubmitted(last);
+        if self.chart {
+            self.allocs[SERIES as usize].unsubmitted(last);
+            if let Some(ranges) = self.ranges.as_deref_mut() {
+                ranges.unsubmitted(last);
+            }
         }
     }
 
     /// The fewest frees any kind can still queue.
     pub(crate) fn free_room(&self) -> usize {
-        let room = self
-            .allocs
+        let room = self.allocs[..CHART_FREE]
             .iter()
             .map(KindAlloc::pending_room)
             .min()
@@ -1098,6 +1156,10 @@ impl Store {
             Some(band) => room.min(band.emitter_alloc.pending_room()),
             None => room,
         };
+        if !self.chart {
+            return room;
+        }
+        let room = room.min(self.allocs[SERIES as usize].pending_room());
         match self.ranges.as_deref() {
             Some(ranges) => room.min(ranges.pending_room()),
             None => room,
@@ -1109,10 +1171,15 @@ impl Store {
     /// only records placed there from the arena (not written to retained
     /// blocks) can move past where it stands now.
     pub(crate) fn transient_bound(&self) -> u64 {
-        self.transient
+        let bound = self.transient[..CHART_FREE]
             .iter()
             .map(|region| region.upload().len() as u64)
-            .sum()
+            .sum();
+        if self.chart {
+            bound + self.transient[SERIES as usize].upload().len() as u64
+        } else {
+            bound
+        }
     }
 
     /// Drop every segment and block: the start of a FULL delta. A block
@@ -1205,13 +1272,31 @@ impl Store {
     /// the order, the removals, the segment writes (placed), the order
     /// edits, and then the check of the rekeys once those moves are in.
     ///
-    /// Out of line, one call a frame: its loops then reach the store's
-    /// fields from the store itself, wherever the window's layout puts the
-    /// store. Inlined into the window's apply, a store placed past a load's
-    /// immediate offset range (4 KiB for a byte on arm64) costs the place
-    /// loop a second base register, and the registers it spills.
-    #[inline(never)]
+    /// Out of line ([`Self::apply_structure_with`]), one call a frame: its
+    /// loops then reach the store's fields from the store itself, wherever
+    /// the window's layout puts the store. Inlined into the window's apply,
+    /// a store placed past a load's immediate offset range (4 KiB for a
+    /// byte on arm64) costs the place loop a second base register, and the
+    /// registers it spills. A delta that writes, removes, reorders and
+    /// rekeys no segment (a scroll, a row's move, a palette write) changes
+    /// nothing here: in a window with no overlay band it takes four tests,
+    /// not the call.
+    #[inline]
     pub(crate) fn apply_structure(&mut self, delta: &FrameDelta, frame: Frame) -> Placed {
+        if self.band.is_none()
+            && delta.segments().is_empty()
+            && delta.removed().is_empty()
+            && delta.order_edits().is_empty()
+            && delta.rekeys().is_empty()
+        {
+            return Placed::default();
+        }
+        self.apply_structure_with(delta, frame)
+    }
+
+    /// [`Self::apply_structure`] of a delta that changes a segment.
+    #[inline(never)]
+    fn apply_structure_with(&mut self, delta: &FrameDelta, frame: Frame) -> Placed {
         if let Some(band) = self.band.as_deref_mut() {
             band.placed_emitters = 0;
             band.placed_emitters_stale = 0;
@@ -1628,7 +1713,9 @@ impl Store {
 
     /// Cold twin of [`Self::place_all`] for overlay-band segments. Kept
     /// separate so [`Self::place_all`] remains single-caller inlined into the
-    /// hot [`Self::place`] loop; keep both twins in sync.
+    /// hot [`Self::place`] loop; keep both twins in sync. A segment that
+    /// neither holds nor writes a series run is placed over the chart-free
+    /// kinds (its row's kinds are exactly the parts that hold a place).
     #[cold]
     #[inline(never)]
     fn place_overlay_parts(
@@ -1640,12 +1727,31 @@ impl Store {
         frame: Frame,
         placed: &mut Placed,
     ) -> bool {
+        let series = SERIES as usize;
+        if totals[series] > 0 || self.table.rows()[index].kinds & 1 << series != 0 {
+            self.place_overlay_parts_over::<ALL_KINDS>(delta, runs, index, totals, frame, placed)
+        } else {
+            self.place_overlay_parts_over::<CHART_FREE>(delta, runs, index, totals, frame, placed)
+        }
+    }
+
+    /// [`Self::place_overlay_parts`] over the first `K` kinds.
+    #[inline]
+    fn place_overlay_parts_over<const K: usize>(
+        &mut self,
+        delta: &FrameDelta,
+        runs: &[Run],
+        index: usize,
+        totals: &[u32; DRAWN.len()],
+        frame: Frame,
+        placed: &mut Placed,
+    ) -> bool {
         let mut readdress = false;
-        for (slot, &need) in totals.iter().enumerate() {
+        for (slot, &need) in totals[..K].iter().enumerate() {
             readdress |= self.place_part(index, slot, need, frame);
         }
         let parts = self.table.rows()[index].parts;
-        for (slot, part) in parts.iter().enumerate() {
+        for (slot, part) in parts[..K].iter().enumerate() {
             if let Place::Retained(_) = part.place {
                 placed.records[slot] += totals[slot];
                 if part.fresh_for != frame.fence.open() {
@@ -1653,7 +1759,7 @@ impl Store {
                 }
             }
         }
-        for (slot, part) in parts.iter().enumerate() {
+        for (slot, part) in parts[..K].iter().enumerate() {
             if let Place::Transient { first } = part.place {
                 self.copy_transient(delta, runs, slot, first, totals[slot]);
             }
@@ -2438,6 +2544,11 @@ impl Store {
         }
         let mut placed = Part::default();
         if need > 0 {
+            // Every series record takes its place here: the window holds a
+            // chart from now on, until it is all gone ([`Self::retire`]).
+            if slot == SERIES as usize {
+                self.chart = true;
+            }
             let bytes = u64::from(capacity_for(need)) * SIZES[slot] as u64;
             let retained = if self.budget.admits(self.held(), bytes) {
                 self.alloc_or_grow(slot, need, frame)
@@ -2506,12 +2617,22 @@ impl Store {
     /// retained space held `retained` records.
     fn note_grow(&mut self, slot: usize, records: u32, retained: u32) {
         self.stats.slab_grows += 1;
+        self.grew = true;
         let keep = self.grows[slot].map_or(retained, |grow| grow.keep);
         self.grows[slot] = Some(Grow { records, keep });
     }
 
+    /// Whether a placement asked a slab to grow since the last
+    /// [`Self::take_grows`]: an apply with none skips the growth step at
+    /// this one test.
+    #[inline]
+    pub(crate) const fn grew(&self) -> bool {
+        self.grew
+    }
+
     /// The slabs to grow before this apply writes any record; taken once.
     pub(crate) fn take_grows(&mut self) -> [Option<Grow>; DRAWN.len()] {
+        self.grew = false;
         std::mem::take(&mut self.grows)
     }
 
@@ -3363,11 +3484,14 @@ impl Store {
     /// with no place holds it until the next FULL delta; and a series block
     /// kept out of use when the free queue overflows (a bug guard,
     /// `alloc.rs`'s `free`) counts as live until a reset.
+    #[inline]
     pub(crate) fn holds_series(&self) -> bool {
         let slot = SERIES as usize;
-        self.allocs[slot].live_records() > 0
-            || self.transient[slot].live() > 0
-            || self.series_unplaced
+        // A window that never held a chart reads one flag.
+        self.chart
+            && (self.allocs[slot].live_records() > 0
+                || self.transient[slot].live() > 0
+                || self.series_unplaced)
     }
 
     /// The drawn kinds the last delta's writes were placed over
@@ -3461,7 +3585,9 @@ impl Store {
         if let Some(band) = self.band.as_deref_mut() {
             band.changed = false;
         }
-        if let Some(ranges) = self.ranges.as_deref_mut() {
+        if self.chart
+            && let Some(ranges) = self.ranges.as_deref_mut()
+        {
             ranges.drawn();
         }
     }
@@ -3619,10 +3745,20 @@ impl Store {
     }
 
     /// Walk every live overlay-band segment's runs in painter's order into
-    /// `BandStore::painter`.
+    /// `BandStore::painter`: over every kind while the store holds a series
+    /// draw ([`Self::holds_series`]), as [`Self::refresh`] does.
     #[cold]
     #[inline(never)]
     fn rebuild_band(&mut self) {
+        if self.holds_series() {
+            self.rebuild_band_over::<ALL_KINDS>();
+        } else {
+            self.rebuild_band_over::<CHART_FREE>();
+        }
+    }
+
+    /// [`Self::rebuild_band`] over the first `K` kinds.
+    fn rebuild_band_over<const K: usize>(&mut self) {
         let Some(mut band) = self.band.take() else {
             return;
         };
@@ -3633,8 +3769,7 @@ impl Store {
         band.painter.clear();
         for at in 0..band.order.len() {
             let index = band.order[at].1 as usize;
-            // The band is cold: it walks every kind.
-            let bases = self.bases::<ALL_KINDS>(index);
+            let bases = self.bases::<K>(index);
             let emitter_base =
                 band.emitter_part(index as u32)
                     .and_then(|(_, part)| match part.place {
@@ -3656,7 +3791,7 @@ impl Store {
                         None => (EMITTER, 0, 0, true, 0),
                     }
                 } else {
-                    entry_of::<ALL_KINDS>(run, &bases, &mut offsets)
+                    entry_of::<K>(run, &bases, &mut offsets)
                 };
                 let grows = band.painter.len() == band.painter.capacity();
                 self.stats.table_grows += u64::from(grows);

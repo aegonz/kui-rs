@@ -44,7 +44,7 @@ use crate::encode::{
     GpuTimer, Item, Prepared, RING_REGIONS, RING_START, RingWrite,
 };
 use crate::gpu;
-use crate::kinds::{DRAWN, Groups, KindSet, Kinds, SLOTTED, TARGET_FORMAT};
+use crate::kinds::{CHART_FREE, DRAWN, Groups, KindSet, Kinds, SERIES, SLOTTED, TARGET_FORMAT};
 use crate::regions::AllocRegion;
 use crate::store::{
     EmitterTick, Filter, Frame, Grow, MAX_RECORDS, Rows, Store, StoreConfig, StoreStats,
@@ -1253,14 +1253,29 @@ fn apply_band_emitters(
     };
 }
 
+/// The kind in `slot`'s transient records, when its slab's copy is behind.
+#[inline]
+fn upload_transient(
+    shared: &DeviceShared,
+    uploader: &mut Uploader,
+    store: &mut Store,
+    slot: usize,
+    report: &mut ApplyReport,
+) {
+    if let Some((offset, bytes)) = store.take_transient(slot) {
+        report.transient_bytes += bytes.len() as u64;
+        uploader.batch(shared, KIND_SLABS[slot], |sink| sink.write(offset, bytes));
+    }
+}
+
 /// The range part of an apply, at one test: whether the window holds a
-/// range or the delta writes or frees one, the most range header bytes the
-/// apply writes, and its range frees and writes (each may free a block, as
-/// segments' frees and removals do). A window with no chart pays the one
-/// branch.
+/// chart ([`Store::chart`]) or the delta writes or frees a range, the most
+/// range header bytes the apply writes, and its range frees and writes
+/// (each may free a block, as segments' frees and removals do). A window
+/// with no chart pays the one branch.
 #[inline]
 fn range_plan(store: &Store, delta: &FrameDelta) -> (bool, u64, usize) {
-    if store.has_ranges() || delta.has_range_changes() {
+    if store.chart() || delta.has_range_changes() {
         let changes = delta.freed_ranges().len() + delta.ranges().len();
         (true, store.range_header_bound(delta), changes)
     } else {
@@ -2129,7 +2144,7 @@ impl WindowRenderer {
         {
             report.structure_ns = start.elapsed().as_nanos() as u64;
         }
-        if grow_kind_slabs(shared, uploader, groups, &store.take_grows()) {
+        if store.grew() && grow_kind_slabs(shared, uploader, groups, &store.take_grows()) {
             // A growth waited for the GPU and writes in place from here; a
             // slab only made waited for nothing, so a staged frame stays
             // staged.
@@ -2154,11 +2169,13 @@ impl WindowRenderer {
         if ranged {
             apply_ranges(shared, uploader, store, groups, delta, frame, &mut report);
         }
-        for (slot, &slab) in KIND_SLABS.iter().enumerate() {
-            if let Some((offset, bytes)) = store.take_transient(slot) {
-                report.transient_bytes += bytes.len() as u64;
-                uploader.batch(shared, slab, |sink| sink.write(offset, bytes));
-            }
+        for slot in 0..CHART_FREE {
+            upload_transient(shared, uploader, store, slot, &mut report);
+        }
+        // The series kind's region holds nothing until the window holds a
+        // chart.
+        if store.chart() {
+            upload_transient(shared, uploader, store, SERIES as usize, &mut report);
         }
         rows.apply(delta);
         if rows.is_pending() && rows.resolve() > 0 {

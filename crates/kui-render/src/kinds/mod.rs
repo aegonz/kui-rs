@@ -39,17 +39,33 @@ pub(crate) const fn slot(kind: KindId) -> Option<usize> {
     slot_in::<ALL_KINDS>(kind)
 }
 
-/// `kind`'s slot among the first `K` kinds of [`DRAWN`], or `None`.
+/// `kind`'s slot among the first `K` kinds of [`DRAWN`], or `None`. The
+/// chart-free kinds' slots are their ids, so over [`CHART_FREE`] it is one
+/// compare a run, and the series kind's one more over every kind: a
+/// search through [`DRAWN`] compiles to a branch a kind, which the store
+/// pays on every run it classifies.
+#[inline]
 pub(crate) const fn slot_in<const K: usize>(kind: KindId) -> Option<usize> {
+    let id = kind as usize;
+    if id < CHART_FREE {
+        Some(id)
+    } else if K > CHART_FREE && kind as u8 == KindId::SeriesDraw as u8 {
+        Some(SERIES as usize)
+    } else {
+        None
+    }
+}
+
+const _: () = {
     let mut slot = 0;
-    while slot < K {
-        if DRAWN[slot] as u8 == kind as u8 {
-            return Some(slot);
-        }
+    while slot < CHART_FREE {
+        assert!(
+            DRAWN[slot] as usize == slot,
+            "a chart-free kind's slot is its id"
+        );
         slot += 1;
     }
-    None
-}
+};
 
 /// Every drawn kind: the kinds a window that holds series draws walks.
 pub(crate) const ALL_KINDS: usize = DRAWN.len();
@@ -65,11 +81,13 @@ const _: () = assert!(
     "series draws are the last drawn kind"
 );
 
-/// The series draws' slot in [`DRAWN`].
-pub(crate) const SERIES: u8 = match slot(KindId::SeriesDraw) {
-    Some(slot) => slot as u8,
-    None => panic!("series draws are drawn"),
-};
+/// The series draws' slot in [`DRAWN`]: the last.
+pub(crate) const SERIES: u8 = (DRAWN.len() - 1) as u8;
+
+const _: () = assert!(
+    DRAWN[SERIES as usize] as u8 == KindId::SeriesDraw as u8,
+    "series draws are the last drawn kind"
+);
 
 /// A series run's pipeline, by index: the general one, which draws every
 /// record by its own flags (a run whose records differ, a dashed line, a

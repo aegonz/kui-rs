@@ -580,7 +580,11 @@ impl Lists {
         } else {
             self.scatter::<false>(painter, layer)
         };
-        self.draws(max_layer, total, spans);
+        if series {
+            self.draws::<true>(max_layer, total, spans);
+        } else {
+            self.draws::<false>(max_layer, total, spans);
+        }
         self.patchable = spans;
         self.held = ordered as u32;
         Ok(())
@@ -608,8 +612,9 @@ impl Lists {
         if SPLIT {
             self.blocks.resize(buckets, Block::EMPTY);
         }
-        self.last_pipe.clear();
+        // Read only with `PIPES`: a chart-free build leaves it be.
         if PIPES {
+            self.last_pipe.clear();
             self.last_pipe.resize(buckets, NO_PIPE);
         }
         let slim_min = self.split.slim_min;
@@ -1073,8 +1078,12 @@ impl Lists {
 
     /// The draws: per epoch, per bucket, its sub-lists (each in one piece)
     /// and units in turn (a marker draws nothing), a barrier between epochs;
-    /// with `spans`, each piece's first entry.
-    fn draws(&mut self, max_layer: &[u32], total: u32, spans: bool) {
+    /// with `spans`, each piece's first entry. `PIPES`: the build read
+    /// series pipeline indexes ([`Self::kinds`]); without it a layer's
+    /// buckets are the chart-free kinds' and every draw is in pipeline 0,
+    /// both constant in that copy.
+    fn draws<const PIPES: bool>(&mut self, max_layer: &[u32], total: u32, spans: bool) {
+        debug_assert_eq!(PIPES, self.pipes, "the draws walk the build's kinds");
         self.items.clear();
         self.starts.clear();
         self.extra = 0;
@@ -1082,8 +1091,7 @@ impl Lists {
         self.sub_item.clear();
         self.sub_item.resize(self.counts.len(), NO_ITEM);
         let slim_on = self.split.slim;
-        let pipes = self.pipes;
-        let kinds = self.kinds();
+        let kinds = kinds_of(PIPES);
         let mut position = 0u32;
         let mut unit_at = 0usize;
         for (epoch, &top) in max_layer.iter().enumerate() {
@@ -1105,7 +1113,7 @@ impl Lists {
                                 slot,
                                 ordered: true,
                                 full: !(slim_on && self.sub_full[base + rank] == 0),
-                                pipe: if pipes { self.sub_pipe[base + rank] } else { 0 },
+                                pipe: if PIPES { self.sub_pipe[base + rank] } else { 0 },
                                 first: position,
                                 count,
                             });
