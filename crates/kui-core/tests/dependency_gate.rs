@@ -407,8 +407,9 @@ const FACADE_DIRECT_DEFAULT: &[&str] = &[
     "kui-widgets",
 ];
 
-/// The facade's direct normal dependencies when `default-theme` and `clock`
-/// are turned off (`--no-default-features`): no theme, so no `kui-icons`.
+/// The facade's direct normal dependencies when `default-theme`, `clock`
+/// and `persist` are turned off (`--no-default-features`): no theme, so no
+/// `kui-icons`, and no `kui-persist`.
 const FACADE_DIRECT_NO_DEFAULT: &[&str] = &[
     "kui-app",
     "kui-core",
