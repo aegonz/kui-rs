@@ -163,12 +163,14 @@ impl PositionedGlyph {
         &self.glyph
     }
 
-    /// The glyph's layout, to move it: the digit pitch
-    /// ([`crate::numeric::snap_shape`]) puts a numeric figure's pens and
-    /// advances on whole pixels.
+    /// Put the glyph at `x` with advance `w` on the digit pitch
+    /// ([`crate::numeric::snap_shape`]), updating its kept place for its
+    /// run's baseline `line_y` and library tag `tag`.
     #[inline]
-    pub(crate) const fn layout_mut(&mut self) -> &mut LayoutGlyph {
-        &mut self.glyph
+    pub(crate) fn snap_to_pitch(&mut self, x: f32, w: f32, line_y: f32, tag: u32) {
+        self.glyph.x = x;
+        self.glyph.w = w;
+        self.place = self.locate(line_y, tag);
     }
 
     /// The glyph's key and its whole-pixel position (x, then the baseline

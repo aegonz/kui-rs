@@ -87,10 +87,8 @@ pub(crate) fn snap_shape(shaped: &mut ShapedText, text: &str, limit: Option<f32>
     }
     let mut x = start;
     for glyph in &mut run.glyphs {
-        let layout = glyph.layout_mut();
-        let w = snapped_pitch(layout.w);
-        layout.x = x;
-        layout.w = w;
+        let w = snapped_pitch(glyph.layout().w);
+        glyph.snap_to_pitch(x, w, run.line_y, run.tag);
         x += w;
     }
     shaped.size.width = right.ceil();
