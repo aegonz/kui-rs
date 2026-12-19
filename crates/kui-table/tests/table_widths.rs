@@ -54,6 +54,8 @@ kui_core::state! {
         set: Local<u8>,
         sorts: Local<u32>,
         resized: Local<Fired>,
+        // The columns the table pins.
+        pin: Local<u8>,
     }
 }
 
@@ -124,9 +126,11 @@ impl Component for Screen {
         let Some(&cols) = SETS.get(usize::from(set)) else {
             return;
         };
+        let pin = *ui.read(&ui.state(self.shelf).pin);
         ui.add(
             Table::new(cols, self.source, shelf_cell, shelf_ink)
                 .styles(self.figures, self.text)
+                .pinned(pin)
                 .resizable(true)
                 .on_sort(Action::new(self.shelf, (), on_sort))
                 .on_resize(Action::new(self.shelf, (), on_resize)),
@@ -193,6 +197,7 @@ impl Win {
                 set: cx.local(0),
                 sorts: cx.local(0),
                 resized: cx.local(Fired::default()),
+                pin: cx.local(0),
             });
             lease.update(st, |s, marks| {
                 s.table.set_rows(marks, (0..40).map(Slot::row));
@@ -282,6 +287,41 @@ impl Win {
     fn laid(&self, place: u8) -> f32 {
         let [x0, x1] = self.col_box(place);
         x1 - x0
+    }
+
+    /// A pinned table's heads: the one that lays out the first column,
+    /// and the scrolled one (none while the table is whole).
+    fn heads(&self) -> (NodeId, Option<NodeId>) {
+        let found = self.find_all::<Head>();
+        let pinned = found
+            .iter()
+            .copied()
+            .find(|&n| {
+                self.phases
+                    .body::<Head>(n)
+                    .is_some_and(|b| b.col_box(0).is_some())
+            })
+            .expect("a head with the first column");
+        (pinned, found.into_iter().find(|&n| n != pinned))
+    }
+
+    /// The width `head` last laid the column at `place` out at.
+    fn laid_by(&self, head: NodeId, place: u8) -> f32 {
+        let [x0, x1] = self
+            .phases
+            .body::<Head>(head)
+            .and_then(|b| b.col_box(place))
+            .expect("the head lays the column out");
+        x1 - x0
+    }
+
+    /// Whether the last Build split the pinned table into panes.
+    fn is_split(&self) -> bool {
+        let table = self.find_all::<Whole>()[0];
+        self.phases
+            .body::<Whole>(table)
+            .expect("the table")
+            .is_split()
     }
 
     /// Whether every slot lays the column at `place` where the head does.
@@ -660,6 +700,144 @@ fn a_drag_keeps_its_column_when_the_columns_change_midway() {
                 width: Some(start + 20)
             })
         }
+    );
+}
+
+/// A write the app makes while the button is down on an edge is the
+/// app's, not the drag's: with no move after it, or after a drag back to
+/// where it began, the up fires nothing, and the column keeps the app's
+/// width.
+///
+/// Breaks if the up reports the width the column has rather than one the
+/// drag wrote.
+#[test]
+fn an_app_write_during_a_press_fires_nothing() {
+    let mut w = Win::new(600);
+    let x = w.col_box(0)[1];
+    w.press_and_move(x, &[]);
+    assert!(w.update(|s, marks| s.table.set_column_width(marks, 10, Some(90))));
+    w.frame();
+    w.up(x);
+    w.frame();
+    assert_eq!(w.width(10), Some(90), "control: the app's write");
+    assert_eq!(w.fired().count, 0, "a press with no move");
+    let x = w.col_box(0)[1];
+    w.press_and_move(x, &[10.0, 0.0]);
+    assert!(w.update(|s, marks| s.table.set_column_width(marks, 10, Some(120))));
+    w.frame();
+    w.up(x);
+    w.frame();
+    assert_eq!(w.width(10), Some(120), "control: the app's write");
+    assert_eq!(w.fired().count, 0, "a drag back");
+}
+
+/// A drag whose column the app takes out of the table goes on: the moves
+/// after write that column's width (kept while it is away), the column
+/// now at its place keeps its own, and the up fires for it.
+///
+/// Breaks if a drag stops when its column leaves.
+#[test]
+fn a_drag_whose_column_leaves_goes_on() {
+    let mut w = Win::new(600);
+    let [x0, x1] = w.col_box(1);
+    let start = (x1 - x0).ceil() as u16;
+    let amt = w.laid(2);
+    w.press_and_move(x1, &[10.0]);
+    assert_eq!(w.width(11), Some(start + 10), "control: the drag wrote TOP");
+    w.show(2);
+    assert_eq!(w.shown(), 0b11, "control: TOP left");
+    w.move_to(x1 + 20.0);
+    w.frame();
+    assert_eq!(w.width(11), Some(start + 20), "TOP, away, follows the move");
+    assert_eq!(w.width(12), None);
+    assert!(
+        (w.laid(1) - amt).abs() < 1e-3,
+        "AMT at its own: {}",
+        w.laid(1)
+    );
+    w.up(x1 + 20.0);
+    w.frame();
+    assert_eq!(
+        w.fired(),
+        Fired {
+            count: 1,
+            last: Some(Resized {
+                col: 11,
+                width: Some(start + 20)
+            })
+        }
+    );
+    w.show(0);
+    assert!(
+        (w.laid(1) - f32::from(start + 20)).abs() < 1e-3,
+        "TOP back at the drag's width: {}",
+        w.laid(1)
+    );
+}
+
+/// A drag the system takes back after the app reordered the columns puts
+/// the width back on the drag's column, by id: the column now at the
+/// drag's place keeps its own width, and nothing fires.
+///
+/// Breaks if a cancel puts the width back on the column at the drag's
+/// place.
+#[test]
+fn a_cancel_after_a_reorder_puts_the_width_back_by_id() {
+    let mut w = Win::mount(600, |s, marks| {
+        s.table.set_column_width(marks, 10, Some(90));
+    });
+    let x = w.col_box(1)[1];
+    w.press_and_move(x, &[10.0]);
+    assert!(w.width(11).is_some(), "control: the drag wrote TOP");
+    w.show(1);
+    let stamp = w.stamp();
+    w.send(Input::Cancel { stamp });
+    w.frame();
+    assert_eq!(w.width(11), None, "TOP back at its own");
+    assert_eq!(
+        w.width(10),
+        Some(90),
+        "LOW, now at place 1, keeps its width"
+    );
+    assert_eq!(w.fired().count, 0);
+}
+
+/// A pinned table splits and places its panes by the widths' ids too: a
+/// column widened at the end of the row splits the table, and once the
+/// app moves it first, the pinned pane lays it out at that width and the
+/// sideways port starts past it, while the column pinned before goes back
+/// to its own width in the port.
+///
+/// Breaks if a pinned table's fit reads the widths by place.
+#[test]
+fn a_pinned_table_reads_its_widths_by_id() {
+    let mut w = Win::mount(300, |s, marks| {
+        s.pin.set(marks, 1);
+    });
+    assert!(!w.is_split(), "control: the columns fit");
+    let low = w.laid(0);
+    assert!(w.update(|s, marks| s.table.set_column_width(marks, 12, Some(200))));
+    w.frame();
+    assert!(w.is_split(), "AMT, widened at place 2, splits the table");
+    let (pinned, _) = w.heads();
+    assert!(
+        (w.laid_by(pinned, 0) - low).abs() < 1e-3,
+        "LOW pinned at its own"
+    );
+    w.show(1);
+    assert!(w.is_split(), "AMT, now pinned, keeps it split");
+    let (pinned, port) = w.heads();
+    let port = port.expect("the scrolled head");
+    let amt = w.laid_by(pinned, 0);
+    assert!((amt - 200.0).abs() < 1e-3, "AMT pinned at its width: {amt}");
+    let port_x = w.phases.abs_rect(port).expect("the scrolled head")[0];
+    assert!(
+        (port_x - 200.0).abs() < 1e-3,
+        "the port starts past AMT: {port_x}"
+    );
+    assert!(
+        (w.laid_by(port, 1) - low).abs() < 1e-3,
+        "LOW at its own in the port"
     );
 }
 

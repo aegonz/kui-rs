@@ -2168,8 +2168,19 @@ const NARROW: Col = Col {
     align: Align::Min,
     priority: 0,
 };
-static COLS_32: [Col; 32] = [NARROW; 32];
-static COLS_33: [Col; 33] = [NARROW; 33];
+static COLS_32: [Col; 32] = narrow();
+static COLS_33: [Col; 33] = narrow();
+
+/// `N` narrow columns, with the ids `0..N`: a table's ids are unique.
+const fn narrow<const N: usize>() -> [Col; N] {
+    let mut cols = [NARROW; N];
+    let mut idx = 0;
+    while idx < N {
+        cols[idx].id = idx as u8;
+        idx += 1;
+    }
+    cols
+}
 
 /// Build a [`Table`] over `cols` (never mounted).
 fn table_over(cols: &'static [Col]) -> Table<Shelf, Product> {

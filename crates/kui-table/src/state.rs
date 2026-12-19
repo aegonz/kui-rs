@@ -303,8 +303,9 @@ pub struct Picked {
 pub struct Resized {
     /// The column's [`Col::id`].
     pub col: u8,
-    /// Its width now, in points, as [`TableState::column_width`] gives it:
-    /// `None` for the column's own ([`Col::chars`]).
+    /// The width the drag gave it, in points. A drag always reports
+    /// `Some`; the `Option` matches [`TableState::column_width`], where
+    /// `None` is the column's own ([`Col::chars`]).
     pub width: Option<u16>,
 }
 
@@ -559,7 +560,13 @@ impl BitOrAssign for NavKeys {
 /// Fixed column descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Col {
-    /// App-defined column id passed to [`CellFn`].
+    /// App-defined column id, unique within a table's columns: it names
+    /// the column to [`CellFn`] and [`TotalsFn`], in [`RowHit::col`], in
+    /// the sort ([`SortSpec::col`]) and for its width
+    /// ([`TableState::column_width`]). A width is kept by id while the
+    /// table's state lives, so a column given an id another column had (a
+    /// retired one, say) takes that column's saved width. A debug build
+    /// stops in [`crate::Table::new`] when two columns share an id.
     pub id: u8,
     /// Column header title.
     pub title: &'static str,
@@ -2501,7 +2508,7 @@ impl TableState {
     /// column when the app reorders its columns, and it is kept while this
     /// state lives, also while the table shows no column with that id (one
     /// that leaves and comes back shows at it again) and while no table is
-    /// mounted over the state. Columns that share an id share their width.
+    /// mounted over the state.
     #[must_use]
     pub fn column_width(&self, lease: &Lease<'_>, id: u8) -> Option<u16> {
         match self.widths.get(lease)[usize::from(id)] {
@@ -2546,8 +2553,9 @@ impl TableState {
     /// [`Self::column_widths`] gives them: afterwards exactly the ids named
     /// have widths of their own (a pair whose width is `0` names the
     /// column's own; of two pairs for one id, the later wins), and every
-    /// other id takes its own again. One write: the head and every realized
-    /// slot lay out their columns again, once. It fires no
+    /// other id takes its own again; `std::iter::empty()` gives every
+    /// column its own back. One write: the head and every realized slot lay
+    /// out their columns again, once. It fires no
     /// [`crate::Table::on_resize`]. Returns whether any width changed.
     pub fn set_column_widths(
         &mut self,

@@ -161,7 +161,8 @@ impl<S, R> Table<S, R> {
     ///
     /// If `cols` holds more than 32 columns, or a column's
     /// [`Col::chars`] is over 48 (at compile time when the table is built in
-    /// a constant).
+    /// a constant). A debug build also stops if two columns share an id
+    /// ([`Col::id`]).
     #[must_use]
     pub const fn new(
         cols: &'static [Col],
@@ -173,12 +174,23 @@ impl<S, R> Table<S, R> {
             cols.len() <= MAX_COLS,
             "kui-table supports at most 32 columns"
         );
+        // The ids seen so far, a bit each: checked in debug builds only.
+        let mut ids = [0_u64; 4];
         let mut idx = 0;
         while idx < cols.len() {
             assert!(
                 cols[idx].chars <= MAX_CHARS,
                 "kui-table supports at most 48 characters a column (Col::chars)"
             );
+            if cfg!(debug_assertions) {
+                let id = cols[idx].id;
+                let (word, bit) = ((id >> 6) as usize, 1_u64 << (id & 63));
+                assert!(
+                    ids[word] & bit == 0,
+                    "two of a table's columns share an id (Col::id)"
+                );
+                ids[word] |= bit;
+            }
             idx += 1;
         }
         Self {
@@ -560,17 +572,25 @@ impl<S, R, P, A, RA, SO, SE, RZ> Table<S, R, P, A, RA, SO, SE, RZ> {
     }
 
     /// Fired once when a resize drag on the head ([`Self::resizable`])
-    /// ends with the pointer's up and has left its column at a width other
-    /// than the one it began with: the column's [`Col::id`] and the width it
-    /// has now ([`TableState::column_width`]), for the app's settings. A
-    /// frame of the drag fires nothing. A drag that ends where it began, a
-    /// press on an edge that moves nothing, a drag the system takes back (a
-    /// cancel, which puts the width back), a click on a title and the app's
-    /// own writes ([`TableState::set_column_width`]) fire nothing, nor does
-    /// a drag whose head unmounts before the up. A drag keeps its column
-    /// by id: if the app's columns change during it, it goes on resizing
-    /// that column, and fires for it. Without [`Self::resizable`] it never
-    /// fires.
+    /// ends with the pointer's up and its moves have left its column at a
+    /// width other than the one it began with: the column's [`Col::id`]
+    /// and the width the drag gave it, for the app's settings. A drag
+    /// always reports `Some` width. A frame of the drag fires nothing. A
+    /// drag that ends where it began, a press on an edge that moves
+    /// nothing, a drag the system takes back (a cancel, which puts the
+    /// width back), a click on a title and the app's own writes
+    /// ([`TableState::set_column_width`]), also those made while the
+    /// button is down, fire nothing. The width reported is the one the
+    /// drag's last move wrote, even when the app wrote the column's width
+    /// after that move (the column then has the app's). A drag keeps its
+    /// column by id: if the app's columns change during it, it goes on
+    /// resizing that column, and fires for it. Without [`Self::resizable`]
+    /// it never fires.
+    ///
+    /// A table unmounted during a drag sends no word (no up reaches a head
+    /// that is gone), and the column keeps the width the drag gave it: an
+    /// app that must not miss one reads [`TableState::column_widths`] when
+    /// it saves its settings.
     #[must_use]
     pub fn on_resize<RZ2: TableAction<Resized>>(
         self,
@@ -1697,6 +1717,9 @@ enum HeadPress {
     /// under the pointer as the drag changes what there is to scroll),
     /// which had the width `was` of its own (`0` for none): it moves the
     /// width from `start`, at most to `most` ([`TableHeadBody::drag_from`]).
+    /// `wrote` is the width its last move wrote (`None` before one): the
+    /// up reports that, so a write the app makes while the button is
+    /// down is not taken for the drag's.
     /// The drag holds the column by its id, so it writes that column's
     /// width wherever the app's columns put it during the drag. `start`
     /// and `most` stay as the press measured them: a column set that
@@ -1708,6 +1731,7 @@ enum HeadPress {
         start: u16,
         most: u16,
         was: u16,
+        wrote: Option<u16>,
     },
 }
 
@@ -1858,15 +1882,23 @@ impl<S: State, SO: TableAction<SortSpec>, RZ: TableAction<Resized>> TableHeadBod
     }
 
     /// A resize drag of the column whose id is `id`, which had the width
-    /// `was` of its own when it began, ended with the pointer's up: fire
-    /// [`Table::on_resize`] with the width it has now, when that differs.
-    fn resized(cx: &mut EventCx<'_>, head: &TableHeadNode<S, SO, RZ>, id: u8, was: u16) {
-        if !RZ::SET {
-            return;
-        }
-        let now = Self::width_of(cx, head, id);
-        if now != was {
-            let width = (now != 0).then_some(now);
+    /// `was` of its own when it began and to which its last move wrote
+    /// `wrote` (`None`: it never moved), ended with the pointer's up: fire
+    /// [`Table::on_resize`] with the width the drag wrote, when that
+    /// differs from `was`. A move that changes the width writes one above
+    /// `0` (a move that does not writes `was`), so the word always
+    /// carries `Some`. Reads nothing.
+    fn resized(
+        cx: &mut EventCx<'_>,
+        head: &TableHeadNode<S, SO, RZ>,
+        id: u8,
+        was: u16,
+        wrote: Option<u16>,
+    ) {
+        if let Some(width) = wrote
+            && width != was
+        {
+            let width = Some(width);
             head.on_resize.fire(cx.lease(), Resized { col: id, width });
         }
     }
@@ -2066,6 +2098,7 @@ impl<S: State, SO: TableAction<SortSpec>, RZ: TableAction<Resized>> Body
                             start,
                             most,
                             was,
+                            wrote: None,
                         };
                         Self::set_dragging(cx, &head, true);
                         cx.capture();
@@ -2094,6 +2127,7 @@ impl<S: State, SO: TableAction<SortSpec>, RZ: TableAction<Resized>> Body
                     start,
                     most,
                     was,
+                    ref mut wrote,
                 } => {
                     let d = (at.x + cx.origin().x - x).round();
                     // The least first, then the room: a column laid out under
@@ -2101,7 +2135,9 @@ impl<S: State, SO: TableAction<SortSpec>, RZ: TableAction<Resized>> Body
                     let cap = f32::from(most.max(start));
                     let to = whole_points((f32::from(start) + d).max(MIN_COL_W).min(cap));
                     let moved = (d > 0.0 && to > start) || (d < 0.0 && to < start);
-                    Self::set_width(cx, &head, id, if moved { to } else { was });
+                    let width = if moved { to } else { was };
+                    *wrote = Some(width);
+                    Self::set_width(cx, &head, id, width);
                     Handled::Yes
                 }
                 _ => Handled::No,
@@ -2110,10 +2146,10 @@ impl<S: State, SO: TableAction<SortSpec>, RZ: TableAction<Resized>> Body
                 button: PointerButton::Primary,
                 ..
             } => match self.press {
-                HeadPress::Resize { id, was, .. } => {
+                HeadPress::Resize { id, was, wrote, .. } => {
                     self.press = HeadPress::None;
                     Self::set_dragging(cx, &head, false);
-                    Self::resized(cx, &head, id, was);
+                    Self::resized(cx, &head, id, was, wrote);
                     Handled::Yes
                 }
                 HeadPress::Sort(_) => Handled::Yes,
