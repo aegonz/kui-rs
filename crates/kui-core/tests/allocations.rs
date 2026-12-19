@@ -2423,3 +2423,175 @@ fn tab_through_a_focus_scope_allocates_nothing_the_first_time() {
         "the first Tabs through a scope allocated {measured}"
     );
 }
+
+/// A warm chart window allocates nothing (F-1124): a data change inside
+/// its range's room (new points of the same count, written whole), a
+/// repaint (each series found by its range and pushed within the
+/// segment's reserve), and a quiet frame.
+mod chart_window {
+    use kui_core::cells::Local;
+    use kui_core::node::{MountSpec, NodeKind, SegmentSpec};
+    use kui_core::paint::Stroke;
+    use kui_core::phase::{Body, BuildCx, Config, PaintCx, Phases, PropsCx, Rd, StateId, lane};
+    use kui_core::range::{Area, Plot, PlotMap, Points, Revision};
+    use kui_core::slots::At;
+    use kui_records::{DeltaCapacity, FrameDelta, KindId, Paint};
+
+    use super::allocations;
+
+    kui_core::state! {
+        struct PinState {
+            /// The data's value: a new one is new points, same count.
+            data: Local<u8>,
+            /// Read by Paint alone: a new one repaints in the other ink (a
+            /// repaint that records the same bytes sends nothing).
+            tick: Local<u8>,
+        }
+    }
+
+    const RECT: [f32; 4] = [10.0, 20.0, 410.0, 220.0];
+    const BASE: [f32; 2] = [1000.0, 50.0];
+    /// Points a series: 10 a px over the 400 px plot.
+    const COUNT: usize = 4000;
+
+    struct Pinned {
+        st: StateId<PinState>,
+        rows_set: bool,
+        points: Vec<[f32; 2]>,
+        shown: Option<(u8, Revision)>,
+    }
+
+    fn map() -> PlotMap {
+        PlotMap {
+            rect: RECT,
+            base: BASE,
+            x: 1000.0..1100.0,
+            y: 0.0..100.0,
+        }
+    }
+
+    impl Body for Pinned {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            if !self.rows_set {
+                let node = cx.node();
+                cx.set_rows(node, 1).expect("rows");
+                self.rows_set = true;
+            }
+        }
+
+        fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+            let data = *rd.local(&rd.state(self.st).data);
+            let revision = match self.shown {
+                Some((shown, revision)) if shown == data => revision,
+                _ => {
+                    for (i, point) in self.points.iter_mut().enumerate() {
+                        *point = [i as f32 * 0.025, f32::from(data) + (i % 17) as f32];
+                    }
+                    let revision = Revision::next();
+                    self.shown = Some((data, revision));
+                    revision
+                }
+            };
+            cx.set_plot(0, &map());
+            for slot in 0..2 {
+                cx.set_points(
+                    0,
+                    slot,
+                    &Points {
+                        points: &self.points,
+                        base: BASE,
+                        revision,
+                    },
+                );
+            }
+        }
+
+        fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            let ink = Paint::slot(1 + u16::from(*rd.local(&rd.state(self.st).tick) % 2));
+            let plot = Plot { row: 0, rect: RECT };
+            cx.series_line(plot, 0, Stroke::new(2.0), ink);
+            cx.series_area(
+                plot,
+                1,
+                Area::new(0.0, Paint::slot(3)).line(Stroke::new(1.0), ink),
+            );
+        }
+    }
+
+    fn series_records(delta: &FrameDelta) -> usize {
+        delta
+            .segments()
+            .iter()
+            .flat_map(|segment| delta.runs_of(segment))
+            .filter(|run| run.kind == KindId::SeriesDraw)
+            .map(|run| run.count as usize)
+            .sum()
+    }
+
+    fn frame(phases: &mut Phases, delta: &mut FrameDelta) {
+        delta.reset();
+        phases.frame(false, delta);
+    }
+
+    #[test]
+    fn a_warm_chart_window_allocates_nothing() {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        let mut lease = phases.lease();
+        let st = lease.insert_state(|cx| PinState {
+            data: cx.local(1),
+            tick: cx.local(0),
+        });
+        let root = lease.root();
+        lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(5)).segment(SegmentSpec {
+                    overlay: false,
+                    root: true,
+                }),
+                Pinned {
+                    st,
+                    rows_set: false,
+                    points: vec![[0.0; 2]; COUNT],
+                    shown: None,
+                },
+            )
+            .expect("mounted");
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 512 << 10,
+            segments: 64,
+            runs: 128,
+            edits: 64,
+            ids: 64,
+        });
+        delta.reset();
+        phases.frame(true, &mut delta);
+        // Warm each frame kind, and check it does what its name says.
+        for k in 0..4u8 {
+            phases.lease().update(st, |s, m| s.data.set(m, 2 + k));
+            frame(&mut phases, &mut delta);
+            assert_eq!(delta.ranges().len(), 2, "a data change writes both ranges");
+            assert_eq!(series_records(&delta), 0, "and no series record");
+            phases.lease().update(st, |s, m| s.tick.set(m, 1 + k));
+            frame(&mut phases, &mut delta);
+            assert!(delta.ranges().is_empty(), "a repaint writes no range");
+            assert_eq!(series_records(&delta), 2 * 26, "and both series' records");
+            frame(&mut phases, &mut delta);
+            assert!(
+                delta.ranges().is_empty() && series_records(&delta) == 0,
+                "quiet"
+            );
+        }
+        let measured = allocations(|| {
+            for k in 0..60u8 {
+                phases.lease().update(st, |s, m| s.data.set(m, 10 + k % 50));
+                frame(&mut phases, &mut delta);
+                phases.lease().update(st, |s, m| s.tick.set(m, 10 + k));
+                frame(&mut phases, &mut delta);
+                frame(&mut phases, &mut delta);
+            }
+        });
+        assert_eq!(measured, 0, "a warm chart window allocated {measured}");
+    }
+}
