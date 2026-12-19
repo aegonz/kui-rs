@@ -5,30 +5,33 @@
 //! and in its `Props` hands kui-core what the window holds:
 //!
 //! ```
-//! use kui_chart::series::{Base, Series, Window};
+//! use kui_chart::series::{Base, DrawSpec, Series, Window};
 //!
 //! let mut rainfall = Series::with_capacity(4_000); // in the app's state
 //! for day in 0..365 {
 //!     rainfall.push(20_000.0 + f64::from(day), f64::from(day % 9)).unwrap();
 //! }
 //!
-//! // The plot body's own, made once (2,560: the widest the plot draws).
+//! // The plot body's own, made once (2,560: the widest the plot draws, in device px).
 //! let mut base = Base::new();
 //! let mut window = Window::for_series(&rainfall, 2_560.0);
 //!
 //! // In its Props: the map for `set_plot`, the points for `set_points`.
 //! let map = base.follow([0.0, 0.0, 800.0, 300.0], 20_000.0..20_365.0, 0.0..10.0);
-//! let view = rainfall.window(&mut window, &map);
+//! let draw = DrawSpec { scale: 1.0, stroke_pt: 2.0 };
+//! let view = rainfall.window(&mut window, &map, draw);
 //! assert_eq!(view.base, map.base);
 //! assert_eq!(view.points.len(), 365);
 //! ```
 //!
 //! - **The window thins on the CPU.** Buckets a power of two wide in x,
-//!   between half a px and 1 px, counted from x = 0 so a pan never
-//!   regroups, keep their lowest and highest values in time order: at most
-//!   4 points a px reach the GPU, whatever the spacing.
-//! - **The whole series goes out once** when it holds at most 4 points a px
-//!   of the widest the plot draws, so a resize writes no points.
+//!   between 1/32 and 1/16 of a device px (widened if a very thick stroke
+//!   would otherwise pass the shader's column limit), counted from x = 0 so
+//!   a pan never regroups, keep their lowest and highest values in time
+//!   order: at most 64 points a device px reach the GPU, whatever the
+//!   spacing, and every pixel column stays inside [`COLUMN_SEGMENTS`].
+//! - **The whole series goes out once** when it fits the plot's own device
+//!   width and column limit, so a resize writes no points while it fits.
 //! - **From 4,096 points** a min/max tree answers a bucket's extremes and
 //!   the y axis's fit ([`Series::y_range`]) in a few dozen reads.
 
@@ -39,7 +42,7 @@ mod window;
 
 pub use base::{BASE_REACH_PX, Base};
 pub use kui_core::range::{PlotMap, Points};
-pub use window::{POINTS_PER_PX, Window, WindowStats};
+pub use window::{COLUMN_SEGMENTS, DrawSpec, POINTS_PER_PX, Window, WindowStats};
 
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
@@ -96,7 +99,7 @@ fn next_stamp() -> u64 {
 /// It reserves its capacity once ([`Self::with_capacity`]), the min/max
 /// tree's room included, so a push that fits allocates nothing. A clone
 /// holds room for its contents only.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Series {
     xs: Vec<f64>,
     ys: Vec<f64>,
@@ -105,6 +108,15 @@ pub struct Series {
     /// it holds while the stamp it was written from stays.
     stamp: u64,
     push_nodes: usize,
+    /// The narrowest x extent of [`COLUMN_SEGMENTS`] consecutive points,
+    /// or infinity while the series holds fewer.
+    min_column_span: f64,
+}
+
+impl Default for Series {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Series {
@@ -117,6 +129,7 @@ impl Series {
             tree: Tree::new(),
             stamp: 0,
             push_nodes: 0,
+            min_column_span: f64::INFINITY,
         }
     }
 
@@ -131,6 +144,7 @@ impl Series {
             tree,
             stamp: 0,
             push_nodes: 0,
+            min_column_span: f64::INFINITY,
         }
     }
 
@@ -155,6 +169,11 @@ impl Series {
         warn_grew("Series", len + 1, self.xs.capacity());
         self.xs.push(x);
         self.ys.push(y);
+        let k = COLUMN_SEGMENTS as usize;
+        if self.xs.len() >= k {
+            let span = x - self.xs[self.xs.len() - k];
+            self.min_column_span = self.min_column_span.min(span);
+        }
         self.push_nodes = match (len + 1).cmp(&TREE_MIN) {
             std::cmp::Ordering::Less => 0,
             std::cmp::Ordering::Equal => self.tree.build(&self.ys),
@@ -172,6 +191,7 @@ impl Series {
         self.xs.clear();
         self.ys.clear();
         self.tree.clear();
+        self.min_column_span = f64::INFINITY;
         self.stamp = next_stamp();
     }
 
@@ -242,17 +262,24 @@ impl Series {
         }
     }
 
-    /// The points to send a plot drawn with `map`, thinned for it into
-    /// `window` when they are not already there: the same call twice, a
-    /// pan inside the window's margin, or a resize of a series sent whole
-    /// writes nothing and keeps the revision. Hand the result to kui-core's
+    /// The points to send a plot drawn with `map` and `draw`, thinned for
+    /// it into `window` when they are not already there: the same call
+    /// twice, a pan inside the window's margin, or a resize of a series
+    /// sent whole that still fits the plot's width and column limit writes
+    /// nothing and keeps the revision. Hand the result to kui-core's
     /// `set_points` with the same plot row as `map`'s `set_plot`.
-    pub fn window<'w>(&self, window: &'w mut Window, map: &PlotMap) -> Points<'w> {
-        window.fill(self, map)
+    pub fn window<'w>(&self, window: &'w mut Window, map: &PlotMap, draw: DrawSpec) -> Points<'w> {
+        window.fill(self, map, draw)
     }
 
     pub(crate) const fn stamp(&self) -> u64 {
         self.stamp
+    }
+
+    /// The narrowest x extent of [`COLUMN_SEGMENTS`] consecutive points,
+    /// or infinity while the series holds fewer.
+    pub(crate) const fn min_column_span(&self) -> f64 {
+        self.min_column_span
     }
 
     /// The indices of the lowest and highest values in `lo..hi`, the

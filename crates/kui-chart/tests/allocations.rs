@@ -12,7 +12,7 @@ use std::sync::Arc;
 use kui_chart::ab::{ChartLoad, DRAG, Shape, TicksMoney};
 use kui_chart::labels::{self, Unit};
 use kui_chart::locale::{CivilDate, Currency, Fixed, Locale, Weekday};
-use kui_chart::series::{Base, Window};
+use kui_chart::series::{Base, DrawSpec, Window};
 use kui_chart::ticks::{LevelWidths, dates, nice, target_for};
 use kui_chart::{CatLabel, Cats, Month, Series, Slices};
 use kui_core::phase::{MEASURE, PAINT};
@@ -391,6 +391,10 @@ fn series_pushes_and_window_writes_allocate_nothing() {
     let mut window = Window::for_series(&series, 2_000.0);
     let mut smooth = Window::for_series(&sparse, 2_000.0).smooth(true);
     let rect = [0.0, 0.0, 2_000.0, 400.0];
+    let draw = DrawSpec {
+        scale: 1.0,
+        stroke_pt: 2.0,
+    };
     let writes = allocs(|| {
         for (from, to) in [
             (10_000.0, 100_000.0),
@@ -399,12 +403,12 @@ fn series_pushes_and_window_writes_allocate_nothing() {
             (60_000.0, 61_000.0),  // a zoom
         ] {
             let map = base.follow(rect, from..to, 0.0..1_009.0);
-            std::hint::black_box(series.window(&mut window, &map));
+            std::hint::black_box(series.window(&mut window, &map, draw));
             std::hint::black_box(series.y_range(from..to));
         }
         series.push(at(200_000), 1.0).unwrap();
         let map = base.follow(rect, 0.0..3_000.0, 0.0..100.0);
-        std::hint::black_box(sparse.window(&mut smooth, &map));
+        std::hint::black_box(sparse.window(&mut smooth, &map, draw));
     });
     assert_eq!(writes, 0, "window writes within the room reserved");
     assert!(window.stats().writes >= 3 && smooth.stats().smoothed);

@@ -3,7 +3,14 @@
 
 use std::ops::RangeInclusive;
 
-use kui_chart::series::{BASE_REACH_PX, Base, POINTS_PER_PX, PlotMap, Refused, Series, Window};
+use kui_chart::series::{
+    BASE_REACH_PX, Base, COLUMN_SEGMENTS, DrawSpec, POINTS_PER_PX, PlotMap, Refused, Series, Window,
+};
+
+const DRAW_1X: DrawSpec = DrawSpec {
+    scale: 1.0,
+    stroke_pt: 2.0,
+};
 
 /// A seeded generator (splitmix64).
 struct Rng(u64);
@@ -71,9 +78,9 @@ fn bursty(rng: &mut Rng) -> Series {
     }))
 }
 
-/// 60,000 points, five at each x, on 20 values, so ties are everywhere.
+/// 70,000 points, five at each x, on 20 values, so ties are everywhere.
 fn same_x(rng: &mut Rng) -> Series {
-    series((0..60_000).map(|i| (f(i / 5) * 10.0, f(rng.below(20)))))
+    series((0..70_000).map(|i| (f(i / 5) * 10.0, f(rng.below(20)))))
 }
 
 /// 100,000 points, a twentieth missing alone and runs of 40 missing.
@@ -104,17 +111,26 @@ fn middle(base: &mut Base, s: &Series, px: f32) -> PlotMap {
 
 /// What thinning must keep, worked out plainly: the points with x in the
 /// view and a quarter more each side, grouped by a scan into buckets a
-/// power of two wide (half a px to 1 px) from x = 0; each bucket's
-/// lowest and highest (the earlier on a tie) or all of a bucket of one or
-/// two; the point beyond each side; the newest. Values only, less the base.
-fn reference(s: &Series, map: &PlotMap) -> Vec<[f32; 2]> {
+/// power of two wide (at most 1/16 device px, widened if needed for the
+/// column limit) from x = 0; each bucket's lowest and highest (the earlier
+/// on a tie) or all of a bucket of one or two; the point beyond each side;
+/// the newest. Values only, less the base.
+fn reference(s: &Series, map: &PlotMap, draw: DrawSpec) -> Vec<[f32; 2]> {
     let (xs, ys) = (s.xs(), s.ys());
+    let scale = f64::from(draw.scale);
+    let stroke_dev = f64::from(draw.stroke_pt) * scale;
     let span = map.x.end - map.x.start;
-    let per_px = span / f64::from(map.rect[2] - map.rect[0]);
-    let w = (-60..60)
+    let per_px = span / (f64::from(map.rect[2] - map.rect[0]) * scale);
+    let quality = (-60..60)
         .map(|k| 2.0_f64.powi(k))
-        .rfind(|&w| w <= per_px)
+        .rfind(|&w| w <= per_px / 16.0)
         .unwrap();
+    let min_w = per_px * (stroke_dev + 5.0) / f64::from((COLUMN_SEGMENTS - 8) / 2);
+    let cap = (-60..60)
+        .map(|k| 2.0_f64.powi(k))
+        .find(|&w| w >= min_w)
+        .unwrap();
+    let w = quality.max(cap);
     let (c0, c1) = (map.x.start - span / 4.0, map.x.end + span / 4.0);
     let inside: Vec<usize> = (0..xs.len())
         .filter(|&i| xs[i] >= c0 && xs[i] <= c1)
@@ -179,13 +195,13 @@ fn buckets_keep_every_extreme_in_time_order() {
         let mut base = Base::new();
         let mut window = Window::for_series(s, 2_000.0);
         let map = middle(&mut base, s, 2_000.0);
-        let view = s.window(&mut window, &map);
+        let view = s.window(&mut window, &map, DRAW_1X);
         let (points, revision) = (view.points.to_vec(), view.revision);
         let stats = window.stats();
         assert!(!stats.whole, "{name}: thinned");
         assert_eq!(
             values(&points),
-            reference(s, &map),
+            reference(s, &map, DRAW_1X),
             "{name}: the buckets' extremes"
         );
         assert!(
@@ -203,7 +219,7 @@ fn buckets_keep_every_extreme_in_time_order() {
             map.y.clone(),
         );
         assert_eq!(panned.base, map.base);
-        let again = s.window(&mut window, &panned);
+        let again = s.window(&mut window, &panned, DRAW_1X);
         assert_eq!(
             again.revision, revision,
             "{name}: a pan inside the margin keeps the points"
@@ -213,7 +229,7 @@ fn buckets_keep_every_extreme_in_time_order() {
         // Thinned afresh at the panned view, the buckets both covers hold
         // whole are the same.
         let mut fresh = Window::for_series(s, 2_000.0);
-        let moved = values(s.window(&mut fresh, &panned).points);
+        let moved = values(s.window(&mut fresh, &panned, DRAW_1X).points);
         let per_px = span / 2_000.0;
         let (lo, hi) = (
             narrow(panned.x.start - span / 4.0 + 2.0 * per_px - f64::from(map.base[0])),
@@ -237,18 +253,20 @@ fn buckets_keep_every_extreme_in_time_order() {
             0.0..100.0,
         );
         let mut live = Window::for_series(s, 2_000.0);
-        let shown = values(s.window(&mut live, &tail).points);
-        assert_eq!(shown, reference(s, &tail), "{name}: at the end");
+        let shown = values(s.window(&mut live, &tail, DRAW_1X).points);
+        assert_eq!(shown, reference(s, &tail, DRAW_1X), "{name}: at the end");
     }
 
     // The newest point ends the line though its bucket's extremes are
-    // older: the last bucket holds 0, 2, 1, 0, and the earlier 0 wins.
-    let s = series((0..10_000).map(|i| (f(i), [0.0, 2.0, 1.0][i % 3])));
-    let map = Base::new().follow([0.0, 0.0, 2_000.0, 400.0], 0.0..9_999.0, 0.0..2.0);
-    let mut window = Window::for_series(&s, 2_000.0);
-    let points = s.window(&mut window, &map).points.to_vec();
-    assert_eq!(points.last(), Some(&[9_999.0, 0.0]));
-    assert_eq!(values(&points), reference(&s, &map));
+    // older: the last bucket (99_996..100_000, width 4) holds 0, 2, 1, 0,
+    // and the earlier 0 wins.
+    let s = series((0..100_000).map(|i| (f(i), [0.0, 2.0, 1.0][i % 3])));
+    let map = Base::new().follow([0.0, 0.0, 1_000.0, 400.0], 0.0..99_999.0, 0.0..2.0);
+    let mut window = Window::for_series(&s, 1_000.0);
+    let points = s.window(&mut window, &map, DRAW_1X).points.to_vec();
+    assert!(!window.stats().whole);
+    assert_eq!(points.last(), Some(&[99_999.0, 0.0]));
+    assert_eq!(values(&points), reference(&s, &map, DRAW_1X));
 }
 
 /// Test 25, gaps: one marker a gap, at its middle, none at the ends, none
@@ -260,7 +278,7 @@ fn a_gap_is_one_marker_at_its_middle() {
     let s = series(ys.iter().enumerate().map(|(i, &y)| (f(i), y)));
     let map = Base::new().follow([0.0, 0.0, 100.0, 100.0], 0.0..9.0, 0.0..10.0);
     let mut window = Window::for_series(&s, 100.0);
-    let view = s.window(&mut window, &map);
+    let view = s.window(&mut window, &map, DRAW_1X);
     let shown: Vec<[f32; 2]> = view.points.to_vec();
     assert_eq!(shown.len(), 7);
     assert_eq!(
@@ -274,15 +292,16 @@ fn a_gap_is_one_marker_at_its_middle() {
         .collect();
     assert_eq!(gaps, [2.5, 6.0]);
 
-    // Dense: buckets of 8; one value missing inside a bucket, and 100 in a
+    // Dense: buckets of 8 (100,000 pts / 500 px = 200 pts/px -> 200/16 = 12.5
+    // -> bucket width 8); one value missing inside a bucket, and 100 in a
     // row, which empty whole buckets.
-    let s = series((0..10_000).map(|i| {
-        let missing = i == 4_005 || (6_000..6_100).contains(&i);
+    let s = series((0..100_000).map(|i| {
+        let missing = i == 40_005 || (60_000..60_100).contains(&i);
         (f(i), if missing { nan } else { f(i % 97) })
     }));
-    let map = Base::new().follow([0.0, 0.0, 1_000.0, 100.0], 0.0..10_000.0, 0.0..100.0);
-    let mut window = Window::for_series(&s, 1_000.0);
-    let points = s.window(&mut window, &map).points.to_vec();
+    let map = Base::new().follow([0.0, 0.0, 500.0, 100.0], 0.0..100_000.0, 0.0..100.0);
+    let mut window = Window::for_series(&s, 500.0);
+    let points = s.window(&mut window, &map, DRAW_1X).points.to_vec();
     assert!(!window.stats().whole);
     let at: Vec<usize> = (0..points.len())
         .filter(|&i| points[i][1].is_nan())
@@ -293,7 +312,7 @@ fn a_gap_is_one_marker_at_its_middle() {
         "one marker for the run, none for the lone value"
     );
     let [before, gap, after] = [points[at[0] - 1], points[at[0]], points[at[0] + 1]];
-    assert!(before[0] < 6_000.0 && after[0] >= 6_100.0);
+    assert!(before[0] < 60_000.0 && after[0] >= 60_100.0);
     assert_eq!(gap[0], (before[0] + after[0]) / 2.0);
 }
 
@@ -346,7 +365,7 @@ fn exact(map: &PlotMap, x: f64, y: f64) -> [f64; 2] {
 /// points in the view and where they belong.
 fn worst(s: &Series, map: &PlotMap) -> f64 {
     let mut window = Window::for_series(s, 800.0);
-    let points = s.window(&mut window, map).points.to_vec();
+    let points = s.window(&mut window, map, DRAW_1X).points.to_vec();
     assert_eq!(points.len(), s.len(), "sent whole");
     let mut worst = 0.0_f64;
     let mut seen = 0;
@@ -413,43 +432,48 @@ fn values_near_a_million_land_within_a_hundredth_of_a_px() {
 #[test]
 fn a_window_writes_again_only_when_its_map_or_data_moves() {
     let mut rng = Rng(7);
-    let points: Vec<(f64, f64)> = (0..20_000).map(|i| (f(i), rng.unit())).collect();
+    let points: Vec<(f64, f64)> = (0..40_000).map(|i| (f(i), rng.unit())).collect();
     let mut s = series(points.iter().copied());
     let mut base = Base::new();
     let rect = [0.0, 0.0, 1_000.0, 100.0];
     let mut window = Window::for_series(&s, 1_000.0);
     let mut write = |s: &Series, map: &PlotMap| {
-        let view = s.window(&mut window, map);
+        let view = s.window(&mut window, map, DRAW_1X);
         assert_eq!(view.base, map.base);
-        (view.revision, window.stats().writes)
+        (view.revision, window.stats().writes, window.stats().whole)
     };
-    let first = base.follow(rect, 5_000.0..10_000.0, 0.0..1.0);
-    let (r1, _) = write(&s, &first);
-    let inside = base.follow(rect, 5_500.0..10_500.0, 0.0..1.0);
-    assert_eq!(write(&s, &inside), (r1, 1), "a pan inside the margin");
-    let past = base.follow(rect, 8_000.0..13_000.0, 0.0..1.0);
+    let first = base.follow(rect, 10_000.0..20_000.0, 0.0..1.0);
+    let (r1, _, whole) = write(&s, &first);
+    assert!(!whole);
+    let inside = base.follow(rect, 11_000.0..21_000.0, 0.0..1.0);
+    assert_eq!(
+        write(&s, &inside),
+        (r1, 1, false),
+        "a pan inside the margin"
+    );
+    let past = base.follow(rect, 16_000.0..26_000.0, 0.0..1.0);
     assert_eq!(write(&s, &past).1, 2, "a pan past the margin");
-    let zoom = base.follow(rect, 8_000.0..9_000.0, 0.0..1.0);
+    let zoom = base.follow(rect, 16_000.0..18_000.0, 0.0..1.0);
     assert_eq!(write(&s, &zoom).1, 3, "a zoom to another bucket width");
     let moved = PlotMap {
         base: [zoom.base[0] + 512.0, zoom.base[1]],
         ..zoom.clone()
     };
-    let (r4, w4) = write(&s, &moved);
+    let (r4, w4, _) = write(&s, &moved);
     assert_eq!(w4, 4, "a new base");
-    assert_eq!(write(&s, &moved), (r4, 4), "the same map again");
+    assert_eq!(write(&s, &moved), (r4, 4, false), "the same map again");
 
     s.clear();
     for &(x, y) in &points {
         s.push(x, y).unwrap();
     }
-    let (r5, w5) = write(&s, &moved);
+    let (r5, w5, _) = write(&s, &moved);
     assert_eq!(w5, 5, "new data");
     assert_ne!(r5, r4);
     let mut fresh = Window::for_series(&s, 1_000.0);
     assert_eq!(
-        s.window(&mut fresh, &moved).points,
-        s.window(&mut window, &moved).points,
+        s.window(&mut fresh, &moved, DRAW_1X).points,
+        s.window(&mut window, &moved, DRAW_1X).points,
         "refilled, the same points as a fresh window"
     );
 }
@@ -465,7 +489,7 @@ fn a_smooth_window_keeps_its_points_through_a_resize() {
     let mut window = Window::for_series(&dense, 1_000.0).smooth(true);
     for width in [800.0, 300.0, 1_000.0, 120.0, 513.0] {
         let map = base.follow([0.0, 0.0, width, 100.0], 0.0..2_999.0, 0.0..1.0);
-        dense.window(&mut window, &map);
+        dense.window(&mut window, &map, DRAW_1X);
     }
     let stats = window.stats();
     assert!(stats.whole && !stats.smoothed);
@@ -477,7 +501,7 @@ fn a_smooth_window_keeps_its_points_through_a_resize() {
     // 99 units: 10.1, 9.1 and 4.0 px a unit (powers 16, 16, 8).
     for width in [1_000.0, 900.0, 400.0] {
         let map = base.follow([0.0, 0.0, width, 100.0], 0.0..99.0, 0.0..1.0);
-        sparse.window(&mut window, &map);
+        sparse.window(&mut window, &map, DRAW_1X);
     }
     let stats = window.stats();
     assert!(stats.whole && stats.smoothed);
@@ -527,7 +551,7 @@ fn the_smooth_line_never_leaves_its_two_points_range() {
     let all = s.x_range().unwrap();
     let map = Base::new().follow([0.0, 0.0, 2_000.0, 400.0], all.clone(), 0.0..100.0);
     let mut window = Window::for_series(&s, 2_000.0).smooth(true);
-    let out = s.window(&mut window, &map).points.to_vec();
+    let out = s.window(&mut window, &map, DRAW_1X).points.to_vec();
     assert!(window.stats().smoothed);
     let [bx, by] = map.base.map(f64::from);
     let given: Vec<[f32; 2]> = s
@@ -573,44 +597,47 @@ fn a_dense_line_is_not_smoothed() {
     let s = series((0..3_000).map(|i| (f(i), rng.unit())));
     let map = Base::new().follow([0.0, 0.0, 2_000.0, 400.0], 0.0..3_000.0, 0.0..1.0);
     let mut window = Window::for_series(&s, 2_000.0).smooth(true);
-    assert_eq!(s.window(&mut window, &map).points.len(), 3_000);
+    assert_eq!(s.window(&mut window, &map, DRAW_1X).points.len(), 3_000);
     assert!(!window.stats().smoothed);
 }
 
-/// The whole-series rule (O2): at most 4 points a px of the widest the
-/// plot draws goes out whole, once; a resize, a pan or a zoom then writes
-/// nothing. One point more is thinned.
+/// The whole-series rule keys on the plot's own device width and column
+/// limit: a series within 32 points a device px of the plot's width goes
+/// whole once and keeps its revision across resizes while it still fits;
+/// shrinking the plot past that density thins it.
 #[test]
-fn a_series_within_four_points_a_px_goes_whole_and_a_resize_writes_nothing() {
+fn a_series_within_its_plots_density_goes_whole_and_a_resize_writes_nothing() {
     let mut rng = Rng(2);
-    let mut s = series((0..4_000).map(|i| (f(i), rng.unit())));
+    let s = series((0..4_000).map(|i| (f(i), rng.unit())));
     let mut base = Base::new();
-    let mut window = Window::for_series(&s, 1_000.0);
+    let mut window = Window::for_series(&s, 2_000.0);
     let map = base.follow([0.0, 0.0, 800.0, 300.0], 1_000.0..2_000.0, 0.0..1.0);
-    let first = s.window(&mut window, &map);
+    let first = s.window(&mut window, &map, DRAW_1X);
     assert_eq!(first.points.len(), 4_000);
     let revision = first.revision;
     assert!(window.stats().whole);
     for (width, x) in [
         (600.0, 1_000.0..2_000.0),
         (1_000.0, 0.0..4_000.0),
-        (40.0, 3_000.0..3_010.0),
+        (150.0, 3_000.0..3_010.0),
     ] {
         let resized = base.follow([0.0, 0.0, width, 300.0], x, 0.0..1.0);
-        assert_eq!(s.window(&mut window, &resized).revision, revision);
+        assert_eq!(s.window(&mut window, &resized, DRAW_1X).revision, revision);
     }
     assert_eq!(window.stats().writes, 1);
     assert_eq!(window.stats().kept, 3);
 
-    s.push(4_000.0, 0.5).unwrap();
-    s.window(&mut window, &map);
-    assert!(!window.stats().whole, "4,001 points thin");
+    // Narrower than 4,000 / 32 = 125 device px: keys on the plot's own width
+    // (not max_px = 2,000) and thins.
+    let narrow_plot = base.follow([0.0, 0.0, 100.0, 300.0], 0.0..4_000.0, 0.0..1.0);
+    s.window(&mut window, &narrow_plot, DRAW_1X);
+    assert!(!window.stats().whole, "100 px plot thins 4,000 points");
 }
 
 /// The count bars of `chart/window_1m`, `chart/window_bursty` and
-/// `chart/append_1m`: about 30 reads a bucket on even data (at most 40),
-/// at most 4 points a px of bursty data, and an append writing at most 5
-/// tree nodes.
+/// `chart/append_1m`: at most 40 reads a bucket on even data, at most
+/// [`POINTS_PER_PX`] points a device px of bursty data, and an append
+/// writing at most 5 tree nodes.
 #[test]
 fn the_chart_rows_count_bars_hold() {
     let mut rng = Rng(9);
@@ -620,13 +647,16 @@ fn the_chart_rows_count_bars_hold() {
     }
     let all = s.x_range().unwrap();
     let span = all.end - all.start;
+    // 200 px wide over 2/3 of 1,000,000 points -> ~187 points per 1/16 px
+    // bucket: the 16-ary tree answers in ~28 reads a bucket (<= 40), whereas
+    // a plain scan reads ~187.
     let map = Base::new().follow(
-        [0.0, 0.0, 2_000.0, 400.0],
+        [0.0, 0.0, 200.0, 400.0],
         all.start + span / 6.0..all.end - span / 6.0,
         0.0..1.0,
     );
-    let mut window = Window::for_series(&s, 2_000.0);
-    s.window(&mut window, &map);
+    let mut window = Window::for_series(&s, 200.0);
+    s.window(&mut window, &map, DRAW_1X);
     let stats = window.stats();
     assert!(stats.buckets > 4_000);
     let per_bucket =
@@ -641,7 +671,7 @@ fn the_chart_rows_count_bars_hold() {
     let x = b.x_range().unwrap();
     let map = Base::new().follow([0.0, 0.0, 2_000.0, 400.0], x, 0.0..1.0);
     let mut window = Window::for_series(&b, 2_000.0);
-    let sent = f(b.window(&mut window, &map).points.len());
+    let sent = f(b.window(&mut window, &map, DRAW_1X).points.len());
     assert!(
         sent <= POINTS_PER_PX * 2_000.0,
         "{sent} points for 2,000 px"
@@ -666,4 +696,518 @@ fn a_push_refuses_backwards_and_infinite_points() {
     s.clear();
     assert!(s.is_empty());
     assert_eq!(s.y_range(0.0..10.0), None);
+}
+
+/// Deterministic random walk with day-to-day noise and occasional spikes
+/// (matching the thinning experiment's generator), y in `0..=100`, x = index.
+fn noisy_series(n: usize, seed: u64) -> Series {
+    let mut state = seed;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        f64::from((state >> 40) as u32) / f64::from(1u32 << 24)
+    };
+    let mut level = 50.0_f64;
+    let mut s = Series::with_capacity(n);
+    for i in 0..n {
+        level = (level + (next() - 0.5) * 2.0).clamp(15.0, 85.0);
+        let mut y = level + (next() - 0.5) * 12.0;
+        if next() < 0.0015 {
+            y += if next() < 0.5 { -30.0 } else { 30.0 };
+        }
+        s.push(f(i), y.clamp(0.0, 100.0)).unwrap();
+    }
+    s
+}
+
+/// The narrowest x extent of `k` consecutive points (matching kui-core's
+/// column-density check), or infinity with fewer than `k` points.
+fn narrowest_span(points: &[[f32; 2]], k: usize) -> f64 {
+    points
+        .windows(k)
+        .map(|run| f64::from(run[k - 1][0]) - f64::from(run[0][0]))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Maximum segments whose horizontal footprint enters any device pixel
+/// column's reach (`stroke_dev + 4` device px).
+fn max_column_segments(points: &[[f32; 2]], map: &PlotMap, draw: DrawSpec) -> usize {
+    let a = map.affine().unwrap();
+    let scale = f64::from(draw.scale);
+    let ax = f64::from(a[0][0]) * scale;
+    let bx = f64::from(a[2][0]) * scale;
+    let width_dev = (f64::from(map.rect[2] - map.rect[0]) * scale).ceil() as usize;
+    let half_reach = (f64::from(draw.stroke_pt) * scale + 4.0) * 0.5;
+    let mut segs: Vec<[f64; 2]> = Vec::new();
+    for pair in points.windows(2) {
+        if pair[0][1].is_nan() || pair[1][1].is_nan() {
+            continue;
+        }
+        let x0 = ax * f64::from(pair[0][0]) + bx;
+        let x1 = ax * f64::from(pair[1][0]) + bx;
+        segs.push([x0.min(x1), x0.max(x1)]);
+    }
+    let mut left = 0;
+    let mut worst = 0;
+    for px in 0..width_dev {
+        let centre = px as f64 + 0.5;
+        let lo = centre - half_reach;
+        let hi = centre + half_reach;
+        while left < segs.len() && segs[left][1] < lo {
+            left += 1;
+        }
+        let mut count = 0;
+        let mut i = left;
+        while i < segs.len() && segs[i][0] <= hi {
+            if segs[i][1] >= lo {
+                count += 1;
+            }
+            i += 1;
+        }
+        worst = worst.max(count);
+    }
+    worst
+}
+
+/// Self-contained 64-subcolumn analytical series-rule rasterizer (exact
+/// round-ended stroke union in linear light over white, sRGB8 encoded,
+/// verified byte-for-byte identical to `kui-oracle`).
+fn rasterize_line(
+    width: u32,
+    height: u32,
+    affine: [[f32; 2]; 3],
+    points: &[[f32; 2]],
+    stroke_dev: f32,
+) -> Vec<u8> {
+    const SUBCOLUMNS: usize = 64;
+    let [[ax, _], [_, ay], [bx, by]] = affine.map(|c| c.map(f64::from));
+    let mut runs: Vec<(Vec<[f64; 2]>, f64, f64)> = Vec::new();
+    let mut cur: Vec<[f64; 2]> = Vec::new();
+    let mut from = f64::NEG_INFINITY;
+    for &[x, y] in points {
+        let px = ax * f64::from(x) + bx;
+        if y.is_nan() {
+            if !cur.is_empty() {
+                runs.push((std::mem::take(&mut cur), from, px));
+            }
+            from = px;
+        } else {
+            cur.push([px, ay * f64::from(y) + by]);
+        }
+    }
+    if !cur.is_empty() {
+        runs.push((cur, from, f64::INFINITY));
+    }
+
+    let half = f64::from(stroke_dev) * 0.5;
+    let fg = [30u8, 90, 200].map(kui_types::srgb8_to_linear);
+    let cols = width as usize;
+    let rows = height as usize;
+    let mut out = vec![255u8; cols * rows * 4];
+    let mut line_sum = vec![0.0_f64; rows];
+    let mut spans: Vec<[f64; 2]> = Vec::new();
+    let mut cursors = vec![0usize; runs.len()];
+
+    for px in 0..cols {
+        line_sum.fill(0.0);
+        for col in 0..SUBCOLUMNS {
+            let sample_x = px as f64 + (col as f64 + 0.5) / SUBCOLUMNS as f64;
+            let Some((r_idx, (pts, _, _))) = runs
+                .iter()
+                .enumerate()
+                .find(|(_, (_, r_from, r_to))| sample_x >= *r_from && sample_x < *r_to)
+            else {
+                continue;
+            };
+            spans.clear();
+            if pts.len() == 1 {
+                spans.extend(stroke_span(pts[0], pts[0], half, sample_x));
+            } else {
+                let cursor = &mut cursors[r_idx];
+                while *cursor + 1 < pts.len() && pts[*cursor + 1][0] < sample_x - half {
+                    *cursor += 1;
+                }
+                let mut seg = *cursor;
+                while seg + 1 < pts.len() && pts[seg][0] <= sample_x + half {
+                    if sample_x >= pts[seg][0] - half && sample_x <= pts[seg + 1][0] + half {
+                        spans.extend(stroke_span(pts[seg], pts[seg + 1], half, sample_x));
+                    }
+                    seg += 1;
+                }
+            }
+            if !spans.is_empty() {
+                spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                let y_lo = spans[0][0];
+                let y_hi = spans.iter().map(|s| s[1]).fold(f64::NEG_INFINITY, f64::max);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped to image rows"
+                )]
+                let r_lo = (y_lo.floor().clamp(0.0, rows as f64)) as usize;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped to image rows"
+                )]
+                let r_hi = (y_hi.ceil().clamp(0.0, rows as f64)) as usize;
+                for (row, sum) in line_sum[r_lo..r_hi].iter_mut().enumerate() {
+                    *sum += union_in_sorted(&spans, (r_lo + row) as f64);
+                }
+            }
+        }
+        for (row, &sum) in line_sum.iter().enumerate() {
+            #[expect(clippy::cast_possible_truncation, reason = "coverage is f32")]
+            let cov = (sum / SUBCOLUMNS as f64) as f32;
+            if cov <= 0.0 {
+                continue;
+            }
+            let keep = 1.0 - cov.clamp(0.0, 1.0);
+            let idx = (row * cols + px) * 4;
+            out[idx] = srgb_encode(fg[0] * cov + keep);
+            out[idx + 1] = srgb_encode(fg[1] * cov + keep);
+            out[idx + 2] = srgb_encode(fg[2] * cov + keep);
+            out[idx + 3] = unorm(cov + keep);
+        }
+    }
+    out
+}
+
+fn stroke_span(start: [f64; 2], end: [f64; 2], half: f64, sample_x: f64) -> Option<[f64; 2]> {
+    let mut span: Option<[f64; 2]> = None;
+    let mut take = |y: f64| {
+        span = Some(match span {
+            Some([lo, hi]) => [lo.min(y), hi.max(y)],
+            None => [y, y],
+        });
+    };
+    for center in [start, end] {
+        let dist = sample_x - center[0];
+        if dist.abs() <= half {
+            let rad = (half * half - dist * dist).max(0.0).sqrt();
+            take(center[1] - rad);
+            take(center[1] + rad);
+        }
+    }
+    let (dx, dy) = (end[0] - start[0], end[1] - start[1]);
+    let len = dx.hypot(dy);
+    if len > 0.0 {
+        let normal = [-dy / len * half, dx / len * half];
+        for side in [1.0, -1.0] {
+            let (edge0, edge1) = (
+                [start[0] + side * normal[0], start[1] + side * normal[1]],
+                [end[0] + side * normal[0], end[1] + side * normal[1]],
+            );
+            let (lo, hi) = (edge0[0].min(edge1[0]), edge0[0].max(edge1[0]));
+            if edge1[0] != edge0[0] && sample_x >= lo && sample_x <= hi {
+                take(
+                    edge0[1]
+                        + (sample_x - edge0[0]) / (edge1[0] - edge0[0]) * (edge1[1] - edge0[1]),
+                );
+            }
+        }
+    }
+    span
+}
+
+fn union_in_sorted(spans: &[[f64; 2]], r: f64) -> f64 {
+    let (mut total, mut reach) = (0.0, f64::NEG_INFINITY);
+    for &[lo, hi] in spans {
+        let lo = lo.max(reach).max(r);
+        let hi = hi.min(r + 1.0);
+        if hi > lo {
+            total += hi - lo;
+        }
+        reach = reach.max(hi);
+    }
+    total
+}
+
+fn srgb_encode(value: f32) -> u8 {
+    let value = value.clamp(0.0, 1.0);
+    let encoded = if value <= 0.003_130_8 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    };
+    unorm(encoded)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to 0..=255"
+)]
+fn unorm(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Compare two RGBA images: worst channel delta and mean delta over inked pixels.
+fn image_diff(a: &[u8], b: &[u8]) -> (u8, f64) {
+    let (mut max, mut sum, mut inked) = (0u8, 0u64, 0usize);
+    for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+        let d = pa
+            .iter()
+            .zip(pb)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0);
+        max = max.max(d);
+        if pa.iter().take(3).any(|&c| c != 255) || pb.iter().take(3).any(|&c| c != 255) {
+            inked += 1;
+            sum += u64::from(d);
+        }
+    }
+    (max, sum as f64 / inked.max(1) as f64)
+}
+
+fn device_affine(map: &PlotMap, scale: f32) -> [[f32; 2]; 3] {
+    let a = map.affine().unwrap();
+    [
+        [a[0][0] * scale, 0.0],
+        [0.0, a[1][1] * scale],
+        [a[2][0] * scale, a[2][1] * scale],
+    ]
+}
+
+fn unthinned_points(s: &Series, map: &PlotMap) -> Vec<[f32; 2]> {
+    let [bx, by] = map.base.map(f64::from);
+    s.xs()
+        .iter()
+        .zip(s.ys())
+        .map(|(&x, &y)| [narrow(x - bx), narrow(y - by)])
+        .collect()
+}
+
+/// Thinning holds every pixel column inside the shader's segment limit and
+/// preserves the series' min and max across:
+/// - 3,650 points on a 300 pt plot at 6 pt stroke (`<= 160` segs/col at 1x & 2x);
+/// - a bursty 8,000-point series fitting the plot's width rule where only the
+///   column-span guard forces thinning (`<= COLUMN_SEGMENTS`);
+/// - a 100,000-point series under a 120 pt stroke where `cap_bucket` widens
+///   past 1/16 px (`<= COLUMN_SEGMENTS`).
+#[test]
+fn thinning_holds_the_column_limit_and_keeps_extremes() {
+    // 1. 3,650 points, 300 pt wide, 6 pt stroke at 1x and 2x: <= 160 segs/col,
+    //    global min and max kept.
+    let daily = noisy_series(3_650, 7);
+    let y_ext = daily.y_range(0.0..3_650.0).unwrap();
+    for scale in [1.0_f32, 2.0] {
+        let draw = DrawSpec {
+            scale,
+            stroke_pt: 6.0,
+        };
+        let mut base = Base::new();
+        let map = base.follow([0.0, 0.0, 300.0, 120.0], 0.0..3_650.0, -10.0..110.0);
+        let mut window = Window::for_series(&daily, 2_000.0);
+        let view = daily.window(&mut window, &map, draw);
+        let segs = max_column_segments(view.points, &map, draw);
+        assert!(segs <= 160, "3650 @ {scale}x 6pt: {segs} > 160 segs/col");
+        let kx_dev = f64::from(map.affine().unwrap()[0][0]) * f64::from(scale);
+        let span160 = narrowest_span(view.points, 160) * kx_dev;
+        assert!(
+            span160 >= f64::from(6.0 * scale + 4.0),
+            "3650 @ {scale}x: 160-point span {span160:.3} px under reach"
+        );
+        let ys: Vec<f32> = view.points.iter().map(|p| p[1] + view.base[1]).collect();
+        let lo = ys.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!(lo, narrow(*y_ext.start()));
+        assert_eq!(hi, narrow(*y_ext.end()));
+    }
+
+    // 2. Bursty 8,000-point series (<= 32 * 300 = 9,600, so fits_own_width is
+    //    true): 5,000 points packed into x in 100..110 on a 300 pt plot. Only
+    //    the column-span guard forces thinning to keep <= COLUMN_SEGMENTS.
+    let mut burst = Series::with_capacity(8_000);
+    for i in 0..1_500 {
+        burst.push(f(i) * (100.0 / 1_500.0), 50.0).unwrap();
+    }
+    for i in 0..5_000 {
+        let y = if i == 1_234 {
+            1.0
+        } else if i == 3_456 {
+            99.0
+        } else {
+            50.0 + ((i % 7) as f64 - 3.0)
+        };
+        burst.push(100.0 + f(i) * (10.0 / 5_000.0), y).unwrap();
+    }
+    for i in 0..1_500 {
+        burst.push(110.0 + f(i) * (190.0 / 1_500.0), 50.0).unwrap();
+    }
+    let draw = DrawSpec {
+        scale: 1.0,
+        stroke_pt: 6.0,
+    };
+    let mut base = Base::new();
+    let map = base.follow([0.0, 0.0, 300.0, 120.0], 0.0..300.0, 0.0..100.0);
+    let mut window = Window::for_series(&burst, 2_000.0);
+    let view = burst.window(&mut window, &map, draw);
+    let points = view.points.to_vec();
+    let base_y = view.base[1];
+    assert!(
+        !window.stats().whole,
+        "bursty series breaching column span must thin"
+    );
+    let segs = max_column_segments(&points, &map, draw);
+    assert!(
+        segs <= COLUMN_SEGMENTS as usize,
+        "bursty: {segs} > {COLUMN_SEGMENTS}"
+    );
+    let kx_dev = f64::from(map.affine().unwrap()[0][0]);
+    let span = narrowest_span(&points, COLUMN_SEGMENTS as usize) * kx_dev;
+    assert!(
+        span >= 10.0,
+        "bursty: {COLUMN_SEGMENTS}-point span {span:.3} px under 10 px reach"
+    );
+    let lo = points
+        .iter()
+        .map(|p| p[1] + base_y)
+        .fold(f32::INFINITY, f32::min);
+    let hi = points
+        .iter()
+        .map(|p| p[1] + base_y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert_eq!((lo, hi), (1.0, 99.0), "bursty spikes survive");
+
+    // 3. Thick 120 pt stroke on 100,000 points: 1/16 px buckets alone would put
+    //    up to 64 * 124 = 7,936 segments in a column; cap_bucket widens the
+    //    buckets so every column stays inside COLUMN_SEGMENTS.
+    let dense = noisy_series(100_000, 19);
+    let dense_ext = dense.y_range(0.0..100_000.0).unwrap();
+    let thick = DrawSpec {
+        scale: 1.0,
+        stroke_pt: 120.0,
+    };
+    let mut base = Base::new();
+    let map = base.follow([0.0, 0.0, 300.0, 120.0], 0.0..100_000.0, 0.0..100.0);
+    let mut window = Window::for_series(&dense, 2_000.0);
+    let view = dense.window(&mut window, &map, thick);
+    let points = view.points.to_vec();
+    let base_y = view.base[1];
+    assert!(!window.stats().whole);
+    let segs = max_column_segments(&points, &map, thick);
+    assert!(
+        segs <= COLUMN_SEGMENTS as usize,
+        "thick stroke: {segs} > {COLUMN_SEGMENTS}"
+    );
+    let kx_dev = f64::from(map.affine().unwrap()[0][0]);
+    let span = narrowest_span(&points, COLUMN_SEGMENTS as usize) * kx_dev;
+    assert!(
+        span >= 124.0,
+        "thick stroke: {COLUMN_SEGMENTS}-point span {span:.3} px under 124 px reach"
+    );
+    let lo = points
+        .iter()
+        .map(|p| p[1] + base_y)
+        .fold(f32::INFINITY, f32::min);
+    let hi = points
+        .iter()
+        .map(|p| p[1] + base_y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert_eq!(lo, narrow(*dense_ext.start()));
+    assert_eq!(hi, narrow(*dense_ext.end()));
+}
+
+/// Quality proof: a thinned series renders pixel-identical or within the
+/// renderer's `NOISE` tolerance (`max <= 48`, `mean_inked <= 5.0`) to the
+/// unthinned series under the 64-subcolumn series rule:
+/// - 3,650 points, 300 × 120 pt, 6 pt stroke at 1x and 2x (`<= 160` segs/col,
+///   exact `max == 0`);
+/// - 36,500 points, 300 × 120 pt, 0.5 / 1.0 / 6.0 pt strokes at 1x (thinned)
+///   and 2x (`<= COLUMN_SEGMENTS`);
+/// - 40,000 points, 300 × 120 pt, 0.5 / 1.0 / 6.0 pt strokes at 2x (genuinely
+///   thinned right at the 1/16 device px bucket edge, `<= COLUMN_SEGMENTS`).
+#[test]
+fn thinned_series_matches_unthinned_within_pixel_tolerance() {
+    // 1. 3,650 points / 300 pt / 6 pt at 1x and 2x: pixel-identical, <= 160 segs/col.
+    let daily = noisy_series(3_650, 7);
+    for scale in [1.0_f32, 2.0] {
+        let draw = DrawSpec {
+            scale,
+            stroke_pt: 6.0,
+        };
+        let mut base = Base::new();
+        let map = base.follow([0.0, 0.0, 300.0, 120.0], 0.0..3_650.0, -10.0..110.0);
+        let mut window = Window::for_series(&daily, 600.0);
+        let view = daily.window(&mut window, &map, draw);
+        assert!(max_column_segments(view.points, &map, draw) <= 160);
+        let w = (300.0 * scale) as u32;
+        let h = (120.0 * scale) as u32;
+        let aff = device_affine(&map, scale);
+        let raw = unthinned_points(&daily, &map);
+        let whole_img = rasterize_line(w, h, aff, &raw, 6.0 * scale);
+        let thin_img = rasterize_line(w, h, aff, view.points, 6.0 * scale);
+        let (max, mean) = image_diff(&whole_img, &thin_img);
+        assert_eq!(
+            (max, mean),
+            (0, 0.0),
+            "3650 @ {scale}x 6pt must be pixel-identical"
+        );
+    }
+
+    // 2. 36,500 points (1x genuinely thinned; 2x) and 40,000 points (2x
+    //    genuinely thinned right at the 1/16 device px edge) across 0.5, 1.0
+    //    and 6.0 pt strokes.
+    let cases = [
+        (36_500usize, 11u64, 1.0_f32, true),
+        (36_500, 11, 2.0, false),
+        (40_000, 13, 2.0, true),
+    ];
+    for (n, seed, scale, must_thin) in cases {
+        let s = noisy_series(n, seed);
+        let y_ext = s.y_range(0.0..f(n)).unwrap();
+        let mut base = Base::new();
+        let map = base.follow([0.0, 0.0, 300.0, 120.0], 0.0..f(n), -10.0..110.0);
+        let raw = unthinned_points(&s, &map);
+        let w = (300.0 * scale) as u32;
+        let h = (120.0 * scale) as u32;
+        let aff = device_affine(&map, scale);
+
+        for stroke_pt in [0.5_f32, 1.0, 6.0] {
+            let draw = DrawSpec { scale, stroke_pt };
+            let mut window = Window::for_series(&s, 2_000.0);
+            let view = s.window(&mut window, &map, draw);
+            let points = view.points.to_vec();
+            let base_y = view.base[1];
+            assert!(
+                !window.stats().whole,
+                "{n} @ {scale}x {stroke_pt}pt must enter thinning"
+            );
+            if must_thin {
+                assert!(
+                    points.len() < n,
+                    "{n} @ {scale}x {stroke_pt}pt must drop points ({} of {n})",
+                    points.len()
+                );
+            }
+            let segs = max_column_segments(&points, &map, draw);
+            assert!(
+                segs <= COLUMN_SEGMENTS as usize,
+                "{n} @ {scale}x {stroke_pt}pt: {segs} > {COLUMN_SEGMENTS}"
+            );
+            // Global min and max must survive thinning.
+            let lo = points
+                .iter()
+                .map(|p| p[1] + base_y)
+                .fold(f32::INFINITY, f32::min);
+            let hi = points
+                .iter()
+                .map(|p| p[1] + base_y)
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!(lo, narrow(*y_ext.start()), "{n} @ {scale}x: min preserved");
+            assert_eq!(hi, narrow(*y_ext.end()), "{n} @ {scale}x: max preserved");
+
+            let whole_img = rasterize_line(w, h, aff, &raw, stroke_pt * scale);
+            let thin_img = rasterize_line(w, h, aff, &points, stroke_pt * scale);
+            let (max, mean) = image_diff(&whole_img, &thin_img);
+            assert!(
+                max <= 48 && mean <= 5.0,
+                "{n} @ {scale}x {stroke_pt}pt (kept {}): max={max} (<=48), mean={mean:.3} (<=5.0)",
+                points.len()
+            );
+        }
+    }
 }

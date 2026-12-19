@@ -8,10 +8,26 @@ use super::smooth;
 use super::tree::NONE;
 use crate::data::warn_grew;
 
-/// The most points a px a thinned window sends: two a bucket, a bucket
-/// half a px wide at the least. A series of at most this many points a px
-/// of the widest the plot draws goes whole.
-pub const POINTS_PER_PX: f64 = 4.0;
+/// The series shader's per-column segment limit: no pixel column's reach
+/// (`stroke_dev + 4` device px) may receive more segments than this.
+pub const COLUMN_SEGMENTS: u32 = kui_records::SeriesDrawRec::COLUMN_SEGMENTS;
+
+/// Minimum buckets per device pixel when thinning: a power-of-two bucket
+/// width in data units sits in `(1/32, 1/16]` device px (unless widened for
+/// an unusually thick stroke to hold [`COLUMN_SEGMENTS`]).
+const BUCKETS_PER_PX: f64 = 16.0;
+
+/// The most points a device px a thinned window sends: two a bucket, a
+/// bucket `1/32` to `1/16` of a device px wide.
+pub const POINTS_PER_PX: f64 = 4.0 * BUCKETS_PER_PX;
+
+/// Whole-series density threshold in points per device pixel of the plot's
+/// own width (two points per `1/16` device px bucket).
+const WHOLE_PER_PX: f64 = 2.0 * BUCKETS_PER_PX;
+
+/// Reserve share for a smoothed line (flattened to at most one piece a px,
+/// with room to spare).
+const SMOOTH_RESERVE_PER_PX: f64 = 4.0;
 
 /// The margin each side of the view a thinned window holds, as a share of
 /// the view: a pan inside it writes no point.
@@ -26,6 +42,59 @@ const SMOOTH_SLACK: usize = 2 * smooth::MAX_PIECES as usize;
 
 /// Room past the per-px count: the ends, a partial bucket each side, a gap.
 const ROOM_SLACK: usize = 8;
+
+/// How a plot draws a series on screen: the display scale and the line
+/// width in points (`0.0` for a filled area with no line).
+///
+/// [`Series::window`] converts the plot's box to device pixels with
+/// `scale` so buckets stay at most `1/16` of a device pixel wide, and uses
+/// `stroke_pt * scale` so no pixel column ever exceeds [`COLUMN_SEGMENTS`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawSpec {
+    /// Device pixels per point (`1.0` at 1x, `2.0` at 2x). Non-positive or
+    /// non-finite values fall back to `1.0`.
+    pub scale: f32,
+    /// The line's width in points; `0.0` for a filled area with no line.
+    /// Negative or non-finite values fall back to `0.0`.
+    pub stroke_pt: f32,
+}
+
+impl DrawSpec {
+    /// A filled area with no line at display `scale`.
+    #[must_use]
+    pub const fn area(scale: f32) -> Self {
+        Self {
+            scale,
+            stroke_pt: 0.0,
+        }
+    }
+
+    /// Validated display scale (device px per point), falling back to `1.0`.
+    fn clean_scale(self) -> f64 {
+        let s = f64::from(self.scale);
+        if s.is_finite() && s > 0.0 { s } else { 1.0 }
+    }
+
+    /// Validated stroke width in device pixels (`0.0` for an area).
+    fn stroke_dev(self, scale: f64) -> f64 {
+        let w = f64::from(self.stroke_pt);
+        if w.is_finite() && w > 0.0 {
+            w * scale
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Minimum bucket width in device pixels so no column's reach
+/// (`stroke_dev + 4` px, plus 1 px rounding margin) can ever hold `cap`
+/// consecutive emitted points (two per bucket, two edge buckets, plus
+/// `before`/`after`/`newest`).
+fn min_bucket_dev_px(stroke_dev: f64, cap: u32) -> f64 {
+    let reach = stroke_dev + 5.0;
+    let slots = f64::from(cap.saturating_sub(8) / 2).max(1.0);
+    reach / slots
+}
 
 /// `v` as a count, saturating; NaN and negatives give 0.
 #[expect(
@@ -81,11 +150,16 @@ fn ceil_log2(v: f64) -> i32 {
     }
 }
 
-/// What a plot map asks of a window.
+/// What a plot map and draw spec ask of a window.
 struct Scale {
-    /// The bucket width's power of two: between half a px and 1 px.
+    /// Plot width in device pixels.
+    width_dev: f64,
+    /// Stroke width in device pixels (0 for an area with no line).
+    stroke_dev: f64,
+    /// The bucket width's power of two in data x: at most `1/16` device px
+    /// (in `(1/32, 1/16]`), widened if needed to stay under [`COLUMN_SEGMENTS`].
     bucket: i32,
-    /// The px a unit of x and of y.
+    /// Device pixels per unit of x and of y.
     px_per_unit: [f64; 2],
     /// Their powers of two at or above: a smooth line is cut for these, so
     /// a resize within a power of two keeps it.
@@ -94,19 +168,29 @@ struct Scale {
 
 impl Scale {
     /// `None` when the map draws nothing: an empty or broken box or range.
-    fn of(map: &PlotMap) -> Option<Self> {
+    fn of(map: &PlotMap, draw: DrawSpec) -> Option<Self> {
+        let scale = draw.clean_scale();
+        let stroke_dev = draw.stroke_dev(scale);
         let [x0, y0, x1, y1] = map.rect.map(f64::from);
-        let size = [x1 - x0, y1 - y0];
+        let size = [(x1 - x0) * scale, (y1 - y0) * scale];
         let span = [map.x.end - map.x.start, map.y.end - map.y.start];
         let units_per_px = span[0] / size[0];
         let px_per_unit = [size[0] / span[0], size[1] / span[1]];
         let ok = |v: f64| v.is_finite() && v > 0.0;
         let all = size.into_iter().chain(span).chain(px_per_unit).all(ok);
-        (all && ok(units_per_px)
+        if !(all
+            && ok(units_per_px)
             && map.x.start.is_finite()
             && map.base.iter().all(|b| b.is_finite()))
-        .then(|| Self {
-            bucket: floor_log2(units_per_px),
+        {
+            return None;
+        }
+        let quality_bucket = floor_log2(units_per_px / BUCKETS_PER_PX);
+        let cap_bucket = ceil_log2(units_per_px * min_bucket_dev_px(stroke_dev, COLUMN_SEGMENTS));
+        Some(Self {
+            width_dev: size[0],
+            stroke_dev,
+            bucket: quality_bucket.max(cap_bucket),
             px_per_unit,
             rounded: px_per_unit.map(ceil_log2),
         })
@@ -150,10 +234,12 @@ pub struct WindowStats {
 /// (one a series), reserved once for the widest the plot draws.
 ///
 /// [`Series::window`] fills it: thinned to the plot's view and a quarter
-/// more each side, or the whole series when it holds at most
-/// [`POINTS_PER_PX`] points a px of that width (a smooth window: and lies
-/// inside that cover). Points are `f32`, x and y less the plot's base; a
-/// gap is one point with a NaN y and x at the gap's middle.
+/// more each side (buckets at most `1/16` of a device px wide, widened for
+/// very thick strokes to stay under [`COLUMN_SEGMENTS`]), or the whole
+/// series when it fits the plot's own device width, room and column limit
+/// (a smooth window: and lies inside that cover). Points are `f32`, x and y
+/// less the plot's base; a gap is one point with a NaN y and x at the gap's
+/// middle.
 #[derive(Debug)]
 pub struct Window {
     points: Vec<[f32; 2]>,
@@ -169,10 +255,11 @@ pub struct Window {
 }
 
 impl Window {
-    /// A window for a plot at most `max_px` px wide (the display's width,
-    /// or a sparkline's own) of a series of up to `points` points. It
-    /// reserves `min(points, 6 × max_px)` points (the view and its margins
-    /// at 4 points a px), so a later write allocates nothing.
+    /// A window for a plot at most `max_px` device px wide (the display's
+    /// width, or a sparkline's own) of a series of up to `points` points. It
+    /// reserves `min(points, 96 × max_px + 8)` points (the view and its
+    /// margins at [`POINTS_PER_PX`] a device px), so a later write allocates
+    /// nothing.
     #[must_use]
     pub fn new(max_px: f32, points: usize) -> Self {
         let max_px = if max_px.is_finite() && max_px > 0.0 {
@@ -199,10 +286,10 @@ impl Window {
         Self::new(max_px, series.capacity().max(series.len()))
     }
 
-    /// Smooths the line, a monotone cubic flattened to within 0.1 px, when
-    /// it has at most half a point a px, and reserves the room for it.
-    /// Pieces are no narrower than half a px and at most 64 a segment,
-    /// past which a very sharp bend may stray further.
+    /// Smooths the line, a monotone cubic flattened to within 0.1 device px,
+    /// when it has at most half a point a device px, and reserves the room
+    /// for it. Pieces are no narrower than half a px and at most 64 a
+    /// segment, past which a very sharp bend may stray further.
     #[must_use]
     pub fn smooth(mut self, on: bool) -> Self {
         self.smooth = on;
@@ -210,7 +297,7 @@ impl Window {
             let sparse = self.points.capacity();
             self.raw.reserve(sparse);
             self.tangents.reserve(sparse);
-            let pieces = room(self.max_px, POINTS_PER_PX) + SMOOTH_SLACK;
+            let pieces = room(self.max_px, SMOOTH_RESERVE_PER_PX) + SMOOTH_SLACK;
             self.points
                 .reserve(pieces.saturating_sub(self.points.len()));
         }
@@ -239,8 +326,8 @@ impl Window {
         self.stats
     }
 
-    pub(crate) fn fill(&mut self, series: &Series, map: &PlotMap) -> Points<'_> {
-        let Some(scale) = Scale::of(map) else {
+    pub(crate) fn fill(&mut self, series: &Series, map: &PlotMap, draw: DrawSpec) -> Points<'_> {
+        let Some(scale) = Scale::of(map, draw) else {
             // Draws nothing: keep the points unless the base moved.
             if self.base == map.base {
                 self.stats.kept += 1;
@@ -256,7 +343,11 @@ impl Window {
         let span = end - start;
         let cover = [span.mul_add(-MARGIN, start), span.mul_add(MARGIN, end)];
         let extent = series.x_range();
-        let fits = series.len() <= count((POINTS_PER_PX * f64::from(self.max_px)).floor());
+        let reach_dev = scale.stroke_dev + 5.0;
+        let column_safe = series.min_column_span() * scale.px_per_unit[0] >= reach_dev;
+        let fits_own_width = series.len() <= count((WHOLE_PER_PX * scale.width_dev).floor());
+        let fits_room = series.len() <= count((POINTS_PER_PX * f64::from(self.max_px)).floor());
+        let fits = fits_own_width && fits_room && column_safe;
         // A smooth line is cut by the px, so it goes whole only while the
         // whole series lies in the cover: its pieces then stay in the room.
         let whole = fits
@@ -500,8 +591,8 @@ mod tests {
     }
 
     #[test]
-    fn the_room_holds_the_view_and_its_margins_at_four_a_px() {
-        assert_eq!(room(2_000.0, POINTS_PER_PX), 12_008);
+    fn the_room_holds_the_view_and_its_margins_at_sixty_four_a_px() {
+        assert_eq!(room(2_000.0, POINTS_PER_PX), 192_008);
         assert_eq!(room(0.0, POINTS_PER_PX), ROOM_SLACK);
     }
 }
