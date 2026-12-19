@@ -457,6 +457,7 @@ fn wgsl_constants_match_rust() {
         ("SLOT_ENTRY_FORMAT_RGBA8", SlotFormat::Rgba8 as u32),
         ("KUI_GROUP", bindings::GROUP),
         ("KUI_SLOTTED_GROUP", bindings::SLOTTED_GROUP),
+        ("KUI_SERIES_GROUP", bindings::SERIES_GROUP),
         ("BINDING_GLOBALS", bindings::GLOBALS),
         ("BINDING_ROWS", bindings::ROWS),
         ("BINDING_PALETTE", bindings::PALETTE),
@@ -495,7 +496,11 @@ fn wgsl_constants_match_rust() {
 
 #[test]
 fn bindings_match_rust() {
-    let (main, slotted) = (bindings::GROUP, bindings::SLOTTED_GROUP);
+    let (main, slotted, series) = (
+        bindings::GROUP,
+        bindings::SLOTTED_GROUP,
+        bindings::SERIES_GROUP,
+    );
     let expected: &[(&str, u32, u32, &str)] = &[
         ("kui_rows", main, bindings::ROWS, "RowResolved"),
         ("kui_palette", main, bindings::PALETTE, "PaletteEntry"),
@@ -507,19 +512,19 @@ fn bindings_match_rust() {
         ("kui_slots", slotted, bindings::SLOTS, "SlotEntry"),
         (
             "kui_series_draws",
-            slotted,
+            series,
             bindings::SERIES_DRAWS,
             "SeriesDrawRec",
         ),
         (
             "kui_series_points",
-            slotted,
+            series,
             bindings::SERIES_POINTS,
             "vec2<f32>",
         ),
         (
             "kui_series_headers",
-            slotted,
+            series,
             bindings::SERIES_HEADERS,
             "vec4<u32>",
         ),
@@ -528,6 +533,8 @@ fn bindings_match_rust() {
         ("kui_glyph_heap", slotted, bindings::GLYPH_HEAP, "u32"),
     ];
     assert_ne!(main, slotted);
+    assert_ne!(main, series);
+    assert_ne!(slotted, series);
     let uniforms = 1;
     let module = parse(PRELUDE_WGSL);
     let mut seen = 0;
@@ -588,6 +595,10 @@ fn bindings_match_rust() {
         expected.len() + uniforms,
         "every declared binding is checked"
     );
+}
+
+#[test]
+fn binding_numbers_are_unique_and_contiguous() {
     // No two bindings share a number, the reserved ones included.
     let mut numbers = [
         bindings::GLOBALS,

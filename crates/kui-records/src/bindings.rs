@@ -15,12 +15,17 @@ pub const GROUP: u32 = 0;
 /// The slotted resources' bind group.
 ///
 /// It holds what a kind drawn through the slot table reads ([`GLYPHS`],
-/// [`SLOTS`], [`GLYPH_HEAP`]); sprites join it ([`SPRITES`]). Series draws
-/// read their ranges here too ([`SERIES_DRAWS`], [`SERIES_POINTS`],
-/// [`SERIES_HEADERS`]). Only such a kind's pipelines have it, and a pass
-/// sets it only when it draws one, so a frame with none of them binds none
-/// of its buffers.
+/// [`SLOTS`], [`GLYPH_HEAP`]); sprites join it ([`SPRITES`]). Only such a
+/// kind's pipelines have it, and a pass sets it only when it draws one, so
+/// a frame with none of them binds none of its buffers.
 pub const SLOTTED_GROUP: u32 = 1;
+/// The series draws' bind group, apart from [`SLOTTED_GROUP`] so glyphs
+/// and the overlay band bind and track only their three buffers.
+///
+/// It holds [`SERIES_DRAWS`], [`SERIES_POINTS`] and [`SERIES_HEADERS`].
+/// Only series pipelines have it, and a pass sets it only when it draws a
+/// series run; a window with no chart never makes it.
+pub const SERIES_GROUP: u32 = 2;
 /// Frame globals (a uniform of at most 256 bytes).
 pub const GLOBALS: u32 = 0;
 /// Resolved rows ([`crate::RowResolved`]).
@@ -41,15 +46,15 @@ pub const SPRITES: u32 = 7;
 /// glyph slots `0..GLYPH_SLOTS` ([`crate::GLYPH_SLOTS`]), sprite and image
 /// slots above.
 pub const SLOTS: u32 = 8;
-/// The series-draw slab ([`crate::SeriesDrawRec`]), in [`SLOTTED_GROUP`].
+/// The series-draw slab ([`crate::SeriesDrawRec`]), in [`SERIES_GROUP`].
 pub const SERIES_DRAWS: u32 = 9;
 /// Reserved for series bars. Nothing declares it yet.
 pub const SERIES_BARS: u32 = 10;
 /// The series ranges' points (`vec2<f32>`: x and y, less the plot's base),
-/// in [`SLOTTED_GROUP`]. A range's points lie back to back in one block.
+/// in [`SERIES_GROUP`]. A range's points lie back to back in one block.
 pub const SERIES_POINTS: u32 = 11;
 /// The series ranges' headers (`vec4<u32>`, one per range index), in
-/// [`SLOTTED_GROUP`].
+/// [`SERIES_GROUP`].
 ///
 /// A header holds where the range's block starts in [`SERIES_POINTS`], its
 /// first point's place in the block, its count with the block size's power

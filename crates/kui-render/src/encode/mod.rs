@@ -1077,6 +1077,8 @@ pub(crate) struct Bound {
     pub(crate) pipeline: Option<PipelineKey>,
     /// The slotted group is set.
     pub(crate) slotted: bool,
+    /// The series group is set.
+    pub(crate) series: bool,
     /// The per-run reference ([`EncodeMode::PerRun`]) draws: one draw per
     /// item, so no item joins the open draw.
     pub(crate) per_run: bool,
@@ -1178,6 +1180,14 @@ fn draw_items_as<const DIMMED: bool>(
                 pass.set_group(kui_records::bindings::SLOTTED_GROUP, &groups.slotted);
                 bound.slotted = true;
                 recorded.slotted_sets += 1;
+            }
+            if !bound.series && item.slot == crate::kinds::SERIES {
+                let series = groups
+                    .series
+                    .as_ref()
+                    .expect("a series draw has its bind group");
+                pass.set_group(kui_records::bindings::SERIES_GROUP, series);
+                bound.series = true;
             }
             bound.pipeline = Some(key);
             bound.vertices = vertices(item.slot, item.pipe);
@@ -1363,6 +1373,7 @@ pub(crate) fn draw_band(
                     );
                     bound.pipeline = Some(emitter_key);
                     bound.slotted = false;
+                    bound.series = false;
                     #[cfg(any(test, feature = "testing"))]
                     {
                         bound.groups = 1;

@@ -241,13 +241,19 @@ const ENTRIES: [wgpu::BindGroupLayoutEntry; 7] = [
 ];
 
 /// The slotted resources' bindings, in [`bindings::SLOTTED_GROUP`]: the
-/// glyph slab, the window's slot table and the device's glyph heap; the
-/// series-draw slab and the ranges' points and headers, which the vertex
-/// stage alone sees (the series pixel stage reads no buffer).
-const SLOTTED_ENTRIES: [wgpu::BindGroupLayoutEntry; 6] = [
+/// glyph slab, the window's slot table and the device's glyph heap. Kept
+/// apart from [`SERIES_ENTRIES`] so glyphs and the overlay band track only
+/// these three buffers.
+const SLOTTED_ENTRIES: [wgpu::BindGroupLayoutEntry; 3] = [
     entry(bindings::GLYPHS, STORAGE, size_of::<GlyphRec>()),
     entry(bindings::SLOTS, STORAGE, size_of::<SlotEntry>()),
     entry(bindings::GLYPH_HEAP, STORAGE, size_of::<u32>()),
+];
+
+/// The series resources' bindings, in [`bindings::SERIES_GROUP`]: the
+/// series-draw slab and the ranges' points and headers, which the vertex
+/// stage alone sees (the series pixel stage reads no buffer).
+const SERIES_ENTRIES: [wgpu::BindGroupLayoutEntry; 3] = [
     vertex_only(entry(
         bindings::SERIES_DRAWS,
         STORAGE,
@@ -266,7 +272,7 @@ const SLOTTED_ENTRIES: [wgpu::BindGroupLayoutEntry; 6] = [
 ];
 
 /// Whether `kind` reads the slotted group: drawn through the slot table,
-/// or from the series ranges.
+/// or drawn after glyphs without dropping the slotted group.
 const fn slotted(kind: KindId) -> bool {
     matches!(kind, KindId::Glyph | KindId::Sprite | KindId::SeriesDraw)
 }
@@ -286,9 +292,15 @@ pub(crate) const SLOTTED: KindSet = {
 };
 
 /// The bind groups `kind`'s pipelines have: the main group, then the
-/// slotted one for a slotted kind.
+/// slotted one for a slotted kind, and the series group for series draws.
 const fn groups(kind: KindId) -> usize {
-    if slotted(kind) { 2 } else { 1 }
+    if matches!(kind, KindId::SeriesDraw) {
+        3
+    } else if slotted(kind) {
+        2
+    } else {
+        1
+    }
 }
 
 /// The buffers `entries` binds: all of them with `storage_only` false,
@@ -313,19 +325,22 @@ const fn count_buffers(entries: &[wgpu::BindGroupLayoutEntry], storage_only: boo
     count
 }
 
-/// The storage buffers both groups bind (a slotted kind's pipeline has
-/// them all), each visible to the vertex stage: the floor counts them
-/// there. The series bindings are hidden from the fragment stage, which
-/// so binds fewer.
-const STORAGE_BINDINGS: u32 = count_buffers(&ENTRIES, true) + count_buffers(&SLOTTED_ENTRIES, true);
+/// The storage buffers all three groups bind (a series pipeline has them
+/// all), each visible to the vertex stage: the floor counts them there.
+/// The series bindings are hidden from the fragment stage, which so binds
+/// fewer.
+const STORAGE_BINDINGS: u32 = count_buffers(&ENTRIES, true)
+    + count_buffers(&SLOTTED_ENTRIES, true)
+    + count_buffers(&SERIES_ENTRIES, true);
 
-/// Every buffer both groups bind, the uniform and the storage buffers,
-/// each visible to the vertex stage.
-const BUFFER_BINDINGS: u32 =
-    count_buffers(&ENTRIES, false) + count_buffers(&SLOTTED_ENTRIES, false);
+/// Every buffer all three groups bind, the uniform and the storage
+/// buffers, each visible to the vertex stage.
+const BUFFER_BINDINGS: u32 = count_buffers(&ENTRIES, false)
+    + count_buffers(&SLOTTED_ENTRIES, false)
+    + count_buffers(&SERIES_ENTRIES, false);
 
-/// The bind groups a slotted kind's pipeline has.
-const BIND_GROUPS: u32 = bindings::SLOTTED_GROUP + 1;
+/// The bind groups a series pipeline has.
+const BIND_GROUPS: u32 = bindings::SERIES_GROUP + 1;
 
 /// Why an adapter with `downlevel` flags and `limits` cannot run the
 /// renderer, or `None` when it can.
@@ -681,15 +696,19 @@ pub(crate) struct Groups {
     /// [`bindings::SLOTTED_GROUP`]: a pass sets it before its first draw of
     /// a [`SLOTTED`] kind, once; a pass with none never sets it.
     pub(crate) slotted: wgpu::BindGroup,
+    /// [`bindings::SERIES_GROUP`]: bound when drawing series runs. Made
+    /// lazily once the window makes its series-draw slab, so chart-free
+    /// windows create and track no series bind group.
+    pub(crate) series: Option<wgpu::BindGroup>,
     /// [`bindings::emitter::GROUP`]: bound in the composite pass when drawing
     /// overlay-band emitters (`KindId::Emitter`). Allocated lazily on the
     /// window's first emitter write so non-emitter windows create no extra
     /// GPU buffers or bind groups.
     pub(crate) emitter: Option<wgpu::BindGroup>,
-    /// The buffers `slotted` binds for series draws: their records, the
+    /// The buffers `series` binds for series draws: their records, the
     /// ranges' points and headers (test builds).
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) series_bound: [wgpu::Buffer; 3],
+    pub(crate) series_bound: Option<[wgpu::Buffer; 3]>,
 }
 
 /// The pipelines every window draws with, built once per device.
@@ -700,6 +719,9 @@ pub(crate) struct Kinds {
     /// [`SLOTTED`] kinds' pipelines have it, and the other kinds'
     /// `beside_slotted` ones.
     pub(crate) slotted: wgpu::BindGroupLayout,
+    /// The series group's layout ([`bindings::SERIES_GROUP`]): series
+    /// pipelines alone have it.
+    pub(crate) series_layout: wgpu::BindGroupLayout,
     /// The overlay-band emitter group's layout ([`bindings::emitter::GROUP`]).
     pub(crate) emitter_layout: wgpu::BindGroupLayout,
     /// The full quad pipelines, which draw every quad.
@@ -738,22 +760,31 @@ impl Kinds {
             label: Some("kui slotted"),
             entries: &SLOTTED_ENTRIES,
         });
+        let series_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kui series"),
+            entries: &SERIES_ENTRIES,
+        });
         let (emitter_layout, [emitter, emitter_dimmed]) = emitter::layout_and_pipelines(device);
         // One pipeline layout for each group set, which every pipeline over
         // it shares: wgpu passes over a switch between two such pipelines
         // without comparing their groups.
-        let both = [Some(&layout), Some(&slotted)];
-        let [main_only, with_slotted] =
-            [(1, "kui main"), (2, "kui main and slotted")].map(|(groups, label)| {
-                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some(label),
-                    bind_group_layouts: &both[..groups],
-                    immediate_size: 0,
-                })
-            });
+        let all = [Some(&layout), Some(&slotted), Some(&series_layout)];
+        let [main_only, with_slotted, with_series] = [
+            (1, "kui main"),
+            (2, "kui main and slotted"),
+            (3, "kui main, slotted and series"),
+        ]
+        .map(|(groups, label)| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &all[..groups],
+                immediate_size: 0,
+            })
+        });
         let over = |kind: KindId| match groups(kind) {
             1 => (&main_only, Some(&with_slotted)),
-            _ => (&with_slotted, None),
+            2 => (&with_slotted, None),
+            _ => (&with_series, None),
         };
         let [quad_slim, quad] = quad::pipelines(device, over(KindId::Quad));
         let line = line::pipelines(device, over(KindId::Line));
@@ -763,6 +794,7 @@ impl Kinds {
         Self {
             layout,
             slotted,
+            series_layout,
             emitter_layout,
             quad,
             quad_slim,
@@ -905,8 +937,8 @@ mod tests {
 
     use super::{
         BIND_GROUPS, BUFFER_BINDINGS, DRAWN, ENTRIES, KindSet, PIPE_AREA, PIPE_GENERAL, PIPE_LINE,
-        SERIES, SLOTTED, SLOTTED_ENTRIES, STORAGE_BINDINGS, groups, series_pipe, slot,
-        unmet_requirement, vertices,
+        SERIES, SERIES_ENTRIES, SLOTTED, SLOTTED_ENTRIES, STORAGE_BINDINGS, groups, series_pipe,
+        slot, unmet_requirement, vertices,
     };
     use crate::{DeviceOptions, DeviceShared};
 
@@ -916,18 +948,21 @@ mod tests {
     /// binds them all.
     #[test]
     fn the_series_bindings_are_seen_by_the_vertex_stage_alone() {
-        let series = [
-            bindings::SERIES_DRAWS,
-            bindings::SERIES_POINTS,
-            bindings::SERIES_HEADERS,
-        ];
         for entry in ENTRIES.iter().chain(&SLOTTED_ENTRIES) {
-            let wanted = if series.contains(&entry.binding) {
-                wgpu::ShaderStages::VERTEX
-            } else {
-                wgpu::ShaderStages::VERTEX_FRAGMENT
-            };
-            assert_eq!(entry.visibility, wanted, "binding {}", entry.binding);
+            assert_eq!(
+                entry.visibility,
+                wgpu::ShaderStages::VERTEX_FRAGMENT,
+                "binding {}",
+                entry.binding
+            );
+        }
+        for entry in &SERIES_ENTRIES {
+            assert_eq!(
+                entry.visibility,
+                wgpu::ShaderStages::VERTEX,
+                "binding {}",
+                entry.binding
+            );
         }
     }
 
@@ -936,36 +971,39 @@ mod tests {
         assert_eq!(
             STORAGE_BINDINGS, 12,
             "rows, palette, quads, lines, dashes, the order ring; glyphs, the slot table, \
-             the glyph heap, series draws, their points and their headers; the globals are \
+             the glyph heap; series draws, their points and their headers; the globals are \
              a uniform"
         );
         assert_eq!(
             BUFFER_BINDINGS, 13,
             "the twelve storage buffers and the globals"
         );
-        assert_eq!(BIND_GROUPS, 2);
+        assert_eq!(BIND_GROUPS, 3);
         let numbers = |entries: &[wgpu::BindGroupLayoutEntry]| -> Vec<u32> {
             entries.iter().map(|entry| entry.binding).collect()
         };
         assert_eq!(
             numbers(&SLOTTED_ENTRIES),
+            [bindings::GLYPHS, bindings::SLOTS, bindings::GLYPH_HEAP,],
+            "the slotted group holds only what glyphs read through the slot table"
+        );
+        assert_eq!(
+            numbers(&SERIES_ENTRIES),
             [
-                bindings::GLYPHS,
-                bindings::SLOTS,
-                bindings::GLYPH_HEAP,
                 bindings::SERIES_DRAWS,
                 bindings::SERIES_POINTS,
                 bindings::SERIES_HEADERS,
             ],
-            "the slotted group holds what glyphs read through the slot table and series \
-             draws read from their ranges"
+            "the series group holds only series draws and their ranges"
         );
+        let main = numbers(&ENTRIES);
+        let slotted = numbers(&SLOTTED_ENTRIES);
+        let series = numbers(&SERIES_ENTRIES);
         assert!(
-            numbers(&ENTRIES)
-                .iter()
-                .all(|number| !numbers(&SLOTTED_ENTRIES).contains(number)),
-            "no binding is in both groups"
+            main.iter()
+                .all(|n| !slotted.contains(n) && !series.contains(n))
         );
+        assert!(slotted.iter().all(|n| !series.contains(n)));
     }
 
     #[test]
@@ -1044,7 +1082,11 @@ mod tests {
         let module = super::module(device, "kui series", super::SERIES_WGSL);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[Some(&shared.kinds.layout), Some(&shared.kinds.slotted)],
+            bind_group_layouts: &[
+                Some(&shared.kinds.layout),
+                Some(&shared.kinds.slotted),
+                Some(&shared.kinds.series_layout),
+            ],
             immediate_size: 0,
         });
         let stages = super::Stages {
@@ -1074,7 +1116,9 @@ mod tests {
         slotted.insert(SERIES as usize);
         assert_eq!(SLOTTED, slotted);
         for &kind in &DRAWN {
-            let wanted = if matches!(kind, KindId::Glyph | KindId::SeriesDraw) {
+            let wanted = if kind == KindId::SeriesDraw {
+                3
+            } else if kind == KindId::Glyph {
                 2
             } else {
                 1
@@ -1094,53 +1138,72 @@ mod tests {
                 mapped_at_creation: false,
             })
         };
-        let buffers = [
+        let slotted_buffers = [
             (bindings::GLYPHS, buffer(size_of::<GlyphRec>())),
             (bindings::SLOTS, buffer(size_of::<SlotEntry>())),
             (bindings::GLYPH_HEAP, buffer(size_of::<u32>())),
+        ];
+        let series_buffers = [
             (bindings::SERIES_DRAWS, buffer(size_of::<SeriesDrawRec>())),
             (bindings::SERIES_POINTS, buffer(size_of::<[f32; 2]>())),
             (bindings::SERIES_HEADERS, buffer(size_of::<[u32; 4]>())),
         ];
+        let takes_group =
+            |pipeline: &wgpu::RenderPipeline, group: u32, buffers: &[(u32, wgpu::Buffer)]| {
+                let layout = pipeline.get_bind_group_layout(group);
+                let entries: Vec<_> = buffers
+                    .iter()
+                    .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                        binding: *binding,
+                        resource: buffer.as_entire_binding(),
+                    })
+                    .collect();
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                drop(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &layout,
+                    entries: &entries,
+                }));
+                pollster::block_on(scope.pop()).is_none()
+            };
         let takes_slotted = |pipeline: &wgpu::RenderPipeline| {
-            let layout = pipeline.get_bind_group_layout(bindings::SLOTTED_GROUP);
-            let entries: Vec<_> = buffers
-                .iter()
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                    binding: *binding,
-                    resource: buffer.as_entire_binding(),
-                })
-                .collect();
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            drop(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &layout,
-                entries: &entries,
-            }));
-            pollster::block_on(scope.pop()).is_none()
+            takes_group(pipeline, bindings::SLOTTED_GROUP, &slotted_buffers)
+        };
+        let takes_series = |pipeline: &wgpu::RenderPipeline| {
+            takes_group(pipeline, bindings::SERIES_GROUP, &series_buffers)
         };
         let kinds = &shared.kinds;
-        for (name, pipelines, slotted) in [
-            ("quad", &kinds.quad, false),
-            ("quad slim", &kinds.quad_slim, false),
-            ("line", &kinds.line, false),
-            ("glyph", &kinds.glyph, true),
-            ("glyph colour", &kinds.glyph_color, true),
-            ("series area and line", &kinds.series[0], true),
-            ("series line", &kinds.series[1], true),
-            ("series area", &kinds.series[2], true),
+        for (name, pipelines, slotted, series) in [
+            ("quad", &kinds.quad, false, false),
+            ("quad slim", &kinds.quad_slim, false, false),
+            ("line", &kinds.line, false, false),
+            ("glyph", &kinds.glyph, true, false),
+            ("glyph colour", &kinds.glyph_color, true, false),
+            ("series area and line", &kinds.series[0], true, true),
+            ("series line", &kinds.series[1], true, true),
+            ("series area", &kinds.series[2], true, true),
         ] {
             for pipeline in [&pipelines.direct, &pipelines.ordered] {
                 assert_eq!(takes_slotted(pipeline), slotted, "{name}");
+                assert_eq!(takes_series(pipeline), series, "{name} series");
             }
             // A kind without the slotted group has the same over both.
             let beside = pipelines.beside_slotted.as_ref();
             assert_eq!(beside.is_none(), slotted, "{name}");
             for pipeline in beside.into_iter().flatten() {
                 assert!(takes_slotted(pipeline), "{name} beside slotted kinds");
+                assert!(
+                    !takes_series(pipeline),
+                    "{name} beside slotted has no series"
+                );
             }
             // The band's dimmed pipelines likewise (C-dim).
             assert_eq!(takes_slotted(&pipelines.dimmed), slotted, "{name} dimmed");
+            assert_eq!(
+                takes_series(&pipelines.dimmed),
+                series,
+                "{name} dimmed series"
+            );
             let dimmed_beside = pipelines.dimmed_beside_slotted.as_ref();
             assert_eq!(dimmed_beside.is_none(), slotted, "{name} dimmed");
             if let Some(pipeline) = dimmed_beside {
@@ -1157,13 +1220,15 @@ mod tests {
                 .flat_map(|pipe| [(pipe, false), (pipe, true)])
             {
                 let beside = kinds.dimmed_pipeline(index, pipe, full, true);
-                assert_eq!(kinds.groups_of(beside), 2, "{kind:?} full {full}");
+                let want_beside = if kind == KindId::SeriesDraw { 3 } else { 2 };
+                assert_eq!(kinds.groups_of(beside), want_beside, "{kind:?} full {full}");
                 assert!(takes_slotted(beside), "{kind:?} full {full}");
                 let alone = kinds.dimmed_pipeline(index, pipe, full, false);
                 assert_eq!(kinds.groups_of(alone), groups(kind), "{kind:?} full {full}");
             }
         }
         assert!(!takes_slotted(&kinds.fill), "fill");
+        assert!(!takes_series(&kinds.fill), "fill series");
     }
 
     #[test]
@@ -1210,7 +1275,7 @@ mod tests {
         let one = unmet_requirement(all, &groups(BIND_GROUPS - 1))
             .expect("one bind group short is refused");
         assert!(
-            one.contains("allows 1 bind groups") && one.contains("have 2"),
+            one.contains("allows 2 bind groups") && one.contains("have 3"),
             "{one}"
         );
     }

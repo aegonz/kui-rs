@@ -937,13 +937,16 @@ fn groups_for(shared: &DeviceShared, uploader: &Uploader) -> Groups {
     Groups {
         main: main_group(shared, uploader),
         slotted: slotted_group(shared, uploader),
+        series: uploader
+            .has_slab(SlabId::SeriesDraws)
+            .then(|| series_group(shared, uploader)),
         emitter: None,
         #[cfg(any(test, feature = "testing"))]
         series_bound: series_buffers(shared, uploader),
     }
 }
 
-/// The slabs the slotted group binds for series draws: their records, and
+/// The slabs the series group binds for series draws: their records, and
 /// the ranges' points and headers, each once the window has made it (all
 /// three are lazy; `None` until then). The group is made again when a slab
 /// is made or grows.
@@ -952,39 +955,42 @@ fn series_slabs(uploader: &Uploader) -> [Option<SlabId>; 3] {
         .map(|slab| uploader.has_slab(slab).then_some(slab))
 }
 
-/// The buffers the slotted group binds for series draws, from
-/// [`series_slabs`]: each slab once made. Until the series-draw slab is
-/// made no series draw runs, so no shader reads the three bindings: each
-/// takes the slot table, which the group binds already, and a window with
-/// no chart makes no buffer for them (one more buffer on the device would
-/// grow every frame's buffer tracking). Once it is made, a range slab not
-/// made yet is bound as the device's zeroed stand-in
-/// ([`crate::kinds::Kinds::stand_in`]), so every index of it reads zeros:
-/// a range that is not live reads as no points.
+/// The buffers the series group binds for series draws, from
+/// [`series_slabs`]: `None` until the series-draw slab is made (a window
+/// with no chart makes neither the group nor its stand-in buffer). Once it
+/// is made, a range slab not made yet is bound as the device's zeroed
+/// stand-in ([`crate::kinds::Kinds::stand_in`]), so every index reads
+/// zeros: a range that is not live reads as no points.
 fn series_buffers_of<'a>(
     shared: &'a DeviceShared,
     uploader: &'a Uploader,
     [draws, points, headers]: [Option<SlabId>; 3],
-) -> [&'a wgpu::Buffer; 3] {
-    let Some(draws) = draws else {
-        return [uploader.buffer(SlabId::Slots); 3];
-    };
+) -> Option<[&'a wgpu::Buffer; 3]> {
+    let draws = draws?;
     let range = |slab: Option<SlabId>| match slab {
         Some(slab) => uploader.buffer(slab),
         None => shared.kinds.stand_in(shared.device()),
     };
-    [uploader.buffer(draws), range(points), range(headers)]
+    Some([uploader.buffer(draws), range(points), range(headers)])
 }
 
-/// The buffers the slotted group binds for series draws (test builds).
+/// The buffers the series group binds for series draws (test builds).
 #[cfg(any(test, feature = "testing"))]
-fn series_buffers(shared: &DeviceShared, uploader: &Uploader) -> [wgpu::Buffer; 3] {
-    series_buffers_of(shared, uploader, series_slabs(uploader)).map(Clone::clone)
+fn series_buffers(shared: &DeviceShared, uploader: &Uploader) -> Option<[wgpu::Buffer; 3]> {
+    series_buffers_of(shared, uploader, series_slabs(uploader)).map(|b| b.map(Clone::clone))
 }
 
 /// Make the slotted group again over the slabs as they are now.
 fn rebind_slotted(shared: &DeviceShared, uploader: &Uploader, groups: &mut Groups) {
     groups.slotted = slotted_group(shared, uploader);
+}
+
+/// Make the series group again over the slabs as they are now, or drop it
+/// before the series-draw slab is made.
+fn rebind_series(shared: &DeviceShared, uploader: &Uploader, groups: &mut Groups) {
+    groups.series = uploader
+        .has_slab(SlabId::SeriesDraws)
+        .then(|| series_group(shared, uploader));
     #[cfg(any(test, feature = "testing"))]
     {
         groups.series_bound = series_buffers(shared, uploader);
@@ -1022,18 +1028,10 @@ fn main_group(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup {
 }
 
 /// The slotted group ([`kui_records::bindings::SLOTTED_GROUP`]) over the
-/// glyph, slot and series slabs as they are now ([`series_slabs`]), and the
-/// device's glyph heap.
+/// glyph and slot slabs as they are now, and the device's glyph heap.
 fn slotted_group(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup {
     let _wgpu = AllocRegion::Wgpu.enter();
     let entry = |binding, slab| slab_entry(uploader, binding, slab);
-    let [draws, points, headers] = series_buffers_of(shared, uploader, series_slabs(uploader));
-    // The buffer's type comes from the path call: annotated, the closure
-    // would take a reference of any lifetime, too short for its entry.
-    let series = |binding, buffer| wgpu::BindGroupEntry {
-        binding,
-        resource: wgpu::Buffer::as_entire_binding(buffer),
-    };
     shared
         .device()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1046,6 +1044,26 @@ fn slotted_group(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup 
                     binding: kui_records::bindings::GLYPH_HEAP,
                     resource: shared.atlas.heap().as_entire_binding(),
                 },
+            ],
+        })
+}
+
+/// The series group ([`kui_records::bindings::SERIES_GROUP`]) over the
+/// series-draw slab and the range slabs (or the zeroed stand-in).
+fn series_group(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    let [draws, points, headers] = series_buffers_of(shared, uploader, series_slabs(uploader))
+        .expect("series_group requires SlabId::SeriesDraws");
+    let series = |binding, buffer| wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::Buffer::as_entire_binding(buffer),
+    };
+    shared
+        .device()
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kui series"),
+            layout: &shared.kinds.series_layout,
+            entries: &[
                 series(kui_records::bindings::SERIES_DRAWS, draws),
                 series(kui_records::bindings::SERIES_POINTS, points),
                 series(kui_records::bindings::SERIES_HEADERS, headers),
@@ -1364,7 +1382,7 @@ fn apply_ranges(
     if rebind && uploader.has_slab(SlabId::SeriesDraws) {
         // The group names the slabs it was made over: series draws read
         // the new ones only through a group made again.
-        rebind_slotted(shared, uploader, groups);
+        rebind_series(shared, uploader, groups);
     }
     let stale = ranges.has_stale(frame);
     let mut points = |filter, fresh_route: bool| {
@@ -1502,7 +1520,12 @@ fn grow_kind_slabs(
     if !kinds.without(SLOTTED).is_empty() {
         groups.main = main_group(shared, uploader);
     }
-    if !kinds.intersection(SLOTTED).is_empty() {
+    let mut series_only = KindSet::EMPTY;
+    series_only.insert(SERIES as usize);
+    if kinds.contains(SERIES as usize) {
+        rebind_series(shared, uploader, groups);
+    }
+    if !kinds.intersection(SLOTTED).without(series_only).is_empty() {
         rebind_slotted(shared, uploader, groups);
     }
     true
@@ -2317,14 +2340,13 @@ impl WindowRenderer {
         self.uploader.buffer(SlabId::Slots).clone()
     }
 
-    /// The buffers the slotted bind group, as the window holds it now,
+    /// The buffers the series bind group, as the window holds it now,
     /// binds for series draws: their records, the ranges' points and the
-    /// ranges' headers. Each is the slot table
-    /// ([`Self::slot_table_buffer`]) until the window makes its series-draw
-    /// slab; then each range slab not made yet is the stand-in
+    /// ranges' headers. `None` until the window makes its series-draw slab;
+    /// then each range slab not made yet is the stand-in
     /// ([`Self::series_stand_in`]).
     #[cfg(feature = "testing")]
-    pub fn slotted_series_buffers(&self) -> [wgpu::Buffer; 3] {
+    pub fn slotted_series_buffers(&self) -> Option<[wgpu::Buffer; 3]> {
         self.groups.series_bound.clone()
     }
 

@@ -264,6 +264,7 @@ macro_rules! bindings_wgsl {
     () => {
         "const KUI_GROUP: u32 = 0u;
 const KUI_SLOTTED_GROUP: u32 = 1u;
+const KUI_SERIES_GROUP: u32 = 2u;
 const BINDING_GLOBALS: u32 = 0u;
 const BINDING_ROWS: u32 = 1u;
 const BINDING_PALETTE: u32 = 2u;
@@ -293,9 +294,9 @@ const BINDING_FIRST_TEXTURE: u32 = 19u;
 @group(KUI_SLOTTED_GROUP) @binding(BINDING_GLYPHS) var<storage, read> kui_glyphs: array<GlyphRec>;
 @group(KUI_SLOTTED_GROUP) @binding(BINDING_SPRITES) var<storage, read> kui_sprites: array<SpriteRec>;
 @group(KUI_SLOTTED_GROUP) @binding(BINDING_SLOTS) var<storage, read> kui_slots: array<SlotEntry>;
-@group(KUI_SLOTTED_GROUP) @binding(BINDING_SERIES_DRAWS) var<storage, read> kui_series_draws: array<SeriesDrawRec>;
-@group(KUI_SLOTTED_GROUP) @binding(BINDING_SERIES_POINTS) var<storage, read> kui_series_points: array<vec2<f32>>;
-@group(KUI_SLOTTED_GROUP) @binding(BINDING_SERIES_HEADERS) var<storage, read> kui_series_headers: array<vec4<u32>>;
+@group(KUI_SERIES_GROUP) @binding(BINDING_SERIES_DRAWS) var<storage, read> kui_series_draws: array<SeriesDrawRec>;
+@group(KUI_SERIES_GROUP) @binding(BINDING_SERIES_POINTS) var<storage, read> kui_series_points: array<vec2<f32>>;
+@group(KUI_SERIES_GROUP) @binding(BINDING_SERIES_HEADERS) var<storage, read> kui_series_headers: array<vec4<u32>>;
 @group(KUI_GROUP) @binding(BINDING_ORDER) var<storage, read> kui_order: array<u32>;
 @group(KUI_GROUP) @binding(BINDING_IMAGES) var<storage, read> kui_images: array<ImageRec>;
 @group(KUI_SLOTTED_GROUP) @binding(BINDING_GLYPH_HEAP) var<storage, read> kui_glyph_heap: array<u32>;

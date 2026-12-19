@@ -17,7 +17,7 @@ use kui_records::{
     DeltaFlags, FrameDelta, Layer, Paint, PaletteEntry, PropId, QuadRec, RangeId, RowIndex,
     SegmentHeader, SegmentId, SeriesDrawRec,
 };
-use kui_render::{DeviceShared, Outcome, RetainedTarget, WindowRenderer};
+use kui_render::{DeviceShared, Outcome, RetainedTarget, WindowConfig, WindowRenderer};
 
 const SIZE: u32 = 64;
 /// The box the series runs of most scenes here cover.
@@ -287,11 +287,9 @@ fn a_device_with_no_chart_makes_no_series_buffer() {
         window.series_stand_in().is_none(),
         "no chart: no stand-in on the device"
     );
-    let slots = window.slot_table_buffer();
-    assert_eq!(
-        window.slotted_series_buffers(),
-        [slots.clone(), slots.clone(), slots],
-        "no chart: the series bindings take the slot table"
+    assert!(
+        window.slotted_series_buffers().is_none(),
+        "no chart: no series bind group"
     );
     apply(&mut window, &scene(&[lines(2)], None));
     assert!(
@@ -431,10 +429,9 @@ fn the_slotted_group_binds_each_series_slab_once_made_and_again_when_it_grows() 
         window.series_draws_buffer().is_none() && window.range_points_buffer().is_none(),
         "a window with no chart makes no series slab"
     );
-    assert_eq!(
-        window.slotted_series_buffers(),
-        [slots.clone(), slots.clone(), slots.clone()],
-        "the slot table, until the series-draw slab is made"
+    assert!(
+        window.slotted_series_buffers().is_none(),
+        "no series bind group until the series-draw slab is made"
     );
 
     apply(&mut window, &scene(&[lines(2)], None));
@@ -443,7 +440,7 @@ fn the_slotted_group_binds_each_series_slab_once_made_and_again_when_it_grows() 
     assert_ne!(zeros, slots, "the stand-in is a buffer of its own");
     assert_eq!(
         window.slotted_series_buffers(),
-        [draws.clone(), zeros.clone(), zeros.clone()],
+        Some([draws.clone(), zeros.clone(), zeros.clone()]),
         "series draws made: bound"
     );
 
@@ -454,7 +451,7 @@ fn the_slotted_group_binds_each_series_slab_once_made_and_again_when_it_grows() 
     );
     assert_eq!(
         window.slotted_series_buffers(),
-        [draws.clone(), points.clone(), headers.clone()],
+        Some([draws.clone(), points.clone(), headers.clone()]),
         "made: bound"
     );
 
@@ -464,7 +461,7 @@ fn the_slotted_group_binds_each_series_slab_once_made_and_again_when_it_grows() 
     assert_ne!(grown, points, "the points slab grew");
     assert_eq!(
         window.slotted_series_buffers(),
-        [draws.clone(), grown.clone(), headers.clone()],
+        Some([draws.clone(), grown.clone(), headers.clone()]),
         "grown points: bound"
     );
 
@@ -474,7 +471,7 @@ fn the_slotted_group_binds_each_series_slab_once_made_and_again_when_it_grows() 
     assert_ne!(more, headers, "the headers slab grew");
     assert_eq!(
         window.slotted_series_buffers(),
-        [draws.clone(), grown.clone(), more.clone()],
+        Some([draws.clone(), grown.clone(), more.clone()]),
         "grown headers: bound"
     );
 
@@ -484,7 +481,7 @@ fn the_slotted_group_binds_each_series_slab_once_made_and_again_when_it_grows() 
     assert_ne!(bigger, draws, "the series-draw slab grew");
     assert_eq!(
         window.slotted_series_buffers(),
-        [bigger, grown, more],
+        Some([bigger, grown, more]),
         "grown series draws: bound"
     );
 }
@@ -549,15 +546,13 @@ fn a_first_range_past_the_first_slab_makes_the_slab_at_its_size() {
     let slab = window.range_points_buffer().expect("made");
     let len = u64::from(count) * 8;
     assert!(slab.size() >= len, "made at the range's size");
-    let slots = window.slot_table_buffer();
-    assert_eq!(
-        window.slotted_series_buffers(),
-        [slots.clone(), slots.clone(), slots],
-        "no chart yet: the series bindings take the slot table"
+    assert!(
+        window.slotted_series_buffers().is_none(),
+        "no chart yet: no series bind group"
     );
     window.apply(&rewrite(0, &lines(1)));
     assert_eq!(
-        window.slotted_series_buffers()[1],
+        window.slotted_series_buffers().expect("made")[1],
         slab,
         "the first series draw binds the slab made before it"
     );
@@ -593,16 +588,48 @@ fn a_first_range_past_the_first_headers_makes_their_slab_at_its_size() {
     );
     let headers = window.range_headers_buffer().expect("made");
     assert!(headers.size() >= 101 * 16, "made at the index's size");
-    let slots = window.slot_table_buffer();
-    assert_eq!(
-        window.slotted_series_buffers(),
-        [slots.clone(), slots.clone(), slots],
-        "no chart yet: the series bindings take the slot table"
+    assert!(
+        window.slotted_series_buffers().is_none(),
+        "no chart yet: no series bind group"
     );
     window.apply(&rewrite(0, &lines(1)));
     assert_eq!(
-        window.slotted_series_buffers()[2],
+        window.slotted_series_buffers().expect("made")[2],
         headers,
         "the first series draw binds the slab made before it"
+    );
+}
+
+/// A series run past the store budget places in the series kind's
+/// transient region and uploads its transient bytes on apply.
+#[test]
+fn a_series_run_past_budget_uploads_from_its_transient_region() {
+    let shared = common::shared();
+    let config = WindowConfig {
+        budget_bytes: 0,
+        transient_records: 16,
+        ..common::small_config()
+    };
+    let mut window = WindowRenderer::new(&shared, config);
+    let target = RetainedTarget::new(&shared, SIZE, SIZE);
+    let (none, _) = draw(&mut window, &target, &shared, &scene(&[], None));
+    let count = 4u32;
+    let report = window.apply(&scene(&[lines(count)], None));
+    let want = u64::from(count) * size_of::<SeriesDrawRec>() as u64;
+    let store = window.counters().store;
+    assert_eq!(store.over_budget, 1, "{store:?}");
+    assert_eq!(store.not_drawn, 0, "{store:?}");
+    assert_eq!(store.transient_bytes, want, "{store:?}");
+    assert_eq!(
+        report.transient_bytes, want,
+        "series transient bytes must be uploaded"
+    );
+    let before = window.counters().encode.vertices;
+    window.render_full(&target);
+    let vertices = window.counters().encode.vertices - before;
+    assert_eq!(
+        vertices - none,
+        u64::from(count) * 34,
+        "the transient series run still draws its strips"
     );
 }
