@@ -1,7 +1,6 @@
 //! The session file: windows by role, each with its placements and its
 //! remembered view values, loaded entry by entry.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use kui_persist::Persisted;
@@ -36,9 +35,17 @@ impl SessionFile {
     }
 
     /// The role's window, added (and put last in [`Self::order`]) if new.
+    /// Does not allocate when the role is already in [`Self::order`] and
+    /// [`Self::windows`].
     pub fn window_mut(&mut self, role: &str) -> &mut WindowSession {
         if !self.order.iter().any(|r| r == role) {
             self.order.push(role.to_owned());
+        }
+        if self.windows.contains_key(role) {
+            return self
+                .windows
+                .get_mut(role)
+                .expect("the role's window is present");
         }
         self.windows.entry(role.to_owned()).or_default()
     }
@@ -153,27 +160,36 @@ impl WindowSession {
 
     /// `key`'s value `sub` to `value`, last claimed in run `seen`; `None`
     /// forgets it. A value that is not finite (no JSON form) is ignored:
-    /// the one held stays. A value already held is replaced in place.
+    /// the one held stays. A value already held is replaced in place without
+    /// allocating for keys up to 250 bytes (any length for `sub == 0`).
     pub fn set_remembered(&mut self, key: &str, sub: u16, value: Option<Remembered>, seen: u32) {
-        let name = name_of(key, sub);
         let Some(value) = value else {
-            self.remember.remove(&*name);
-            self.remember_seen.remove(&*name);
+            with_entry_name(key, sub, |name| {
+                self.remember.remove(name);
+                self.remember_seen.remove(name);
+            });
             return;
         };
-        let Some(value) = to_value(value) else {
+        if !value.is_finite() {
             return;
-        };
-        if let Some(held) = self.remember.get_mut(&*name) {
-            *held = value;
-        } else {
-            self.remember.insert(name.clone().into_owned(), value);
         }
-        if let Some(held) = self.remember_seen.get_mut(&*name) {
-            *held = seen;
-        } else {
-            self.remember_seen.insert(name.into_owned(), seen);
-        }
+        with_entry_name(key, sub, |name| {
+            if let Some(held) = self.remember.get_mut(name) {
+                if !update_value(held, value) {
+                    return;
+                }
+            } else {
+                let Some(encoded) = to_value(value) else {
+                    return;
+                };
+                self.remember.insert(name.to_owned(), encoded);
+            }
+            if let Some(held) = self.remember_seen.get_mut(name) {
+                *held = seen;
+            } else {
+                self.remember_seen.insert(name.to_owned(), seen);
+            }
+        });
     }
 
     /// Every remembered value forgotten (the app's epoch changed).
@@ -183,25 +199,60 @@ impl WindowSession {
     }
 }
 
-/// The entry name of `key`'s value `sub`: the key for 0 (no allocation),
-/// `key/<sub>` otherwise.
-fn name_of(key: &str, sub: u16) -> Cow<'_, str> {
-    if sub == 0 {
-        Cow::Borrowed(key)
-    } else {
-        Cow::Owned(format!("{key}/{sub}"))
+/// Stack buffer size for formatting `key/<sub>` without a heap allocation:
+/// holds any key up to 250 bytes plus `/` and five decimal digits of `u16`.
+const STACK_NAME: usize = 256;
+
+/// Writes `sub` in base 10 into `buf` and returns the ASCII digit slice.
+fn write_u16(mut sub: u16, buf: &mut [u8; 5]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (sub % 10) as u8;
+        sub /= 10;
+        if sub == 0 {
+            return &buf[i..];
+        }
     }
 }
 
+/// Calls `f` with the entry name of `key`'s value `sub`: `key` for 0, and
+/// `key/<sub>` otherwise. Uses a stack buffer whenever the name fits in
+/// [`STACK_NAME`] bytes, avoiding heap allocation for lookups, updates and
+/// removals.
+fn with_entry_name<R>(key: &str, sub: u16, f: impl FnOnce(&str) -> R) -> R {
+    if sub == 0 {
+        return f(key);
+    }
+    let mut digits = [0_u8; 5];
+    let digits = write_u16(sub, &mut digits);
+    let len = key.len().saturating_add(1).saturating_add(digits.len());
+    if len <= STACK_NAME {
+        let mut buf = [0_u8; STACK_NAME];
+        buf[..key.len()].copy_from_slice(key.as_bytes());
+        buf[key.len()] = b'/';
+        buf[key.len() + 1..len].copy_from_slice(digits);
+        let name = std::str::from_utf8(&buf[..len])
+            .expect("UTF-8 key followed by '/' and ASCII digits is UTF-8");
+        return f(name);
+    }
+    let mut owned = String::with_capacity(key.len() + 1 + digits.len());
+    owned.push_str(key);
+    owned.push('/');
+    owned.push_str(std::str::from_utf8(digits).expect("ASCII digits are UTF-8"));
+    f(&owned)
+}
+
 /// The key and sub-index an entry name stands for, when it is one
-/// [`name_of`] writes.
+/// [`with_entry_name`] writes.
 fn entry_name(name: &str) -> Option<(&str, u16)> {
     let (key, sub) = match name.split_once('/') {
         None => (name, 0),
-        Some((key, sub)) => {
-            let sub: u16 = sub.parse().ok()?;
+        Some((key, tail)) => {
+            let sub: u16 = tail.parse().ok()?;
+            let mut digits = [0_u8; 5];
             // One spelling per entry: no "/0", no leading zero or sign.
-            (sub != 0 && name_of(key, sub) == name).then_some((key, sub))?
+            (sub != 0 && write_u16(sub, &mut digits) == tail.as_bytes()).then_some((key, sub))?
         }
     };
     (!key.is_empty()).then_some((key, sub))
@@ -228,6 +279,42 @@ fn remembered(value: &Value) -> Option<Remembered> {
     value.is_finite().then_some(value)
 }
 
+/// Replaces `held` with `value` in place when possible, returning `false`
+/// (leaving `held` untouched) if `value` has no finite JSON form. Updating
+/// an existing [`Remembered::Row`] reuses its JSON object map without
+/// allocating.
+fn update_value(held: &mut Value, value: Remembered) -> bool {
+    if !value.is_finite() {
+        return false;
+    }
+    match value {
+        Remembered::Num(number) => {
+            let Some(number) = serde_json::Number::from_f64(number) else {
+                return false;
+            };
+            *held = Value::Number(number);
+        }
+        Remembered::Int(number) => *held = Value::Number(number.into()),
+        Remembered::Bool(flag) => *held = Value::Bool(flag),
+        Remembered::Row { row, within } => {
+            let Some(within_num) = serde_json::Number::from_f64(f64::from(within)) else {
+                return false;
+            };
+            if let Value::Object(map) = held
+                && map.len() == 2
+                && map.contains_key("row")
+                && map.contains_key("within")
+            {
+                *map.get_mut("row").expect("row key present") = Value::from(row);
+                *map.get_mut("within").expect("within key present") = Value::Number(within_num);
+            } else {
+                *held = row_value(row, within_num);
+            }
+        }
+    }
+    true
+}
+
 /// The file's form of `value`; `None` when a number in it is not finite.
 fn to_value(value: Remembered) -> Option<Value> {
     if !value.is_finite() {
@@ -238,9 +325,16 @@ fn to_value(value: Remembered) -> Option<Value> {
         Remembered::Int(number) => number.into(),
         Remembered::Bool(flag) => flag.into(),
         Remembered::Row { row, within } => {
-            serde_json::json!({ "row": row, "within": f64::from(within) })
+            row_value(row, serde_json::Number::from_f64(f64::from(within))?)
         }
     })
+}
+
+fn row_value(row: u32, within: serde_json::Number) -> Value {
+    let mut map = Map::new();
+    map.insert("row".to_owned(), Value::from(row));
+    map.insert("within".to_owned(), Value::Number(within));
+    Value::Object(map)
 }
 
 const fn is_zero(value: &u32) -> bool {

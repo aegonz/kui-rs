@@ -1249,3 +1249,114 @@ fn remembered_values_write_by_name_and_read_back() {
     assert!(window.remembered().next().is_none());
     assert!(window.remember_seen.is_empty());
 }
+
+/// Keys longer than the stack formatting buffer still insert, update, read
+/// back and remove cleanly; a `Row` updated in place keeps the exact JSON
+/// shape and replaces non-row objects cleanly; non-finite `Row` updates leave
+/// the held row and its `seen` run untouched.
+#[test]
+fn long_keys_and_in_place_row_updates_preserve_exact_json() {
+    let mut window = WindowSession::default();
+    let long_key = "segment.".repeat(40); // 320 bytes > 250-byte stack limit
+    window.set_remembered(&long_key, 42, Some(Remembered::Int(10)), 1);
+    window.set_remembered(&long_key, 42, Some(Remembered::Int(20)), 2);
+    window.set_remembered(&long_key, u16::MAX, Some(Remembered::Bool(true)), 3);
+
+    window.set_remembered(
+        "list",
+        5,
+        Some(Remembered::Row {
+            row: 12,
+            within: 3.5,
+        }),
+        4,
+    );
+    window.set_remembered(
+        "list",
+        5,
+        Some(Remembered::Row {
+            row: 99,
+            within: 0.25,
+        }),
+        5,
+    );
+    window.set_remembered(
+        "list",
+        5,
+        Some(Remembered::Row {
+            row: 1234,
+            within: f32::NAN,
+        }),
+        99,
+    );
+
+    // An existing non-row two-field object is replaced cleanly when set to Row.
+    window
+        .remember
+        .insert("other/1".to_owned(), json!({ "a": 1, "b": 2 }));
+    window.set_remembered(
+        "other",
+        1,
+        Some(Remembered::Row {
+            row: 7,
+            within: 1.0,
+        }),
+        6,
+    );
+
+    let json = serde_json::to_value(&window).expect("JSON");
+    assert_eq!(json["remember"][format!("{long_key}/42")], json!(20));
+    assert_eq!(json["remember_seen"][format!("{long_key}/42")], json!(2));
+    assert_eq!(
+        json["remember"][format!("{long_key}/{}", u16::MAX)],
+        json!(true)
+    );
+    assert_eq!(
+        json["remember"]["list/5"],
+        json!({ "row": 99, "within": 0.25 })
+    );
+    assert_eq!(json["remember_seen"]["list/5"], json!(5));
+    assert_eq!(
+        json["remember"]["other/1"],
+        json!({ "row": 7, "within": 1.0 })
+    );
+
+    let read: Vec<_> = window.remembered().collect();
+    assert!(read.contains(&(long_key.as_str(), 42, Remembered::Int(20), 2)));
+    assert!(read.contains(&(long_key.as_str(), u16::MAX, Remembered::Bool(true), 3)));
+    assert!(read.contains(&(
+        "list",
+        5,
+        Remembered::Row {
+            row: 99,
+            within: 0.25
+        },
+        5
+    )));
+
+    window.set_remembered(&long_key, 42, None, 0);
+    assert!(!window.remember.contains_key(&format!("{long_key}/42")));
+    assert!(!window.remember_seen.contains_key(&format!("{long_key}/42")));
+}
+
+/// `window_mut` adds a role to `order` when `windows` already holds it from
+/// a file that omitted `order`, without clobbering the window's entries.
+#[test]
+fn window_mut_restores_missing_order_entry_without_clobbering() {
+    let mut file: SessionFile = serde_json::from_value(json!({
+        "windows": {
+            "main": { "epoch": 4, "remember": { "split": 0.5 } }
+        }
+    }))
+    .expect("loads");
+    assert!(file.order.is_empty());
+    let w = file.window_mut("main");
+    assert_eq!(w.epoch, 4);
+    assert_eq!(
+        w.remembered().collect::<Vec<_>>(),
+        [("split", 0, Remembered::Num(0.5), 0)]
+    );
+    assert_eq!(file.order, ["main"]);
+    let _ = file.window_mut("main");
+    assert_eq!(file.order, ["main"]);
+}
