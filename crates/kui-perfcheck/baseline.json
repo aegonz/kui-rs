@@ -5925,7 +5925,7 @@
       }
     },
     "widgets/field_type_2k": {
-      "wall_ns_median": 39422,
+      "wall_ns_median": 39594,
       "alloc": {
         "measured": {
           "iters": 240,
@@ -5938,7 +5938,7 @@
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "d75db2f2801d67771271470090e2284f509d310c",
+          "git_sha": "bf212871050d078c25d28a0ad339d09f2c785d2b",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -5952,7 +5952,7 @@
           "calibration_id": {
             "measured": "lane-t-field-quiet-2026-12-18"
           },
-          "captured_at_unix_s": 1797621127,
+          "captured_at_unix_s": 1797666546,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
