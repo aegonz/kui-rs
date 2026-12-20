@@ -347,9 +347,27 @@ impl Default for Run {
     }
 }
 
+/// Bitmask of [`kui_text::ALPHABET`]: every byte in the alphabet is under
+/// 64, so membership is a single shift-and-test independent of rodata
+/// alignment (unlike `ALPHABET.contains(&b)`, whose `memchr` falls out of
+/// its word path whenever the 19-byte constant lands off an 8-byte
+/// boundary).
+const ALPHABET_MASK: u64 = {
+    let mut mask = 0_u64;
+    let mut i = 0;
+    while i < kui_text::ALPHABET.len() {
+        let b = kui_text::ALPHABET[i];
+        assert!(b < 64, "kui_text::ALPHABET byte fits in a u64 bitmask");
+        mask |= 1_u64 << b;
+        i += 1;
+    }
+    mask
+};
+
 /// Whether the numeric table draws `b`.
-fn in_alphabet(b: u8) -> bool {
-    kui_text::ALPHABET.contains(&b)
+#[inline]
+const fn in_alphabet(b: u8) -> bool {
+    b < 64 && (ALPHABET_MASK & (1_u64 << b)) != 0
 }
 
 /// The text of a body's mark code past ASCII; `None` for a code that is
@@ -595,6 +613,17 @@ mod split_tests {
             pieces(&fig)
         );
         assert!(pieces(&fig).iter().filter(|p| p.starts_with('#')).count() >= 2);
+    }
+
+    #[test]
+    fn in_alphabet_matches_kui_text_alphabet_for_every_byte() {
+        for b in 0..=u8::MAX {
+            assert_eq!(
+                in_alphabet(b),
+                kui_text::ALPHABET.contains(&b),
+                "byte {b:#04x}",
+            );
+        }
     }
 
     #[test]
