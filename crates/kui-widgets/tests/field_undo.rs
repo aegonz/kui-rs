@@ -50,6 +50,8 @@ kui_core::state! {
         title: FieldState,
         /// Another state the search field is bound to while `rebound`.
         alias: FieldState,
+        /// Another state the password field is bound to while `rebound`.
+        secret_alias: FieldState,
         rebound: Local<bool>,
         /// The password field shows its text (it is no password field).
         shown: Local<bool>,
@@ -185,8 +187,13 @@ impl Component for FormScreen {
                     .entry(true)
                     .on_submit(Action::new(form, (), rename)),
             );
+            let password_state = if *ui.read(&ui.state(form).rebound) {
+                Form::secret_alias(form)
+            } else {
+                Form::password(form)
+            };
             ui.add(
-                TextField::of(Form::password(form), style)
+                TextField::of(password_state, style)
                     .secure(!shown)
                     .on_change(heard.then(|| Action::new(form, (), set_password)))
                     .on_submit(Action::new(form, (), set_password)),
@@ -287,6 +294,7 @@ impl Rig {
                 entry: NumFieldState::new(cx, Fixed::new(100, 0)),
                 title: FieldState::new(cx),
                 alias: FieldState::with_text(cx, "other"),
+                secret_alias: FieldState::with_text(cx, "cd"),
                 rebound: cx.local(false),
                 shown: cx.local(false),
                 enabled: cx.local(true),
@@ -1253,6 +1261,31 @@ fn a_field_that_shows_or_hides_its_text_keeps_undo_for_its_typing() {
     rig.keeps("hidden again");
     rig.focus(None);
     rig.passes("Old", "blurred");
+
+    // Undoing all typing in a shown field leaves only a redo; hiding it
+    // drops that redo and clears "Redo Typing" from the Edit menu.
+    let mut rig = Rig::new();
+    rig.push("Old");
+    rig.app(|form, marks| {
+        form.shown.set(marks, true);
+    });
+    rig.focus(Some(PASSWORD));
+    rig.tap(NamedKey::End);
+    rig.type_char('8');
+    rig.field_does(Command::Undo, PASSWORD, "ab", "undone before hiding");
+    assert_eq!(rig.names(), [Some("Old"), Some("Typing")]);
+    rig.app(|form, marks| {
+        form.shown.set(marks, false);
+    });
+    assert_eq!(rig.redo(), Did::Beeped, "redo dropped on hide");
+    assert_eq!(rig.texts().0[PASSWORD], "ab");
+    assert_eq!(
+        rig.names(),
+        [Some("Old"), None],
+        "stale Redo Typing cleared on hide"
+    );
+    assert_eq!(rig.undo(), ran(&["-Old"]), "Undo matches the menu");
+    assert_eq!(rig.redo(), ran(&["+Old"]), "Redo matches the menu");
 }
 
 /// An app's undo that writes the field's text back is the program's write:
@@ -1311,6 +1344,25 @@ fn a_rebind_ends_the_fields_history() {
     );
     rig.field_does(Command::Undo, ALIAS, "other", "the new state's typing");
     rig.field_does(Command::Redo, ALIAS, "otherz", "and back");
+
+    // Rebinding a focused password field drops its typing too, so Cmd-Z
+    // runs the app's edit the menu named instead of beeping.
+    let mut rig = Rig::at(PASSWORD);
+    rig.tap(NamedKey::End);
+    rig.type_char('7');
+    rig.keeps("typed into password");
+    rig.app(|form, marks| {
+        form.rebound.set(marks, true);
+    });
+    assert_eq!(
+        rig.phases.focused(),
+        Some(rig.fields[PASSWORD]),
+        "the same password field"
+    );
+    assert_eq!(rig.names(), [Some("Old"), None], "with no key");
+    rig.passes("Old", "password field rebound");
+    rig.type_char('9');
+    rig.keeps("typed into rebound password");
 }
 
 /// A program's write to a field without the focus takes no stamp: the

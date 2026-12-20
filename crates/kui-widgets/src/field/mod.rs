@@ -2973,6 +2973,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
         let rebound = self.bound.is_some_and(|bound| bound != field.source);
         if rebound {
             self.history.rebound();
+            self.typing.rebound();
             if let Some(old) = self.bound {
                 old.unplace(cx);
             }
@@ -3166,7 +3167,9 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
             // its to keep Undo for (D21), carried by the other rule.
             if secure {
                 let stamp = self.history.hide();
-                self.typing.carry(cx, stamp);
+                if self.focused {
+                    self.typing.carry(cx, stamp);
+                }
             } else {
                 let stamp = self.typing.take();
                 if self.focused

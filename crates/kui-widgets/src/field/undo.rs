@@ -125,14 +125,22 @@ impl Typing {
         }
     }
 
-    /// The field turned into a password field with typing it can no longer
-    /// undo, its newest group's `stamp`: it keeps Undo for it, as for its
-    /// own typing.
+    /// The field turned into a password field: its newest group's `stamp`,
+    /// or `None` when none remained (for instance after undoing all typing,
+    /// dropping any redo list). Keeps Undo for `stamp` when present, and
+    /// always updates the focused field's report so stale redo clears.
     pub(crate) fn carry(&mut self, cx: &mut EventCx<'_>, stamp: Option<u64>) {
-        if stamp.is_some() {
-            self.stamp = stamp;
-            cx.set_text_undo(self.report());
-        }
+        self.stamp = stamp;
+        self.recorded = false;
+        cx.set_text_undo(self.report());
+    }
+
+    /// The field was bound to another state (a rebind): what it held is
+    /// another text's.
+    pub(crate) const fn rebound(&mut self) {
+        self.stamp = None;
+        self.recorded = false;
+        self.composing = false;
     }
 
     /// The field stopped being a password field: its typing's stamp, for
