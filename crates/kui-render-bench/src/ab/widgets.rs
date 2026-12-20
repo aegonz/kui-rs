@@ -150,14 +150,13 @@ const SPINNER_TICK: &str = "widgets/spinner_tick";
 /// One busy bar moving on a page of 1,000 keys ([`BusyBarLoad`]).
 const BUSY_BAR_TICK: &str = "widgets/busy_bar_tick";
 
-/// A keystroke that opens an undo group in a focused field of 2 KiB
-/// ([`FieldTypeLoad`], [`FieldStep::Group`]).
-const FIELD_GROUP: &str = "widgets/field_group_2k";
-/// A keystroke in a focused field of 2 KiB ([`FieldTypeLoad`]).
-const FIELD_TYPE: &str = "widgets/field_type_2k";
-/// An Undo or a Redo in a focused field of 2 KiB ([`FieldTypeLoad`],
-/// [`FieldStep::Undo`]).
-const FIELD_UNDO: &str = "widgets/field_undo_2k";
+/// A text field's rows (design 2.1 §5.2): a group-opening keystroke, the
+/// common keystroke, and an Undo/Redo step ([`FieldTypeLoad`]).
+const FIELDS: &[(&str, FieldStep)] = &[
+    ("widgets/field_group_2k", FieldStep::Group),
+    ("widgets/field_type_2k", FieldStep::Type),
+    ("widgets/field_undo_2k", FieldStep::Undo),
+];
 /// A menu's hover step at 40 and 256 rows ([`MenuHoverLoad`]): name and
 /// rows.
 const MENUS: &[(&str, u32)] = &[
@@ -205,9 +204,9 @@ pub const NAMES: &[&str] = &[
     ROOM_PAINT,
     SPINNER_TICK,
     BUSY_BAR_TICK,
-    FIELD_GROUP,
-    FIELD_TYPE,
-    FIELD_UNDO,
+    FIELDS[0].0,
+    FIELDS[1].0,
+    FIELDS[2].0,
     ICON_PAINT,
     MENUS[0].0,
     MENUS[1].0,
@@ -272,30 +271,14 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
             black_box(load.frame());
         });
     }
-    if let Some(step) = [
-        (FIELD_GROUP, FieldStep::Group),
-        (FIELD_TYPE, FieldStep::Type),
-        (FIELD_UNDO, FieldStep::Undo),
-    ]
-    .into_iter()
-    .find_map(|(row, step)| (name == row).then_some(step))
-    {
+    if let Some(&(_, step)) = FIELDS.iter().find(|workload| workload.0 == name) {
         let mut load = FieldTypeLoad::of(step, Arc::new(kui_text::testing::plex_sans()));
         return measure(name, advisory, |_| {
             black_box(load.frame());
         });
     }
     if name == ICON_PAINT {
-        let fonts = kui_text::FontLibrary::builder()
-            .system_fonts(kui_text::SystemFonts::None)
-            .font_data(kui_text::testing::PLEX_SANS)
-            .default_family(kui_text::testing::PLEX_SANS_FAMILY)
-            .icon_sets(&[&kui_text::testing::TEST_ICONS])
-            .build();
-        let mut load = IconPaintLoad::new(Arc::new(fonts), kui_text::testing::TEST_ICONS.id);
-        return measure(name, advisory, |_| {
-            black_box(load.frame());
-        });
+        return run_icon_paint(name, advisory);
     }
     if let Some(&(_, count)) = MENUS.iter().find(|workload| workload.0 == name) {
         let mut load = MenuHoverLoad::new(count, Arc::new(kui_text::testing::plex_sans()));
@@ -372,6 +355,20 @@ fn run_theme(name: &str, advisory: bool) -> WorkloadRun {
     })
 }
 
+/// Run `widgets/icon_paint_1k` ([`IconPaintLoad`]).
+fn run_icon_paint(name: &str, advisory: bool) -> WorkloadRun {
+    let fonts = kui_text::FontLibrary::builder()
+        .system_fonts(kui_text::SystemFonts::None)
+        .font_data(kui_text::testing::PLEX_SANS)
+        .default_family(kui_text::testing::PLEX_SANS_FAMILY)
+        .icon_sets(&[&kui_text::testing::TEST_ICONS])
+        .build();
+    let mut load = IconPaintLoad::new(Arc::new(fonts), kui_text::testing::TEST_ICONS.id);
+    measure(name, advisory, |_| {
+        black_box(load.frame());
+    })
+}
+
 /// Run the catalog colour workload `name` (in [`COLOURS`] or
 /// [`COLOUR_THEMES`]); `None` for any other name.
 fn run_colour(name: &str, advisory: bool) -> Option<WorkloadRun> {
@@ -401,7 +398,7 @@ fn run_colour(name: &str, advisory: bool) -> Option<WorkloadRun> {
 
 #[cfg(test)]
 mod tests {
-    use super::{COLOUR_THEMES, COLOURS, DECLARED, LISTS, MENUS, NAMES, THEMES};
+    use super::{COLOUR_THEMES, COLOURS, DECLARED, FIELDS, LISTS, MENUS, NAMES, THEMES};
 
     /// Every theme and declared-part row is listed in [`NAMES`] exactly
     /// once, as `cells`' tables are.
@@ -411,6 +408,7 @@ mod tests {
             .iter()
             .map(|w| w.0)
             .chain(DECLARED.iter().map(|w| w.0))
+            .chain(FIELDS.iter().map(|w| w.0))
             .chain(LISTS.iter().map(|w| w.0))
             .chain(MENUS.iter().map(|w| w.0))
             .chain(COLOUR_THEMES.iter().map(|w| w.0))

@@ -125,12 +125,12 @@ fn words() -> String {
 /// What each frame of a [`FieldTypeLoad`] does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldStep {
-    /// `widgets/field_type_2k`: runs of [`RUN`] "x"s typed, then deleted.
+    /// `widgets/field_type_2k`: runs of 16 "x"s typed, then deleted.
     Type,
     /// `widgets/field_group_2k`: "x" and a Backspace in turn, each a group
     /// of its own.
     Group,
-    /// `widgets/field_undo_2k`: Undo and Redo in turn, of a run of [`RUN`]
+    /// `widgets/field_undo_2k`: Undo and Redo in turn, of a run of 16
     /// Backspaces.
     Undo,
 }
@@ -164,8 +164,8 @@ impl FieldTypeLoad {
     }
 
     /// The field, its text shaped from `fonts`, focused with its caret at
-    /// the end, come to rest, and warmed: [`WARM_CYCLES`] runs typed and
-    /// deleted, then for [`FieldStep::Undo`] [`WARM_UNDOS`] Undos and
+    /// the end, come to rest, and warmed: 256 runs typed and
+    /// deleted, then for [`FieldStep::Undo`] 32 Undos and
     /// Redos.
     ///
     /// # Panics
@@ -417,7 +417,7 @@ mod tests {
     use kui_core::input::{Key, NamedKey};
     use kui_core::phase::PAINT;
 
-    use super::{BYTES, FieldStep, FieldTypeLoad, RUN, WARM_CYCLES, words};
+    use super::{BYTES, FieldStep, FieldTypeLoad, RUN, WARM_CYCLES, WARM_UNDOS, words};
 
     /// The words end "mp" ([`FieldTypeLoad::check`] reads it), and are
     /// 2 KiB.
@@ -465,13 +465,16 @@ mod tests {
     }
 
     /// An undo step puts back the run's "x"s, and the next takes them away
-    /// again: Undo and Redo of the run of Backspaces, the field answering.
+    /// again: Undo and Redo of the run of Backspaces, the field answering,
+    /// past the history's 256-group depth so Undo-only would run dry.
     #[test]
     fn undo_steps_put_back_the_run_and_take_it_away() {
         let fonts = Arc::new(kui_text::testing::plex_sans());
         let mut load = FieldTypeLoad::of(FieldStep::Undo, fonts);
         assert_eq!(load.text(), words(), "warmed by whole pairs");
-        for _ in 0..4 {
+        let warm = u64::try_from(WARM_CYCLES * 2 * RUN + 2 * WARM_UNDOS).expect("a count");
+        assert!(load.phases.visits().lane(PAINT) >= warm, "warmed");
+        for _ in 0..WARM_CYCLES {
             let _ = load.frame();
             assert_eq!(load.text(), words() + &"x".repeat(RUN), "undone");
             let _ = load.frame();
