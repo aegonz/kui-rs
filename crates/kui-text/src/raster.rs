@@ -1524,8 +1524,9 @@ pub(crate) mod tests {
     /// Glyph cache keys from real shapes: three faces, sizes from 9 to 31
     /// px, every subpixel bin, synthesized italic (Tuffy has no italic
     /// face) and unhinted glyphs.
-    fn cache_keys(engine: &mut TextEngine, wanted: usize) -> Vec<CacheKey> {
+    fn cache_keys(library: &FontLibrary, wanted: usize) -> Vec<CacheKey> {
         let text = "TEMP 123.45 Wg@&%";
+        let mut fonts = library.font_system();
         let mut keys = Vec::new();
         for size in 9..32 {
             let base = TextStyle::default().font_size(size as f32);
@@ -1535,11 +1536,11 @@ pub(crate) mod tests {
                 base.font_family("IBM Plex Sans"),
                 base.font_family("IBM Plex Sans").italic(),
             ] {
-                let shaped = engine.shape_style(text, &style, None, 1.0);
-                for run in shaped.glyph_runs() {
-                    for (index, glyph) in run.glyphs().iter().enumerate() {
+                let buffer = crate::TextBuffer::new(&mut fonts, text, &style, None);
+                for run in buffer.buffer().layout_runs() {
+                    for (index, glyph) in run.glyphs.iter().enumerate() {
                         let x = index as f32 * 0.3;
-                        let mut key = glyph.physical((x, run.line_y())).cache_key;
+                        let mut key = glyph.physical((x, run.line_y), 1.0).cache_key;
                         if index % 5 == 0 {
                             key.flags |= CacheKeyFlags::DISABLE_HINTING;
                         }
@@ -1560,8 +1561,7 @@ pub(crate) mod tests {
     #[test]
     fn the_rasterizer_matches_cosmic() {
         let library = three_faces();
-        let mut engine = TextEngine::new(&library);
-        let keys = cache_keys(&mut engine, 200);
+        let keys = cache_keys(&library, 200);
         assert_eq!(keys.len(), 200);
         assert!(
             keys.iter()
@@ -1615,8 +1615,7 @@ pub(crate) mod tests {
     #[test]
     fn a_glyph_key_holds_its_cache_key() {
         let library = three_faces();
-        let mut engine = TextEngine::new(&library);
-        let keys = cache_keys(&mut engine, 200);
+        let keys = cache_keys(&library, 200);
         assert_eq!(keys.len(), 200);
         let (table, tag) = library.face_table();
         let mut held: Vec<GlyphKey> = Vec::new();
@@ -1639,8 +1638,7 @@ pub(crate) mod tests {
     #[test]
     fn raster_faces_draw_what_rasterize_draws() {
         let library = three_faces();
-        let mut engine = TextEngine::new(&library);
-        let keys = cache_keys(&mut engine, 200);
+        let keys = cache_keys(&library, 200);
         let mut faces = library.raster_faces();
         let (table, tag) = library.face_table();
         let (mut ours, mut theirs) = (GlyphRasterizer::new(), GlyphRasterizer::new());
@@ -1669,6 +1667,7 @@ pub(crate) mod tests {
     fn locate_is_the_line_origin_position_of_the_shape_alone() {
         let library = three_faces();
         let mut engine = TextEngine::new(&library);
+        let mut fonts = library.font_system();
         let tag = library.library_tag();
         let (mut glyphs, mut binned, mut flipped, mut above) = (0, 0, 0, 0);
         for scale in [1.0, 1.5, 2.0] {
@@ -1680,31 +1679,61 @@ pub(crate) mod tests {
                     base.font_family("IBM Plex Sans").letter_spacing(0.27),
                     base.font_family("IBM Plex Sans").italic(),
                 ] {
+                    let width = (90.0 * scale) as u32;
                     let shaped = engine
-                        .shape_style(
-                            "TEMP 123.45 Wg@&% one two",
-                            &style,
-                            Some((90.0 * scale) as u32),
-                            scale,
-                        )
+                        .shape_style("TEMP 123.45 Wg@&% one two", &style, Some(width), scale)
                         .clone();
-                    for run in shaped.glyph_runs() {
-                        for glyph in run.glyphs() {
-                            let (key, [x, y]) = glyph.locate(run.line_y(), run.tag);
-                            let at = glyph.physical((0.0, run.line_y()));
+                    let mut scaled = style;
+                    scaled.font_size *= scale;
+                    scaled.shape.letter_spacing *= scale;
+                    let buffer = crate::TextBuffer::with_flags(
+                        &mut fonts,
+                        "TEMP 123.45 Wg@&% one two",
+                        &scaled,
+                        Some(width as f32),
+                        hinting(scale, scaled.font_size),
+                    );
+                    for (run, cosmic_run) in shaped
+                        .glyph_runs()
+                        .iter()
+                        .zip(buffer.buffer().layout_runs())
+                    {
+                        let count = crate::buffer_cache::cluster_count(cosmic_run.glyphs);
+                        let spacing = buffer.letter_spacing();
+                        for ((glyph, (key, [x, y])), (cluster, cosmic)) in run
+                            .glyphs()
+                            .iter()
+                            .zip(run.located())
+                            .zip(crate::buffer_cache::cluster_indices(cosmic_run.glyphs))
+                        {
+                            let visual = if cosmic_run.rtl {
+                                count - 1 - cluster
+                            } else {
+                                cluster
+                            };
+                            let mut tracked = cosmic.clone();
+                            tracked.x += spacing * visual as f32;
+                            let font = fonts
+                                .get_font(tracked.font_id, tracked.font_weight)
+                                .expect("font opens");
+                            tracked.font_weight =
+                                DrawnWeight::of(font.as_swash(), tracked.font_id, fonts.db())
+                                    .at(tracked.font_weight);
+                            let at = tracked.physical((0.0, run.line_y()), 1.0);
                             let of = |cache: &CacheKey| GlyphKey::of(tag, glyph.face(), cache);
                             assert_eq!((key, [x, y]), (of(&at.cache_key), [at.x, at.y]));
                             let bin = at.cache_key.x_bin.as_float();
                             assert_eq!(bin, key.x_bin() as f32 * 0.25);
-                            // Paint draws the glyph at `locate`'s position
-                            // plus a whole-pixel origin, with `locate`'s key.
+                            // Paint draws the glyph at `located`'s position
+                            // plus a whole-pixel origin, with `located`'s key.
                             // cosmic-text resolving it at that origin instead
                             // gives the same glyph within a subpixel bin and
                             // a pixel row: f32 rounding of the origin can
                             // change the bin, and above the origin (y < 0)
                             // its truncation toward zero moves the row.
                             for (dx, dy) in [(1, 0), (7, 3), (64, 40), (1000, 250), (-20, -40)] {
-                                let moved = glyph.physical((dx as f32, run.line_y() + dy as f32));
+                                let moved =
+                                    tracked.physical((dx as f32, run.line_y() + dy as f32), 1.0);
                                 let mut same = moved.cache_key;
                                 same.x_bin = at.cache_key.x_bin;
                                 assert_eq!(of(&same), key, "moved by ({dx}, {dy})");
@@ -1750,23 +1779,46 @@ pub(crate) mod tests {
     fn located_pairs_each_glyph_with_the_baseline_of_its_run() {
         let library = three_faces();
         let mut engine = TextEngine::new(&library);
+        let mut fonts = library.font_system();
         let style = TextStyle::default().font_size(16.0);
         let shaped = engine
             .shape_style("one two three four five six", &style, Some(40), 1.0)
             .clone();
+        let buffer = crate::TextBuffer::with_flags(
+            &mut fonts,
+            "one two three four five six",
+            &style,
+            Some(40.0),
+            hinting(1.0, style.font_size),
+        );
         let runs = shaped.glyph_runs();
         assert!(runs.len() >= 3, "anchor: it wraps ({} lines)", runs.len());
         let mut last_row = None;
-        for run in runs {
+        for (run, cosmic_run) in runs.iter().zip(buffer.buffer().layout_runs()) {
             assert_eq!(run.located().len(), run.glyphs().len(), "one per glyph");
             let located: Vec<_> = run.located().collect();
             let each: Vec<_> = run
                 .glyphs()
                 .iter()
-                .map(|glyph| glyph.locate(run.line_y(), run.tag))
+                .zip(cosmic_run.glyphs.iter())
+                .map(|(glyph, cosmic)| {
+                    let mut cosmic = cosmic.clone();
+                    let font = fonts
+                        .get_font(cosmic.font_id, cosmic.font_weight)
+                        .expect("font opens");
+                    cosmic.font_weight =
+                        DrawnWeight::of(font.as_swash(), cosmic.font_id, fonts.db())
+                            .at(cosmic.font_weight);
+                    let phys = cosmic.physical((0.0, run.line_y()), 1.0);
+                    (
+                        GlyphKey::of(run.tag, glyph.face(), &phys.cache_key),
+                        [phys.x, phys.y],
+                    )
+                })
                 .collect();
             assert_eq!(located, each, "at the run's baseline");
             let row = located.first().expect("a glyph on every line").1[1];
+            assert_eq!(row, run.baseline());
             if let Some(last) = last_row {
                 assert!(
                     row >= last + 10,

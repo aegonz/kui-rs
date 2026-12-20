@@ -649,17 +649,17 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn symbol_faces(library: &FontLibrary, text: &str) -> Vec<Option<String>> {
         let mut engine = crate::TextEngine::new(library);
+        let (table, _) = library.face_table();
         let shaped = Arc::clone(engine.shape_style(text, &crate::TextStyle::default(), None, 1.0));
         shaped
             .glyph_runs
             .iter()
-            .flat_map(|run| run.glyphs.iter())
-            .map(|glyph| {
-                let key = glyph.physical((0.0, 0.0)).cache_key;
-                (key.glyph_id != 0).then(|| {
-                    library
-                        .db
-                        .face(key.font_id)
+            .flat_map(crate::GlyphRun::located)
+            .map(|(key, _)| {
+                (key.glyph_id() != 0).then(|| {
+                    table
+                        .id_of(key.face_index())
+                        .and_then(|id| library.db.face(id))
                         .and_then(|face| face.families.first())
                         .map(|(name, _)| name.clone())
                         .unwrap_or_default()

@@ -164,7 +164,7 @@ fn glyphs(library: &FontLibrary, style: &TextStyle, text: &str) -> Vec<(u16, f32
         .glyph_runs
         .iter()
         .flat_map(|run| &run.glyphs)
-        .map(|glyph| (glyph.layout().glyph_id, glyph.layout().w))
+        .map(|glyph| (glyph.place().0.glyph_id(), glyph.w()))
         .collect()
 }
 
@@ -739,7 +739,7 @@ fn layouts(shaped: &ShapedText) -> Vec<[u32; 2]> {
     shaped.glyph_runs[0]
         .glyphs
         .iter()
-        .map(|glyph| [glyph.layout().x.to_bits(), glyph.layout().w.to_bits()])
+        .map(|glyph| [glyph.x().to_bits(), glyph.w().to_bits()])
         .collect()
 }
 
@@ -896,13 +896,12 @@ fn a_morx_face_is_rejected_whole() {
 /// offsets, as bits.
 fn laid(library: &FontLibrary, style: &TextStyle, text: &str) -> Vec<[u32; 5]> {
     let mut fonts = library.font_system();
-    let shaped = ShapedText::from_buffer(&TextBuffer::new(&mut fonts, text, style, None));
-    shaped
-        .glyph_runs
-        .iter()
-        .flat_map(|run| &run.glyphs)
-        .map(|glyph| {
-            let layout = glyph.layout();
+    let buffer = TextBuffer::new(&mut fonts, text, style, None);
+    buffer
+        .buffer()
+        .layout_runs()
+        .flat_map(|run| run.glyphs)
+        .map(|layout| {
             [
                 u32::from(layout.glyph_id),
                 layout.x.to_bits(),
@@ -1550,8 +1549,8 @@ fn engines_of_one_library_share_one_proof() {
     assert_eq!(slanted_table.flags(), CacheKeyFlags::FAKE_ITALIC);
     // Control: the flag is the one cosmic-text sets on the shape.
     let shaped = engine.shape("12", slanted, None, 1.0).expect("registered");
-    let glyph = shaped.glyph_runs[0].glyphs[0].layout();
-    assert_eq!(glyph.cache_key_flags, slanted_table.flags());
+    let glyph = shaped.glyph_runs[0].glyphs[0];
+    assert_eq!(glyph.place().0.flags(), slanted_table.flags());
     assert_eq!(slanted_table.with_flags(CacheKeyFlags::empty()), upright);
 }
 
@@ -1609,11 +1608,12 @@ fn the_table_places_long_strings_at_the_shapes_width() {
         let right = table
             .place(text.as_bytes(), size, &mut out)
             .unwrap_or_else(|| panic!("{text:?}: the table places every byte"));
-        let shaped = engine_shape(&mut fonts, text, &scaled, scale);
+        let (buffer, shaped) = engine_shape_with_buffer(&mut fonts, text, &scaled, scale);
         let line_height = size * scaled.shape.line_height;
         assert_eq!(
             differs(
                 &table,
+                &buffer,
                 &shaped,
                 &out[..text.len()],
                 right,
@@ -1663,9 +1663,17 @@ fn judge(table: &NumericFace, library: &FontLibrary, style: &TextStyle, longest:
                 return;
             }
             judged.compared += 1;
-            let shaped = engine_shape(&mut fonts, text, &scaled, scale);
+            let (buffer, shaped) = engine_shape_with_buffer(&mut fonts, text, &scaled, scale);
             let placed = &out[..bytes.len()];
-            if let Some(why) = differs(table, &shaped, placed, right, (size, scale), line_height) {
+            if let Some(why) = differs(
+                table,
+                &buffer,
+                &shaped,
+                placed,
+                right,
+                (size, scale),
+                line_height,
+            ) {
                 judged
                     .mismatches
                     .push(format!("{text:?} at {size} px: {why}"));
@@ -1684,14 +1692,29 @@ fn engine_shape(
     scaled: &TextStyle,
     scale: f32,
 ) -> ShapedText {
+    engine_shape_with_buffer(fonts, text, scaled, scale).1
+}
+
+/// Like [`engine_shape`], also returning the cosmic [`TextBuffer`] so
+/// [`differs`] can check both cosmic layout fields (`x_offset`, `y_offset`,
+/// `y`, `font_id`) and the compact `PositionedGlyph` fields + kept place.
+fn engine_shape_with_buffer(
+    fonts: &mut cosmic_text::FontSystem,
+    text: &str,
+    scaled: &TextStyle,
+    scale: f32,
+) -> (TextBuffer, ShapedText) {
     let hinting = crate::raster::hinting(scale, scaled.font_size);
-    ShapedText::from_buffer(&TextBuffer::with_flags(fonts, text, scaled, None, hinting))
+    let buffer = TextBuffer::with_flags(fonts, text, scaled, None, hinting);
+    let shaped = ShapedText::from_buffer(&buffer);
+    (buffer, shaped)
 }
 
 /// How `placed` differs from `shaped`, if it does: `size` in device
 /// pixels at `scale`.
 fn differs(
     table: &NumericFace,
+    buffer: &TextBuffer,
     shaped: &ShapedText,
     placed: &[GlyphPlace],
     right: f32,
@@ -1701,8 +1724,16 @@ fn differs(
     let [run] = shaped.glyph_runs.as_slice() else {
         return Some(format!("{} lines", shaped.glyph_runs.len()));
     };
-    if run.glyphs.len() != placed.len() {
-        return Some(format!("{} glyphs", run.glyphs.len()));
+    let mut cosmic_runs = buffer.buffer().layout_runs();
+    let (Some(cosmic_run), None) = (cosmic_runs.next(), cosmic_runs.next()) else {
+        return Some("cosmic layout run count mismatch".into());
+    };
+    if run.glyphs.len() != placed.len() || cosmic_run.glyphs.len() != placed.len() {
+        return Some(format!(
+            "{}/{} glyphs",
+            run.glyphs.len(),
+            cosmic_run.glyphs.len()
+        ));
     }
     let baseline = table.baseline(size, line_height);
     if run.line_y.to_bits() != baseline.to_bits() {
@@ -1711,13 +1742,18 @@ fn differs(
     if shaped.size.width != right.ceil() {
         return Some(format!("width {} against {right}", shaped.size.width));
     }
-    for (position, (glyph, ours)) in run.glyphs.iter().zip(placed).enumerate() {
-        let theirs = glyph.layout();
+    for (position, ((glyph, theirs), ours)) in run
+        .glyphs
+        .iter()
+        .zip(cosmic_run.glyphs.iter())
+        .zip(placed)
+        .enumerate()
+    {
         let same = |a: f32, b: f32| a.to_bits() == b.to_bits();
         let fields = [
             ("glyph", theirs.glyph_id == ours.glyph),
-            ("x", same(theirs.x, ours.x)),
-            ("w", same(theirs.w, ours.w)),
+            ("x", same(theirs.x, ours.x) && same(glyph.x(), ours.x)),
+            ("w", same(theirs.w, ours.w) && same(glyph.w(), ours.w)),
             ("x_offset", same(theirs.x_offset, ours.x_offset)),
             ("y_offset", same(theirs.y_offset, ours.y_offset)),
             ("y", same(theirs.y, 0.0)),
@@ -1732,7 +1768,9 @@ fn differs(
             ("size", same(theirs.font_size, size)),
             (
                 "bytes",
-                (theirs.start, theirs.end) == (position, position + 1),
+                (theirs.start, theirs.end) == (position, position + 1)
+                    && (glyph.start(), glyph.end()) == (position, position + 1)
+                    && !glyph.is_rtl(),
             ),
         ];
         if let Some((field, _)) = fields.iter().find(|(_, equal)| !equal) {
@@ -1743,9 +1781,9 @@ fn differs(
         let ours = table.locate(ours, size, scale, baseline);
         // A shape made outside an engine names no face: name it as the
         // engine that copied the table would.
-        let mut named = glyph.clone();
+        let mut named = *glyph;
         named.set_face(table.tag, table.index);
-        let theirs = named.locate(run.line_y, table.tag);
+        let theirs = named.place();
         if ours != theirs {
             return Some(format!(
                 "glyph {position}: located {ours:?} against {theirs:?}"

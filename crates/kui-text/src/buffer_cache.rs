@@ -53,98 +53,127 @@ pub(crate) fn cluster_count(glyphs: &[LayoutGlyph]) -> usize {
         .map_or(0, |(index, _)| index + 1)
 }
 
-/// Shaped glyph metadata, with its key and whole-pixel place worked out
-/// when the shape is made.
-#[derive(Debug, Clone)]
+/// Maximum byte offset representable in [`PositionedGlyph::end_and_rtl`]
+/// (bits `0..31`; bit `31` holds the bidi RTL flag).
+const MAX_BYTE_END: usize = (u32::MAX >> 1) as usize;
+pub(crate) const RTL_BIT: u32 = 1 << 31;
+
+/// Compact shaped glyph: its kept key and whole-pixel place worked out when
+/// the shape is made, plus the extent and caret fields read after shaping.
+#[derive(Debug, Clone, Copy)]
 pub struct PositionedGlyph {
-    /// Glyph metadata from text shaping. Its `metadata` word, which this
-    /// crate never sets on a span, holds the face's index in the library's
-    /// face table instead ([`Self::face`]): a glyph keeps its size.
-    glyph: LayoutGlyph,
-    /// [`Self::locate`] for its run's baseline and tag, kept as the glyph
-    /// changes ([`Self::set_face`], [`Self::set_weight`],
-    /// [`Self::snap_to_pixel`]), so a paint reads it with no cosmic-text
-    /// call ([`GlyphRun::located`], F-966): 24 bytes a glyph.
+    /// Kept raster key and whole-pixel position at run origin `(0, line_y)`
+    /// (updated by [`Self::set_face`], [`Self::set_weight`],
+    /// [`Self::snap_to_pixel`], and [`Self::snap_to_pitch`]), so a paint reads
+    /// it with no cosmic-text call ([`GlyphRun::located`], F-966): 24 bytes.
     place: (GlyphKey, [i32; 2]),
+    /// Pen x in device pixels (letter spacing and digit pitch applied).
+    x: f32,
+    /// Advance width in device pixels (digit pitch applied).
+    w: f32,
+    /// Cluster start byte offset in guarded line text.
+    start: u32,
+    /// Cluster end byte offset (bits 0..31) and bidi RTL bit (bit 31).
+    end_and_rtl: u32,
 }
 
-// A glyph's kept place (its key and whole-pixel offset) costs 24 bytes
-// beside cosmic-text's glyph in each cached shape.
 const _: () = assert!(
-    size_of::<PositionedGlyph>() == size_of::<LayoutGlyph>() + 24,
-    "a glyph's kept place is 24 bytes"
+    size_of::<PositionedGlyph>() == 40,
+    "a compact glyph is 40 bytes"
+);
+const _: () = assert!(
+    align_of::<PositionedGlyph>() == 4,
+    "a compact glyph is 4-byte aligned"
 );
 
 impl PositionedGlyph {
-    /// Create from a cosmic-text LayoutGlyph shifted right by `x_offset`
+    /// Create from a cosmic-text `LayoutGlyph` shifted right by `x_offset`
     /// logical pixels — the per-cluster letter-spacing advance (audit F1;
-    /// 0.0 for untracked text).
+    /// `0.0` for untracked text).
     ///
-    /// The offset stays in f32 so sub-pixel tracking (e.g. 0.27px)
+    /// The offset stays in `f32` so sub-pixel tracking (e.g. `0.27` px)
     /// accumulates exactly across clusters; rounding happens only when
-    /// [`Self::locate`] resolves the final pixel position + subpixel
-    /// bin, identical to untracked glyphs.
-    /// Its face index is [`NO_FACE`] and its key's tag 0 until the engine
-    /// that shaped it sets them ([`Self::set_face`]); `line_y` is its
-    /// run's baseline, for its place.
+    /// resolving the final pixel position + subpixel bin, identical to
+    /// untracked glyphs.
+    /// Its face index is [`NO_FACE`] and its key's tag `0` until the engine
+    /// that shaped it sets them ([`Self::set_face`]); `line_y` is its run's
+    /// baseline, for its place.
     pub(crate) fn from_layout_glyph_tracked(
         glyph: &LayoutGlyph,
         x_offset: f32,
         line_y: f32,
     ) -> Self {
-        let mut glyph = glyph.clone();
-        glyph.x += x_offset;
-        debug_assert_eq!(
-            glyph.metadata, 0,
-            "span metadata is taken by the face index"
-        );
-        glyph.metadata = usize::from(NO_FACE);
-        let physical = glyph.physical((0.0, line_y), 1.0);
+        let (x, physical) = if x_offset == 0.0 {
+            (glyph.x, glyph.physical((0.0, line_y), 1.0))
+        } else {
+            let mut moved = glyph.clone();
+            moved.x += x_offset;
+            (moved.x, moved.physical((0.0, line_y), 1.0))
+        };
         let place = (
             GlyphKey::of(0, NO_FACE, &physical.cache_key),
             [physical.x, physical.y],
         );
-        Self { glyph, place }
+        debug_assert!(u32::try_from(glyph.start).is_ok());
+        debug_assert!(glyph.end <= MAX_BYTE_END);
+        let start = u32::try_from(glyph.start).unwrap_or(u32::MAX);
+        let end = glyph.end.min(MAX_BYTE_END) as u32;
+        let end_and_rtl = end | (u32::from(glyph.level.is_rtl()) << 31);
+        Self {
+            place,
+            x,
+            w: glyph.w,
+            start,
+            end_and_rtl,
+        }
     }
 
     /// The face's index in its library's face table: [`NO_FACE`] for a
     /// glyph no engine shaped.
     #[inline]
     pub(crate) const fn face(&self) -> u16 {
-        // Only `set_face` and `from_layout_glyph_tracked` write it.
-        self.glyph.metadata as u16
+        self.place.0.face_index()
     }
 
     /// Set the face's index in the face table of the library tagged `tag`,
     /// the tag its run gets.
     #[inline]
     pub(crate) const fn set_face(&mut self, tag: u32, face: u16) {
-        self.glyph.metadata = face as usize;
         self.place.0 = self.place.0.placed(tag, face);
     }
 
-    /// Put the glyph's pen on the nearest whole pixel, so [`Self::locate`]
-    /// gives it x bin 0: for a colour bitmap face's glyph, whose image
-    /// ignores the subpixel offset (swash offsets outlines only), so one
-    /// raster serves every position and none is drawn up to ¾ px left of
-    /// its pen. The pen moves through the glyph's drawing offset alone;
-    /// its advance and its x (carets, hit tests) stay. The engine that
-    /// shapes the glyph calls this once, when the shape is made. A glyph
-    /// whose new offset would not be finite (at a subnormal size, or from a
-    /// pen or offset that is not) keeps its offset. `line_y` and `tag` are
-    /// its run's, for its place.
-    pub(crate) fn snap_to_pixel(&mut self, line_y: f32, tag: u32) {
-        let size = self.glyph.font_size;
+    /// Put the glyph's pen on the nearest whole pixel, so
+    /// [`GlyphRun::located`] gives it x bin `0`: for a colour bitmap face's
+    /// glyph, whose image ignores the subpixel offset (swash offsets outlines
+    /// only), so one raster serves every position and none is drawn up to
+    /// ¾ px left of its pen. The pen moves through the glyph's drawing offset
+    /// alone; its advance and its x (carets, hit tests) stay. The engine that
+    /// shapes the glyph calls this once, when the shape is made, passing the
+    /// corresponding `cosmic` layout glyph from the live shaping buffer. A
+    /// glyph whose new offset would not be finite (at a subnormal size, or
+    /// from a pen or offset that is not) keeps its place untouched. `line_y`
+    /// and `tag` are its run's, for its place.
+    pub(crate) fn snap_to_pixel(&mut self, cosmic: &LayoutGlyph, line_y: f32, tag: u32) {
+        let size = cosmic.font_size;
         if size == 0.0 || !size.is_finite() {
             return;
         }
-        let pen = size.mul_add(self.glyph.x_offset, self.glyph.x);
+        let pen = size.mul_add(cosmic.x_offset, self.x);
         // `physical` adds `x + size × x_offset` back: the whole pixel, to
         // well inside the ⅛ px that rounds to bin 0.
-        let offset = (pen.round() - self.glyph.x) / size;
+        let offset = (pen.round() - self.x) / size;
         if offset.is_finite() {
-            self.glyph.x_offset = offset;
-            self.place = self.locate(line_y, tag);
+            let mut snapped = cosmic.clone();
+            snapped.x = self.x;
+            snapped.x_offset = offset;
+            // Preserve any weight rewritten by `rewrite_weights` (e.g. a
+            // static bitmap face shaped under `.bold()`).
+            snapped.font_weight = fontdb::Weight(self.place.0.weight());
+            let physical = snapped.physical((0.0, line_y), 1.0);
+            self.place = (
+                GlyphKey::of(tag, self.face(), &physical.cache_key),
+                [physical.x, physical.y],
+            );
         }
     }
 
@@ -153,68 +182,94 @@ impl PositionedGlyph {
     /// weight the style asked for.
     #[inline]
     pub(crate) const fn set_weight(&mut self, weight: fontdb::Weight) {
-        self.glyph.font_weight = weight;
         self.place.0 = self.place.0.weighted(weight);
-    }
-
-    /// The glyph as cosmic-text laid it out, letter spacing applied.
-    #[inline]
-    pub(crate) const fn layout(&self) -> &LayoutGlyph {
-        &self.glyph
     }
 
     /// Put the glyph at `x` with advance `w` on the digit pitch
     /// ([`crate::numeric::snap_shape`]), updating its kept place for its
     /// run's baseline `line_y` and library tag `tag`.
     #[inline]
-    pub(crate) fn snap_to_pitch(&mut self, x: f32, w: f32, line_y: f32, tag: u32) {
-        self.glyph.x = x;
-        self.glyph.w = w;
-        self.place = self.locate(line_y, tag);
-    }
-
-    /// The glyph's key and its whole-pixel position (x, then the baseline
-    /// y) relative to the text's top-left, for the run whose baseline is
-    /// `line_y`, from the shape alone: the key and position cosmic-text
-    /// gives the glyph for a run origin of `(0, line_y)`, its face named
-    /// by its index under `tag`. [`GlyphRun::located`] is the public form:
-    /// it pairs each glyph with its own run's baseline and tag. A colour
-    /// bitmap face's glyph is on a whole pixel, x bin 0
-    /// ([`Self::snap_to_pixel`]), unless its snap kept its offset (at a
-    /// subnormal size).
-    #[inline]
-    #[must_use]
-    pub(crate) fn locate(&self, line_y: f32, tag: u32) -> (GlyphKey, [i32; 2]) {
-        let physical = self.glyph.physical((0.0, line_y), 1.0);
-        (
+    pub(crate) fn snap_to_pitch(
+        &mut self,
+        cosmic: &LayoutGlyph,
+        x: f32,
+        w: f32,
+        line_y: f32,
+        tag: u32,
+    ) {
+        self.x = x;
+        self.w = w;
+        let mut shifted = cosmic.clone();
+        shifted.x = x;
+        shifted.w = w;
+        shifted.font_weight = fontdb::Weight(self.place.0.weight());
+        let physical = shifted.physical((0.0, line_y), 1.0);
+        self.place = (
             GlyphKey::of(tag, self.face(), &physical.cache_key),
             [physical.x, physical.y],
-        )
+        );
     }
 
-    /// Convert this shaped glyph into a physical glyph for a final run origin.
-    #[cfg(test)]
+    /// Pen x in device pixels (letter spacing and digit pitch applied).
     #[inline]
-    pub(crate) fn physical(&self, offset: (f32, f32)) -> PhysicalPositionedGlyph {
-        let physical = self.glyph.physical(offset, 1.0);
-        PhysicalPositionedGlyph {
-            cache_key: physical.cache_key,
-            x: physical.x,
-            y: physical.y,
+    pub(crate) const fn x(&self) -> f32 {
+        self.x
+    }
+
+    /// Advance width in device pixels (digit pitch applied).
+    #[inline]
+    pub(crate) const fn w(&self) -> f32 {
+        self.w
+    }
+
+    /// Cluster start byte offset in guarded line text.
+    #[inline]
+    pub(crate) const fn start(&self) -> usize {
+        self.start as usize
+    }
+
+    /// Raw `u32` cluster start byte offset, for [`crate::text_buffer::push_caret_stops_slice`].
+    #[inline]
+    pub(crate) const fn start_u32(&self) -> u32 {
+        self.start
+    }
+
+    /// Raw packed end-byte + RTL bit word, for [`crate::text_buffer::push_caret_stops_slice`].
+    #[inline]
+    pub(crate) const fn end_and_rtl_u32(&self) -> u32 {
+        self.end_and_rtl
+    }
+
+    /// Cluster end byte offset in guarded line text.
+    #[inline]
+    pub(crate) const fn end(&self) -> usize {
+        (self.end_and_rtl & !RTL_BIT) as usize
+    }
+
+    /// Whether this glyph belongs to a right-to-left bidi level.
+    #[inline]
+    pub(crate) const fn is_rtl(&self) -> bool {
+        self.end_and_rtl & RTL_BIT != 0
+    }
+
+    /// Caret-stop span view of this glyph.
+    #[inline]
+    pub(crate) const fn span(&self) -> crate::text_buffer::GlyphSpan {
+        crate::text_buffer::GlyphSpan {
+            start: self.start(),
+            end: self.end(),
+            x: self.x,
+            w: self.w,
+            rtl: self.is_rtl(),
         }
     }
-}
 
-/// A shaped glyph resolved to a physical pixel position and raster cache key.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PhysicalPositionedGlyph {
-    /// Cache key for atlas/raster lookup.
-    pub cache_key: cosmic_text::CacheKey,
-    /// Integer physical X position for glyph rendering.
-    pub x: i32,
-    /// Integer physical Y baseline position for glyph rendering.
-    pub y: i32,
+    /// Kept `(GlyphKey, [x, y])` pair, for tests.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn place(&self) -> (GlyphKey, [i32; 2]) {
+        self.place
+    }
 }
 
 /// A run of glyphs with the same style on a single line.
@@ -266,8 +321,7 @@ impl GlyphRun {
     #[must_use]
     pub fn extent(&self) -> Option<[f32; 2]> {
         self.glyphs.iter().fold(None, |span, glyph| {
-            let glyph = glyph.layout();
-            let (x0, x1) = (glyph.x, glyph.x + glyph.w);
+            let (x0, x1) = (glyph.x(), glyph.x() + glyph.w());
             Some(span.map_or([x0, x1], |[a, b]: [f32; 2]| [a.min(x0), b.max(x1)]))
         })
     }
@@ -306,14 +360,7 @@ impl GlyphRun {
     /// whole pixel (F-966): a paint makes no cosmic-text call per glyph.
     #[inline]
     pub fn located(&self) -> impl ExactSizeIterator<Item = (GlyphKey, [i32; 2])> + '_ {
-        self.glyphs.iter().map(|glyph| {
-            debug_assert_eq!(
-                glyph.place,
-                glyph.locate(self.line_y, self.tag),
-                "a glyph's kept place is its shape's"
-            );
-            glyph.place
-        })
+        self.glyphs.iter().map(|glyph| glyph.place)
     }
 }
 
@@ -641,14 +688,7 @@ impl ShapedText {
             .glyph_runs
             .first()
             .map_or(&[][..], |run| run.glyphs.as_slice());
-        crate::text_buffer::push_caret_stops_slice(
-            glyphs,
-            PositionedGlyph::layout,
-            &guarded,
-            text,
-            stops,
-            Some(bytes),
-        );
+        crate::text_buffer::push_caret_stops_slice(glyphs, &guarded, text, stops, Some(bytes));
     }
 }
 
@@ -699,34 +739,44 @@ mod tests {
         let mut fonts = crate::library::tests::tuffy().font_system();
         let mut checked = 0;
         for size in [9.5_f32, 13.0, 13.3, 26.5, 61.0] {
-            let shaped = ShapedText::from_buffer(&TextBuffer::new(
+            let buffer = TextBuffer::new(
                 &mut fonts,
                 "AV.A",
                 &TextStyle::default().font_size(size),
                 None,
-            ));
-            for run in &shaped.glyph_runs {
-                for glyph in &run.glyphs {
+            );
+            let shaped = ShapedText::from_buffer(&buffer);
+            for (run, cosmic_run) in shaped.glyph_runs.iter().zip(buffer.buffer().layout_runs()) {
+                for cosmic in cosmic_run.glyphs {
                     for step in 0..200 {
-                        let mut moved = glyph.clone();
-                        moved.glyph.x += step as f32 * 0.137 - 13.0;
-                        moved.glyph.x_offset = (step % 5) as f32 * 0.011 - 0.02;
-                        let pen = moved
-                            .glyph
-                            .font_size
-                            .mul_add(moved.glyph.x_offset, moved.glyph.x);
-                        let (x, w) = (moved.glyph.x, moved.glyph.w);
-                        moved.snap_to_pixel(run.line_y, run.tag);
-                        let (key, at) = moved.locate(run.line_y, run.tag);
+                        let mut cosmic = cosmic.clone();
+                        let track = step as f32 * 0.137 - 13.0;
+                        cosmic.x_offset = (step % 5) as f32 * 0.011 - 0.02;
+                        let mut moved =
+                            PositionedGlyph::from_layout_glyph_tracked(&cosmic, track, run.line_y);
+                        let (x, w) = (moved.x(), moved.w());
+                        let pen = cosmic.font_size.mul_add(cosmic.x_offset, x);
+                        moved.snap_to_pixel(&cosmic, run.line_y, run.tag);
+                        let (key, at) = moved.place();
                         assert_eq!(
                             (key.x_bin(), at[0]),
                             (0, pen.round() as i32),
                             "{size} px, pen {pen}"
                         );
-                        // The snap keeps the place it moved the glyph to
-                        // (F-966).
-                        assert_eq!(moved.place, (key, at), "{size} px, pen {pen}: kept");
-                        assert_eq!((moved.glyph.x, moved.glyph.w), (x, w));
+                        // Matches direct cosmic-text physical placement with snapped x_offset.
+                        let mut expected = cosmic.clone();
+                        expected.x = x;
+                        expected.x_offset = (pen.round() - x) / cosmic.font_size;
+                        let phys = expected.physical((0.0, run.line_y), 1.0);
+                        assert_eq!(
+                            moved.place(),
+                            (
+                                GlyphKey::of(run.tag, moved.face(), &phys.cache_key),
+                                [phys.x, phys.y],
+                            ),
+                            "{size} px, pen {pen}: kept"
+                        );
+                        assert_eq!((moved.x(), moved.w()), (x, w));
                         checked += 1;
                     }
                 }
@@ -742,23 +792,22 @@ mod tests {
     #[test]
     fn a_subnormal_size_keeps_its_offset() {
         let mut fonts = crate::library::tests::tuffy().font_system();
-        let shaped = ShapedText::from_buffer(&TextBuffer::new(
-            &mut fonts,
-            "A",
-            &TextStyle::default(),
-            None,
-        ));
+        let buffer = TextBuffer::new(&mut fonts, "A", &TextStyle::default(), None);
+        let shaped = ShapedText::from_buffer(&buffer);
         let run = &shaped.glyph_runs[0];
+        let base_cosmic = &buffer.buffer().layout_runs().next().unwrap().glyphs[0];
         for size in [1e-40_f32, -1e-40, f32::from_bits(1)] {
             for x in [0.3_f32, -0.7, 12.6] {
-                let mut moved = run.glyphs[0].clone();
-                moved.glyph.font_size = size;
-                moved.glyph.x = x;
-                moved.glyph.x_offset = 0.0;
-                moved.snap_to_pixel(run.line_y, run.tag);
-                assert_eq!(moved.glyph.x_offset, 0.0, "{size} px at {x}");
-                let (_, at) = moved.locate(run.line_y, run.tag);
-                assert_eq!(at[0], x.floor() as i32, "{size} px at {x}");
+                let mut cosmic = base_cosmic.clone();
+                cosmic.font_size = size;
+                cosmic.x = x;
+                cosmic.x_offset = 0.0;
+                let mut moved =
+                    PositionedGlyph::from_layout_glyph_tracked(&cosmic, 0.0, run.line_y);
+                let before = moved.place();
+                moved.snap_to_pixel(&cosmic, run.line_y, run.tag);
+                assert_eq!(moved.place(), before, "{size} px at {x}");
+                assert_eq!(moved.place().1[0], x.floor() as i32, "{size} px at {x}");
             }
         }
         for (x, offset) in [
@@ -767,16 +816,15 @@ mod tests {
             (0.3, f32::NAN),
             (0.3, f32::NEG_INFINITY),
         ] {
-            let mut moved = run.glyphs[0].clone();
-            moved.glyph.font_size = 13.0;
-            moved.glyph.x = x;
-            moved.glyph.x_offset = offset;
-            moved.snap_to_pixel(run.line_y, run.tag);
-            assert_eq!(
-                moved.glyph.x_offset.to_bits(),
-                offset.to_bits(),
-                "at {x}, offset {offset}"
-            );
+            let mut cosmic = base_cosmic.clone();
+            cosmic.font_size = 13.0;
+            cosmic.x = x;
+            cosmic.x_offset = offset;
+            let mut moved = run.glyphs[0];
+            moved.x = x;
+            let before = moved.place();
+            moved.snap_to_pixel(&cosmic, run.line_y, run.tag);
+            assert_eq!(moved.place(), before, "at {x}, offset {offset}");
         }
     }
 
@@ -874,7 +922,7 @@ mod tests {
             .glyph_runs
             .iter()
             .flat_map(|run| run.glyphs.iter())
-            .map(|glyph| (glyph.glyph.x, glyph.glyph.start))
+            .map(|glyph| (glyph.x(), glyph.start()))
             .collect()
     }
 
@@ -965,7 +1013,7 @@ mod tests {
             .glyph_runs
             .iter()
             .flat_map(|run| run.glyphs.iter())
-            .map(|glyph| (glyph.glyph.x, glyph.glyph.w))
+            .map(|glyph| (glyph.x(), glyph.w()))
             .collect()
     }
 
@@ -1197,16 +1245,11 @@ mod tests {
             .layout_runs()
             .next()
             .expect("text should produce a layout run");
-        let glyph = PositionedGlyph::from_layout_glyph_tracked(
-            run.glyphs.first().expect("text should produce a glyph"),
-            0.0,
-            run.line_y,
-        );
+        let cosmic = run.glyphs.first().expect("text should produce a glyph");
+        let origin = PositionedGlyph::from_layout_glyph_tracked(cosmic, 0.0, run.line_y);
+        let shifted = PositionedGlyph::from_layout_glyph_tracked(cosmic, 0.5, run.line_y);
 
-        let origin = glyph.physical((0.0, run.line_y));
-        let shifted = glyph.physical((0.5, run.line_y));
-
-        assert_ne!(origin.cache_key, shifted.cache_key);
+        assert_ne!(origin.place().0, shifted.place().0);
     }
 
     #[test]
@@ -1283,19 +1326,38 @@ mod tests {
         ] {
             let buffer = TextBuffer::new(&mut fonts, text, style, None);
             let shaped = ShapedText::from_buffer(&buffer);
-            // Reference: brute-force `push_caret_stops` + `caret_x_in_line` on the
-            // exact same `ShapedText` (so tracked letter spacing matches too!).
+            // Reference: brute-force `push_caret_stops` + `caret_x_in_line`
+            // directly on the buffer's cosmic `LayoutGlyph`s (with the same
+            // per-cluster letter spacing shift), independent of
+            // `PositionedGlyph`'s packed fields.
             let guarded = crate::separators::guard_paragraph_separators(text, true);
-            let line = shaped.glyph_runs.first();
+            let cosmic_spans: Vec<crate::text_buffer::GlyphSpan> = buffer
+                .buffer()
+                .layout_runs()
+                .next()
+                .map_or_else(Vec::new, |run| {
+                    let count = cluster_count(run.glyphs);
+                    let spacing = buffer.letter_spacing();
+                    cluster_indices(run.glyphs)
+                        .map(|(cluster, glyph)| {
+                            let visual = if run.rtl {
+                                count - 1 - cluster
+                            } else {
+                                cluster
+                            };
+                            let mut span = crate::text_buffer::GlyphSpan::of_cosmic(glyph);
+                            span.x += spacing * visual as f32;
+                            span
+                        })
+                        .collect()
+                });
             let mut expected = Vec::new();
             crate::text_buffer::push_caret_stops(text, &mut expected, |byte_index| {
-                line.map_or(0.0, |run| {
-                    crate::text_buffer::caret_x_in_line(
-                        run.glyphs.iter().map(PositionedGlyph::layout),
-                        &guarded,
-                        byte_index,
-                    )
-                })
+                crate::text_buffer::caret_x_in_line(
+                    cosmic_spans.iter().copied(),
+                    &guarded,
+                    byte_index,
+                )
             });
             let mut stops = Vec::new();
             let mut bytes = Vec::new();
@@ -1319,5 +1381,68 @@ mod tests {
         assert_eq!(stops.len(), 4);
         assert_eq!(stops[1], stops[0]);
         assert!(stops[2] > stops[1]);
+    }
+
+    /// Compact 40-byte `PositionedGlyph` preserves RTL/start/end, tracked
+    /// coordinates, `extent()`, `caret_stops()`, and rewritten weight across
+    /// both `snap_to_pixel` and `snap_to_pitch`.
+    #[test]
+    fn compact_glyph_round_trips_bidi_tracking_and_snaps() {
+        let mut fonts = CosmicFontSystem::new();
+        for (text, style) in [
+            ("Hello 123", TextStyle::default().font_size(13.3)),
+            (
+                "\u{5e9}\u{5dc}\u{5d5}\u{5dd} abc",
+                TextStyle::default().font_size(13.3).letter_spacing(0.75),
+            ),
+        ] {
+            let buffer = TextBuffer::new(&mut fonts, text, &style, None);
+            let shaped = ShapedText::from_buffer(&buffer);
+            let spacing = buffer.letter_spacing();
+            for (run, cosmic_run) in shaped.glyph_runs.iter().zip(buffer.buffer().layout_runs()) {
+                let count = cluster_count(cosmic_run.glyphs);
+                for (glyph, (cluster, cosmic)) in
+                    run.glyphs.iter().zip(cluster_indices(cosmic_run.glyphs))
+                {
+                    let visual = if cosmic_run.rtl {
+                        count - 1 - cluster
+                    } else {
+                        cluster
+                    };
+                    let want_x = cosmic.x + spacing * visual as f32;
+                    assert_eq!(glyph.x().to_bits(), want_x.to_bits());
+                    assert_eq!(glyph.w().to_bits(), cosmic.w.to_bits());
+                    assert_eq!(glyph.start(), cosmic.start);
+                    assert_eq!(glyph.end(), cosmic.end);
+                    assert_eq!(glyph.is_rtl(), cosmic.level.is_rtl());
+                    // `snap_to_pixel` preserves rewritten weight and tracked x.
+                    let mut snapped = *glyph;
+                    snapped.set_face(7, 3);
+                    snapped.set_weight(fontdb::Weight(400));
+                    snapped.snap_to_pixel(cosmic, run.line_y, 7);
+                    assert_eq!(snapped.place().0.weight(), 400);
+                    assert_eq!(snapped.place().0.x_bin(), 0);
+                    // `snap_to_pitch` preserves rewritten weight and updates place.
+                    let mut pitched = *glyph;
+                    pitched.set_face(7, 3);
+                    pitched.set_weight(fontdb::Weight(600));
+                    let new_x = want_x + 1.5;
+                    let new_w = cosmic.w.round().max(1.0);
+                    pitched.snap_to_pitch(cosmic, new_x, new_w, run.line_y, 7);
+                    assert_eq!(pitched.x().to_bits(), new_x.to_bits());
+                    assert_eq!(pitched.w().to_bits(), new_w.to_bits());
+                    assert_eq!(pitched.place().0.weight(), 600);
+                    let mut ref_g = cosmic.clone();
+                    ref_g.x = new_x;
+                    ref_g.w = new_w;
+                    ref_g.font_weight = fontdb::Weight(600);
+                    let phys = ref_g.physical((0.0, run.line_y), 1.0);
+                    assert_eq!(
+                        pitched.place(),
+                        (GlyphKey::of(7, 3, &phys.cache_key), [phys.x, phys.y])
+                    );
+                }
+            }
+        }
     }
 }

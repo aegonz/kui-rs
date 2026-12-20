@@ -14,7 +14,8 @@
 use cosmic_text::LayoutGlyph;
 
 use super::GlyphPlace;
-use crate::buffer_cache::{PositionedGlyph, ShapedText};
+use crate::TextBuffer;
+use crate::buffer_cache::ShapedText;
 use crate::raster::{HINTED_UP_TO_PX, UNHINTED_FROM_SCALE};
 
 /// Whether a numeric figure's advances are whole device pixels at `scale`
@@ -70,15 +71,25 @@ pub fn snap_places(placed: &mut [GlyphPlace]) -> f32 {
 /// marked so (`fit.off_pitch`), as the engine's cache must not serve it
 /// for a request with no width, whose shape takes the pitch. Returns
 /// whether the shape took the pitch.
-pub(crate) fn snap_shape(shaped: &mut ShapedText, text: &str, limit: Option<f32>) -> bool {
+pub(crate) fn snap_shape(
+    shaped: &mut ShapedText,
+    buffer: &TextBuffer,
+    text: &str,
+    limit: Option<f32>,
+) -> bool {
     if shaped.fit.rtl || shaped.fit.wrapped || shaped.fit.truncated {
         return false;
     }
     let [run] = shaped.glyph_runs.as_mut_slice() else {
         return false;
     };
-    let Some((start, right)) = pitched_span(text, run.glyphs.iter().map(PositionedGlyph::layout))
-    else {
+    let mut cosmic_runs = buffer.buffer().layout_runs();
+    let (Some(cosmic_run), None) = (cosmic_runs.next(), cosmic_runs.next()) else {
+        debug_assert!(false, "shaped runs match cosmic layout_runs");
+        return false;
+    };
+    debug_assert_eq!(run.glyphs.len(), cosmic_run.glyphs.len());
+    let Some((start, right)) = pitched_span(text, cosmic_run.glyphs.iter()) else {
         return false;
     };
     if limit.is_some_and(|limit| right.ceil() > limit) {
@@ -86,9 +97,9 @@ pub(crate) fn snap_shape(shaped: &mut ShapedText, text: &str, limit: Option<f32>
         return false;
     }
     let mut x = start;
-    for glyph in &mut run.glyphs {
-        let w = snapped_pitch(glyph.layout().w);
-        glyph.snap_to_pitch(x, w, run.line_y, run.tag);
+    for (glyph, cosmic) in run.glyphs.iter_mut().zip(cosmic_run.glyphs.iter()) {
+        let w = snapped_pitch(cosmic.w);
+        glyph.snap_to_pitch(cosmic, x, w, run.line_y, run.tag);
         x += w;
     }
     shaped.size.width = right.ceil();

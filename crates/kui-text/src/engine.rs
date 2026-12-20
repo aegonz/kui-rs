@@ -1492,7 +1492,6 @@ impl TextEngine {
         self.ellipsis_scratch.trim_to_bound(SCRATCH_MAX_TEXT);
         self.shape_invocations += 1;
         let mut shaped = ShapedText::from_buffer(&buffer);
-        self.keep_scratch(buffer.into_buffer());
         // An ellipsized style's shape takes the pitch only whole (a cut
         // shape is not simple) and only where the pitch keeps it inside its
         // width: there the table's figure is too wide too, and falls back
@@ -1501,17 +1500,18 @@ impl TextEngine {
         // (`EllipsisContext::pitch`), as the table draws it.
         if pitch {
             let limit = max_width.filter(|_| scaled.shape.overflow == TextOverflow::Ellipsis);
-            crate::numeric::snap_shape(&mut shaped, text, limit);
+            crate::numeric::snap_shape(&mut shaped, &buffer, text, limit);
             debug_assert!(
                 shaped.fit.truncated || limit.is_none_or(|limit| shaped.size.width <= limit),
                 "{text:?}: a whole figure kept for the pitch took it"
             );
         }
-        self.note_faces(&mut shaped);
+        self.note_faces(&buffer, &mut shaped);
         shaped.ink = self.bounds.ink_of(&shaped, &self.faces);
         if let Some(family) = scaled.shape.family {
-            self.note_family(family, &shaped);
+            self.note_family(family, &buffer);
         }
+        self.keep_scratch(buffer.into_buffer());
         let crowded = self.cache.crowded_frames();
         let slot = self.cache.insert(key, text, &scaled, Arc::new(shaped));
         if crowded == 0 && self.cache.crowded_frames() == 1 {
@@ -1587,8 +1587,7 @@ impl TextEngine {
             })
         });
         let mut shaped = ShapedText::from_buffer(&buffer);
-        self.keep_scratch(buffer.into_buffer());
-        self.note_faces(&mut shaped);
+        self.note_faces(&buffer, &mut shaped);
         if let Some(face) = face
             && !self.primaries.iter().any(|(known, ..)| known == spec)
         {
@@ -1596,20 +1595,20 @@ impl TextEngine {
             // the style (a numeric style's `tnum`) may have moved off the
             // cmap's: the template takes them too.
             let mut sample: Vec<u16> = Vec::new();
-            for glyph in shaped.glyph_runs.iter().flat_map(|run| &run.glyphs) {
-                let layout = glyph.layout();
-                if layout.font_id == face.id
-                    && layout.glyph_id != 0
-                    && !sample.contains(&layout.glyph_id)
+            for glyph in buffer.buffer().layout_runs().flat_map(|run| run.glyphs) {
+                if glyph.font_id == face.id
+                    && glyph.glyph_id != 0
+                    && !sample.contains(&glyph.glyph_id)
                 {
-                    sample.push(layout.glyph_id);
+                    sample.push(glyph.glyph_id);
                 }
             }
             self.primaries.push((*spec, face, sample));
         }
         if let Some(family) = spec.family {
-            self.note_family(family, &shaped);
+            self.note_family(family, &buffer);
         }
+        self.keep_scratch(buffer.into_buffer());
         (face, scanned, face_first_seen)
     }
 
@@ -1880,27 +1879,29 @@ impl TextEngine {
     /// cosmic-text gives every glyph its span's weight, a fallback face's
     /// included. So the weight is read once per shape, and the face last
     /// seen, keyed on its id and that weight, is compared by its id alone.
-    fn note_faces(&mut self, shaped: &mut ShapedText) {
-        let asked = shaped
-            .glyph_runs
-            .iter()
+    fn note_faces(&mut self, buffer: &TextBuffer, shaped: &mut ShapedText) {
+        let asked = buffer
+            .buffer()
+            .layout_runs()
             .find_map(|run| run.glyphs.first())
-            .map_or(fontdb::Weight::NORMAL, |glyph| glyph.layout().font_weight);
+            .map_or(fontdb::Weight::NORMAL, |glyph| glyph.font_weight);
         // The face last seen and its index; whether a face of the shape
         // draws a weight other than the asked one, whether a displayed run
         // uses a colour face, and whether one draws colour bitmaps.
         let mut last: Option<(fontdb::ID, u16)> = None;
         let (mut rewrites, mut color_faces, mut bitmap_faces) = (false, false, false);
         let displayed = shaped.displayed as usize;
+        let mut cosmic_runs = buffer.buffer().layout_runs();
         for (at, run) in shaped.glyph_runs.iter_mut().enumerate() {
+            let Some(cosmic_run) = cosmic_runs.next() else {
+                debug_assert!(false, "shaped runs match cosmic layout_runs");
+                break;
+            };
+            debug_assert_eq!(run.glyphs.len(), cosmic_run.glyphs.len());
             run.tag = self.tag;
-            for glyph in &mut run.glyphs {
-                let id = glyph.layout().font_id;
-                debug_assert_eq!(
-                    glyph.layout().font_weight,
-                    asked,
-                    "one shape asks one weight"
-                );
+            for (glyph, cosmic) in run.glyphs.iter_mut().zip(cosmic_run.glyphs.iter()) {
+                let id = cosmic.font_id;
+                debug_assert_eq!(cosmic.font_weight, asked, "one shape asks one weight");
                 let index = match last {
                     Some((seen, index)) if seen == id => index,
                     _ => {
@@ -1917,12 +1918,17 @@ impl TextEngine {
                 glyph.set_face(self.tag, index);
             }
         }
+        #[cfg(debug_assertions)]
+        assert!(
+            cosmic_runs.next().is_none(),
+            "shaped runs match cosmic layout_runs"
+        );
         shaped.color_faces = color_faces;
         if rewrites {
-            self.rewrite_weights(shaped, asked);
+            self.rewrite_weights(buffer, shaped, asked);
         }
         if bitmap_faces {
-            self.snap_bitmap_glyphs(shaped);
+            self.snap_bitmap_glyphs(buffer, shaped);
         }
     }
 
@@ -1933,11 +1939,22 @@ impl TextEngine {
     /// the weight rule).
     #[cold]
     #[inline(never)]
-    fn rewrite_weights(&mut self, shaped: &mut ShapedText, asked: fontdb::Weight) {
+    fn rewrite_weights(
+        &mut self,
+        buffer: &TextBuffer,
+        shaped: &mut ShapedText,
+        asked: fontdb::Weight,
+    ) {
         let mut last: Option<(fontdb::ID, Option<fontdb::Weight>)> = None;
+        let mut cosmic_runs = buffer.buffer().layout_runs();
         for run in &mut shaped.glyph_runs {
-            for glyph in &mut run.glyphs {
-                let id = glyph.layout().font_id;
+            let Some(cosmic_run) = cosmic_runs.next() else {
+                debug_assert!(false, "shaped runs match cosmic layout_runs");
+                break;
+            };
+            debug_assert_eq!(run.glyphs.len(), cosmic_run.glyphs.len());
+            for (glyph, cosmic) in run.glyphs.iter_mut().zip(cosmic_run.glyphs.iter()) {
+                let id = cosmic.font_id;
                 let rewrite = match last {
                     Some((seen, rewrite)) if seen == id => rewrite,
                     _ => {
@@ -1951,6 +1968,11 @@ impl TextEngine {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        assert!(
+            cosmic_runs.next().is_none(),
+            "shaped runs match cosmic layout_runs"
+        );
     }
 
     /// Face `id`, first seen along a shape's glyphs asked for `weight`: its
@@ -1992,11 +2014,17 @@ impl TextEngine {
     /// nothing per glyph.
     #[cold]
     #[inline(never)]
-    fn snap_bitmap_glyphs(&self, shaped: &mut ShapedText) {
+    fn snap_bitmap_glyphs(&self, buffer: &TextBuffer, shaped: &mut ShapedText) {
         let mut last: Option<(u16, bool)> = None;
+        let mut cosmic_runs = buffer.buffer().layout_runs();
         for run in &mut shaped.glyph_runs {
+            let Some(cosmic_run) = cosmic_runs.next() else {
+                debug_assert!(false, "shaped runs match cosmic layout_runs");
+                break;
+            };
+            debug_assert_eq!(run.glyphs.len(), cosmic_run.glyphs.len());
             let (line_y, tag) = (run.line_y, run.tag);
-            for glyph in &mut run.glyphs {
+            for (glyph, cosmic) in run.glyphs.iter_mut().zip(cosmic_run.glyphs.iter()) {
                 let face = glyph.face();
                 let bitmap = match last {
                     Some((seen, bitmap)) if seen == face => bitmap,
@@ -2010,10 +2038,15 @@ impl TextEngine {
                     }
                 };
                 if bitmap {
-                    glyph.snap_to_pixel(line_y, tag);
+                    glyph.snap_to_pixel(cosmic, line_y, tag);
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        assert!(
+            cosmic_runs.next().is_none(),
+            "shaped runs match cosmic layout_runs"
+        );
     }
 
     /// Hold `font`, face `index`, at `at` in [`Self::faces`], with its
@@ -2027,16 +2060,20 @@ impl TextEngine {
 
     /// Report a missing `family` once per engine, naming the face its first
     /// glyph was drawn in.
-    fn note_family(&mut self, family: FontFamily, shaped: &ShapedText) {
+    fn note_family(&mut self, family: FontFamily, buffer: &TextBuffer) {
         let index = self.family_index(family);
         let state = &mut self.families[index];
         if state.status == FamilyStatus::Installed || state.fallback.is_some() {
             return;
         }
-        let Some(glyph) = shaped.glyph_runs.iter().flat_map(|run| &run.glyphs).next() else {
+        let Some(glyph) = buffer
+            .buffer()
+            .layout_runs()
+            .find_map(|run| run.glyphs.first())
+        else {
             return;
         };
-        let face = self.fonts.db().face(glyph.layout().font_id).map_or_else(
+        let face = self.fonts.db().face(glyph.font_id).map_or_else(
             || String::from("an unknown face"),
             |face| {
                 face.families
@@ -2076,9 +2113,9 @@ impl TextEngine {
 pub(crate) mod tests {
     use super::*;
     use crate::TextCounters;
-    use crate::buffer_cache::PhysicalPositionedGlyph;
     use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled, tuffy};
     use crate::text_key::WidthKey;
+    use crate::{GlyphKey, GlyphRun};
     use kui_types::Color;
 
     fn shapes(engine: &TextEngine) -> u64 {
@@ -2109,25 +2146,53 @@ pub(crate) mod tests {
     ) -> ShapedText {
         let scaled = at_scale(style, scale);
         let hinting = crate::raster::hinting(scale, scaled.font_size);
-        let mut shaped = ShapedText::from_buffer(&TextBuffer::with_flags(
-            fonts, text, &scaled, width, hinting,
-        ));
-        for glyph in shaped.glyph_runs.iter_mut().flat_map(|run| &mut run.glyphs) {
-            let (id, weight) = (glyph.layout().font_id, glyph.layout().font_weight);
-            let font = fonts.get_font(id, weight).expect("a face of the library");
-            glyph.set_weight(DrawnWeight::of(font.as_swash(), id, fonts.db()).at(weight));
+        let buffer = TextBuffer::with_flags(fonts, text, &scaled, width, hinting);
+        let mut shaped = ShapedText::from_buffer(&buffer);
+        for (run, cosmic_run) in shaped
+            .glyph_runs
+            .iter_mut()
+            .zip(buffer.buffer().layout_runs())
+        {
+            for (glyph, cosmic) in run.glyphs.iter_mut().zip(cosmic_run.glyphs.iter()) {
+                let (id, weight) = (cosmic.font_id, cosmic.font_weight);
+                let font = fonts.get_font(id, weight).expect("a face of the library");
+                glyph.set_weight(DrawnWeight::of(font.as_swash(), id, fonts.db()).at(weight));
+            }
         }
         shaped
     }
 
-    fn physical_glyphs(shaped: &ShapedText) -> Vec<PhysicalPositionedGlyph> {
+    /// Tag- and face-index-normalized glyph placement + compact layout fields
+    /// so shapes served by an engine (`tag != 0`, `face != NO_FACE`) compare
+    /// directly against [`fresh_in`] shapes (`tag == 0`, `face == NO_FACE`).
+    #[derive(Debug, PartialEq, Eq)]
+    struct PlacedGlyph {
+        key: GlyphKey,
+        pos: [i32; 2],
+        x_bits: u32,
+        w_bits: u32,
+        start: usize,
+        end: usize,
+        rtl: bool,
+    }
+
+    fn placed_glyphs(shaped: &ShapedText) -> Vec<PlacedGlyph> {
         shaped
             .glyph_runs
             .iter()
             .flat_map(|run| {
                 run.glyphs
                     .iter()
-                    .map(|glyph| glyph.physical((0.0, run.line_y)))
+                    .zip(run.located())
+                    .map(|(glyph, (key, pos))| PlacedGlyph {
+                        key: key.placed(0, NO_FACE),
+                        pos,
+                        x_bits: glyph.x().to_bits(),
+                        w_bits: glyph.w().to_bits(),
+                        start: glyph.start(),
+                        end: glyph.end(),
+                        rtl: glyph.is_rtl(),
+                    })
             })
             .collect()
     }
@@ -2137,8 +2202,8 @@ pub(crate) mod tests {
         assert_eq!(served.first_baseline, fresh.first_baseline, "{what}");
         assert_eq!(served.last_baseline, fresh.last_baseline, "{what}");
         assert_eq!(
-            physical_glyphs(served),
-            physical_glyphs(fresh),
+            placed_glyphs(served),
+            placed_glyphs(fresh),
             "{what}: glyphs"
         );
     }
@@ -2391,11 +2456,8 @@ pub(crate) mod tests {
         assert_same_layout(&served, &reference, "rtl at 300");
         // The glyphs are placed from the width: the shape at 400 is not
         // the shape at 300.
-        assert!(
-            !physical_glyphs(&served).is_empty(),
-            "anchor: it has glyphs"
-        );
-        assert_ne!(physical_glyphs(&wide), physical_glyphs(&served));
+        assert!(!placed_glyphs(&served).is_empty(), "anchor: it has glyphs");
+        assert_ne!(placed_glyphs(&wide), placed_glyphs(&served));
     }
 
     #[test]
@@ -2440,6 +2502,7 @@ pub(crate) mod tests {
                 .font_data(PLEX_ITALIC)
                 .default_family("Tuffy")
                 .build();
+            let (table, _) = library.face_table();
             let ids = |engine: &mut TextEngine| -> Vec<fontdb::ID> {
                 [
                     TextStyle::default(),
@@ -2448,9 +2511,12 @@ pub(crate) mod tests {
                 .iter()
                 .flat_map(|style| {
                     let shaped = engine.shape_style("TEMP 123.45", style, None, 1.0);
-                    physical_glyphs(shaped)
-                        .into_iter()
-                        .map(|glyph| glyph.cache_key.font_id)
+                    shaped
+                        .glyph_runs()
+                        .iter()
+                        .flat_map(GlyphRun::located)
+                        .map(|(key, _)| table.id_of(key.face_index()).expect("a face in the table"))
+                        .collect::<Vec<_>>()
                 })
                 .collect()
             };
@@ -2607,17 +2673,27 @@ pub(crate) mod tests {
         )));
         assert_eq!(engine.faces.len(), 2, "a second face");
         assert_eq!(
-            table.index_of(shapes[0].glyph_runs()[0].glyphs[0].layout().font_id),
-            Some(1),
+            shapes[0].glyph_runs()[0].glyphs[0].face(),
+            1,
             "anchor: Plex is the table's second face"
         );
+        let expected_families = ["IBM Plex Sans", "Tuffy"];
         let mut seen = Vec::new();
-        for shaped in shapes {
+        for (shaped, expected_family) in shapes.into_iter().zip(expected_families) {
             for run in shaped.displayed_runs() {
                 assert_eq!(run.tag, tag);
-                for (glyph, (key, _)) in run.glyphs.iter().zip(run.located()) {
-                    let id = glyph.layout().font_id;
-                    assert_eq!(table.id_of(key.face_index()), Some(id));
+                for (key, _) in run.located() {
+                    let id = table
+                        .id_of(key.face_index())
+                        .expect("face index resolves in table");
+                    let face = library.db.face(id).expect("face in db");
+                    assert!(
+                        face.families
+                            .iter()
+                            .any(|(name, _)| name == expected_family),
+                        "expected {expected_family}, got {:?}",
+                        face.families
+                    );
                     assert_eq!(key.library_tag(), library.library_tag());
                     if !seen.contains(&key.face_index()) {
                         seen.push(key.face_index());
@@ -2737,7 +2813,7 @@ pub(crate) mod tests {
             let edge = unbounded.glyph_runs[0]
                 .glyphs
                 .iter()
-                .map(|glyph| glyph.layout().x + glyph.layout().w)
+                .map(|glyph| glyph.x() + glyph.w())
                 .fold(0.0_f32, f32::max);
             assert!(
                 fresh_at(text, &style, scale, edge.ceil()).glyph_runs.len() > 1,

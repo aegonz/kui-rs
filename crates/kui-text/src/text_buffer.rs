@@ -1021,12 +1021,41 @@ pub(crate) fn push_caret_stops(
     out.push(caret_x(byte_index));
 }
 
+/// The fields caret-stop resolution reads from a glyph, whether cosmic-text's
+/// [`cosmic_text::LayoutGlyph`] or a compact [`crate::buffer_cache::PositionedGlyph`].
+#[derive(Clone, Copy)]
+pub(crate) struct GlyphSpan {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) x: f32,
+    pub(crate) w: f32,
+    pub(crate) rtl: bool,
+}
+
+#[cfg(test)]
+impl GlyphSpan {
+    #[inline]
+    pub(crate) fn of_cosmic(glyph: &cosmic_text::LayoutGlyph) -> Self {
+        Self {
+            start: glyph.start,
+            end: glyph.end,
+            x: glyph.x,
+            w: glyph.w,
+            rtl: glyph.level.is_rtl(),
+        }
+    }
+}
+
 #[cfg(test)]
 fn caret_x_for_byte_index(buffer: &Buffer, byte_index: usize) -> f32 {
     let Some(run) = buffer.layout_runs().next() else {
         return 0.0;
     };
-    caret_x_in_line(run.glyphs.iter(), run.text, byte_index)
+    caret_x_in_line(
+        run.glyphs.iter().map(GlyphSpan::of_cosmic),
+        run.text,
+        byte_index,
+    )
 }
 
 /// Push one caret stop (and optional UTF-8 byte offset in `text`) per extended
@@ -1036,25 +1065,89 @@ fn caret_x_for_byte_index(buffer: &Buffer, byte_index: usize) -> f32 {
 /// resolves every boundary in a single forward cursor pass
 /// (`O(text.len() + glyphs.len())`); falls back to [`caret_x_in_line`] only on
 /// non-monotone bidi/RTL lines.
-pub(crate) fn push_caret_stops_slice<G>(
-    glyphs: &[G],
-    layout: impl Fn(&G) -> &cosmic_text::LayoutGlyph,
+pub(crate) fn push_caret_stops_slice(
+    glyphs: &[crate::buffer_cache::PositionedGlyph],
     guarded: &str,
     text: &str,
     out: &mut Vec<f32>,
     mut bytes: Option<&mut Vec<u32>>,
 ) {
+    use crate::buffer_cache::RTL_BIT;
     use crate::separators::guarded_byte_index;
 
-    let fallback_end = glyphs.last().map_or(0.0, |g| {
-        let g = layout(g);
-        if g.level.is_rtl() { g.x } else { g.x + g.w }
-    });
-    let monotone = glyphs.windows(2).all(|w| {
-        let a = layout(&w[0]);
-        let b = layout(&w[1]);
-        a.start <= b.start && a.end <= b.end
-    });
+    let mut monotone = true;
+    let mut or_end_rtl = 0u32;
+    let mut prev_start = 0u32;
+    let mut prev_end = 0u32;
+    for g in glyphs {
+        let s = g.start_u32();
+        let er = g.end_and_rtl_u32();
+        or_end_rtl |= er;
+        let e = er & !RTL_BIT;
+        if s < prev_start || e < prev_end {
+            monotone = false;
+            break;
+        }
+        prev_start = s;
+        prev_end = e;
+    }
+
+    let fallback_end = glyphs
+        .last()
+        .map_or(0.0, |g| if g.is_rtl() { g.x() } else { g.x() + g.w() });
+
+    if monotone && (or_end_rtl & RTL_BIT) == 0 {
+        // Monotone all-LTR line (common path): every glyph's RTL bit is 0, so
+        // `end_and_rtl_u32()` equals `end` with no masking and no RTL branch.
+        let mut raw_byte = 0usize;
+        let mut guarded_byte = 0usize;
+        let mut cursor = 0usize;
+        let len = glyphs.len();
+
+        let mut emit_ltr = |raw: usize, g_byte: usize| {
+            while cursor < len && (glyphs[cursor].end_and_rtl_u32() as usize) < g_byte {
+                cursor += 1;
+            }
+            let x = if cursor < len {
+                let g = &glyphs[cursor];
+                let start = g.start();
+                if g_byte == start {
+                    g.x()
+                } else {
+                    let end = g.end_and_rtl_u32() as usize;
+                    if g_byte == end {
+                        g.x() + g.w()
+                    } else if g_byte > start && g_byte < end {
+                        let offset = guarded
+                            .get(start..end)
+                            .and_then(|cluster| {
+                                let before = cluster.get(..g_byte - start)?.chars().count();
+                                let total = cluster.chars().count().max(1);
+                                Some(g.w() * (before as f32) / (total as f32))
+                            })
+                            .unwrap_or(0.0);
+                        g.x() + offset
+                    } else {
+                        fallback_end
+                    }
+                }
+            } else {
+                fallback_end
+            };
+            out.push(x);
+            if let Some(b) = bytes.as_deref_mut() {
+                b.push(u32::try_from(raw).unwrap_or(u32::MAX));
+            }
+        };
+
+        for grapheme in UnicodeSegmentation::graphemes(text, true) {
+            emit_ltr(raw_byte, guarded_byte);
+            raw_byte += grapheme.len();
+            guarded_byte += guarded_byte_index(grapheme, grapheme.len());
+        }
+        emit_ltr(raw_byte, guarded_byte);
+        return;
+    }
 
     let mut raw_byte = 0usize;
     let mut guarded_byte = 0usize;
@@ -1062,15 +1155,21 @@ pub(crate) fn push_caret_stops_slice<G>(
 
     let mut emit = |raw: usize, g_byte: usize| {
         let x = if monotone {
-            while cursor < glyphs.len() && layout(&glyphs[cursor]).end < g_byte {
+            while cursor < glyphs.len() && glyphs[cursor].end() < g_byte {
                 cursor += 1;
             }
             glyphs
                 .get(cursor)
-                .and_then(|g| glyph_caret_x(layout(g), guarded, g_byte))
+                .and_then(|g| glyph_caret_x(g.span(), guarded, g_byte))
                 .unwrap_or(fallback_end)
         } else {
-            caret_x_in_line(glyphs.iter().map(&layout), guarded, g_byte)
+            caret_x_in_line(
+                glyphs
+                    .iter()
+                    .map(crate::buffer_cache::PositionedGlyph::span),
+                guarded,
+                g_byte,
+            )
         };
         out.push(x);
         if let Some(b) = bytes.as_deref_mut() {
@@ -1087,13 +1186,9 @@ pub(crate) fn push_caret_stops_slice<G>(
 }
 
 #[inline]
-fn glyph_caret_x(
-    glyph: &cosmic_text::LayoutGlyph,
-    line_text: &str,
-    byte_index: usize,
-) -> Option<f32> {
+fn glyph_caret_x(glyph: GlyphSpan, line_text: &str, byte_index: usize) -> Option<f32> {
     if byte_index == glyph.start {
-        return Some(if glyph.level.is_rtl() {
+        return Some(if glyph.rtl {
             glyph.x + glyph.w
         } else {
             glyph.x
@@ -1113,7 +1208,7 @@ fn glyph_caret_x(
             })
             .unwrap_or(0.0);
 
-        return Some(if glyph.level.is_rtl() {
+        return Some(if glyph.rtl {
             glyph.x + glyph.w - offset
         } else {
             glyph.x + offset
@@ -1121,7 +1216,7 @@ fn glyph_caret_x(
     }
 
     if byte_index == glyph.end {
-        return Some(if glyph.level.is_rtl() {
+        return Some(if glyph.rtl {
             glyph.x
         } else {
             glyph.x + glyph.w
@@ -1134,8 +1229,8 @@ fn glyph_caret_x(
 /// The caret x at `byte_index` of `line_text` (the guarded text of the
 /// line `glyphs` lay out). A stop inside a cluster, such as a ligature,
 /// splits the cluster's advance by characters.
-pub(crate) fn caret_x_in_line<'a>(
-    glyphs: impl Iterator<Item = &'a cosmic_text::LayoutGlyph> + Clone,
+pub(crate) fn caret_x_in_line(
+    glyphs: impl Iterator<Item = GlyphSpan> + Clone,
     line_text: &str,
     byte_index: usize,
 ) -> f32 {
@@ -1146,7 +1241,7 @@ pub(crate) fn caret_x_in_line<'a>(
     }
 
     glyphs.last().map_or(0.0, |glyph| {
-        if glyph.level.is_rtl() {
+        if glyph.rtl {
             glyph.x
         } else {
             glyph.x + glyph.w

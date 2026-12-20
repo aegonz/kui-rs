@@ -1033,23 +1033,40 @@ fn only_the_bitmap_face_s_glyphs_are_snapped_on_every_platform() {
     let shaped = engine
         .shape_style("aaaaɐaaaaɐaaaa", &style, None, 1.0)
         .clone();
+    let mut fonts = library.font_system();
+    let buffer = crate::TextBuffer::with_flags(
+        &mut fonts,
+        "aaaaɐaaaaɐaaaa",
+        &style,
+        None,
+        hinting(1.0, style.font_size),
+    );
     let (mut snapped, mut off_pixel, mut plain_bins) = (0, 0, Vec::new());
-    for run in shaped.glyph_runs() {
-        for (glyph, (key, [x, _])) in run.glyphs().iter().zip(run.located()) {
-            let layout = glyph.layout();
+    for (run, cosmic_run) in shaped
+        .glyph_runs()
+        .iter()
+        .zip(buffer.buffer().layout_runs())
+    {
+        for ((glyph, (key, [x, _])), cosmic) in run
+            .glyphs()
+            .iter()
+            .zip(run.located())
+            .zip(cosmic_run.glyphs.iter())
+        {
+            assert_eq!(glyph.x().to_bits(), cosmic.x.to_bits());
             if key.face_index() == bitmap {
                 snapped += 1;
                 // Its pen unsnapped: the drawing offset is the snap's.
-                let (_, bin) = cosmic_text::SubpixelBin::new(layout.x);
+                let (_, bin) = cosmic_text::SubpixelBin::new(glyph.x());
                 off_pixel += usize::from(bin as u8 != 0);
                 assert_eq!(
                     (key.x_bin(), x),
-                    (0, layout.x.round() as i32),
+                    (0, glyph.x().round() as i32),
                     "{}",
-                    layout.x
+                    glyph.x()
                 );
             } else {
-                let pen = layout.font_size.mul_add(layout.x_offset, layout.x);
+                let pen = cosmic.font_size.mul_add(cosmic.x_offset, cosmic.x);
                 let (whole, bin) = cosmic_text::SubpixelBin::new(pen);
                 assert_eq!((key.x_bin(), x), (bin as u32, whole), "{pen}");
                 plain_bins.push(bin as u8);
@@ -1077,6 +1094,8 @@ fn only_the_bitmap_face_s_glyphs_are_snapped_on_every_platform() {
 fn a_glyph_s_kept_place_is_its_shape_s_after_every_shape_time_change() {
     let library = plain_and_bitmap_library();
     let mut engine = TextEngine::new(&library);
+    let mut fonts = library.font_system();
+    let (table, tag) = library.face_table();
     let bitmap = face_of(&mut engine, "ɐ", &TextStyle::default());
     let style = TextStyle::default()
         .font_size(13.3)
@@ -1092,15 +1111,64 @@ fn a_glyph_s_kept_place_is_its_shape_s_after_every_shape_time_change() {
     ];
     for (text, width, scale, style) in passes {
         let shaped = engine.shape_style(text, &style, width, scale).clone();
+        let mut scaled = style;
+        scaled.font_size *= scale;
+        scaled.shape.letter_spacing *= scale;
+        let buffer = crate::TextBuffer::with_flags(
+            &mut fonts,
+            text,
+            &scaled,
+            width.map(|w| w as f32),
+            hinting(scale, scaled.font_size),
+        );
         hidden += shaped.glyph_runs().len() - shaped.displayed_runs().len();
-        for run in shaped.glyph_runs() {
+        for (run, cosmic_run) in shaped
+            .glyph_runs()
+            .iter()
+            .zip(buffer.buffer().layout_runs())
+        {
             lines += 1;
-            let each = (run.glyphs().iter()).map(|glyph| glyph.locate(run.line_y(), run.tag));
-            for (kept, shaped) in run.located().zip(each) {
-                assert_eq!(kept, shaped, "at {scale}x on the run at {}", run.line_y());
+            let count = crate::buffer_cache::cluster_count(cosmic_run.glyphs);
+            let spacing = buffer.letter_spacing();
+            for (kept, (cluster, cosmic)) in run
+                .located()
+                .zip(crate::buffer_cache::cluster_indices(cosmic_run.glyphs))
+            {
+                let visual = if cosmic_run.rtl {
+                    count - 1 - cluster
+                } else {
+                    cluster
+                };
+                let mut expected = cosmic.clone();
+                expected.x += spacing * visual as f32;
+                let face_index = table.index_of(expected.font_id).expect("face in table");
+                let font = fonts
+                    .get_font(expected.font_id, expected.font_weight)
+                    .expect("font opens");
+                expected.font_weight =
+                    DrawnWeight::of(font.as_swash(), expected.font_id, fonts.db())
+                        .at(expected.font_weight);
+                if face_index == bitmap {
+                    let pen = expected.font_size.mul_add(expected.x_offset, expected.x);
+                    expected.x_offset = (pen.round() - expected.x) / expected.font_size;
+                }
+                let phys = expected.physical((0.0, run.line_y()), 1.0);
+                let expected_place = (
+                    GlyphKey::of(tag, face_index, &phys.cache_key),
+                    [phys.x, phys.y],
+                );
+                assert_eq!(
+                    kept,
+                    expected_place,
+                    "at {scale}x on the run at {}",
+                    run.line_y()
+                );
                 let (key, _) = kept;
                 assert_ne!(key.library_tag(), 0, "a tag named");
-                snapped += usize::from(key.face_index() == bitmap);
+                if face_index == bitmap {
+                    assert_eq!(key.x_bin(), 0, "snapped bitmap glyph has x_bin 0");
+                    snapped += 1;
+                }
                 rewritten += usize::from(key.weight() != 700);
                 glyphs += 1;
             }
@@ -1143,7 +1211,7 @@ mod apple {
     /// Apple Color Emoji, open, with 😀's key at 13 px to build others
     /// from.
     struct Apple {
-        _library: FontLibrary,
+        library: FontLibrary,
         engine: TextEngine,
         font: RasterFont,
         grin: GlyphKey,
@@ -1164,7 +1232,7 @@ mod apple {
             let font = engine.font_of(grin).expect("the face").clone();
             assert_eq!(ColorClass::of(&font.as_swash()), ColorClass::Bitmap);
             Self {
-                _library: library,
+                library,
                 engine,
                 font,
                 grin,
@@ -1461,7 +1529,7 @@ mod apple {
             .shape_style("😀😀😀😀", &Apple::style(13.3), None, 1.0)
             .clone();
         let run = &shaped.glyph_runs()[0];
-        let pens: Vec<f32> = run.glyphs().iter().map(|glyph| glyph.layout().x).collect();
+        let pens: Vec<f32> = run.glyphs().iter().map(|glyph| glyph.x()).collect();
         let mut bins: Vec<_> = pens
             .iter()
             .map(|&pen| SubpixelBin::new(pen).1 as u8)
@@ -1483,23 +1551,35 @@ mod apple {
     #[test]
     fn only_the_bitmap_face_s_glyphs_are_snapped() {
         let mut apple = Apple::new();
+        let style = TextStyle::default().font_size(13.3);
         let shaped = apple
             .engine
-            .shape_style(
-                "aaaa😀aaaa😀aaaa",
-                &TextStyle::default().font_size(13.3),
-                None,
-                1.0,
-            )
+            .shape_style("aaaa😀aaaa😀aaaa", &style, None, 1.0)
             .clone();
+        let mut fonts = apple.library.font_system();
+        let buffer = crate::TextBuffer::with_flags(
+            &mut fonts,
+            "aaaa😀aaaa😀aaaa",
+            &style,
+            None,
+            hinting(1.0, style.font_size),
+        );
         let (mut emoji, mut plain_bins) = (0, Vec::new());
-        for run in shaped.glyph_runs() {
-            for (glyph, (key, [x, _])) in run.glyphs().iter().zip(run.located()) {
-                let layout = glyph.layout();
-                let pen = layout.font_size.mul_add(layout.x_offset, layout.x);
+        for (run, cosmic_run) in shaped
+            .glyph_runs()
+            .iter()
+            .zip(buffer.buffer().layout_runs())
+        {
+            for ((glyph, (key, [x, _])), cosmic) in run
+                .glyphs()
+                .iter()
+                .zip(run.located())
+                .zip(cosmic_run.glyphs.iter())
+            {
+                let pen = cosmic.font_size.mul_add(cosmic.x_offset, cosmic.x);
                 if key.face_index() == apple.grin.face_index() {
                     emoji += 1;
-                    assert_eq!((key.x_bin(), x), (0, layout.x.round() as i32));
+                    assert_eq!((key.x_bin(), x), (0, glyph.x().round() as i32));
                 } else {
                     let (whole, bin) = SubpixelBin::new(pen);
                     assert_eq!((key.x_bin(), x), (bin as u32, whole), "{pen}");
