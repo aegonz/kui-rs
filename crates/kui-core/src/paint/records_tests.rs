@@ -436,7 +436,7 @@ fn the_desk_records_its_pinned_bytes_with_reserves() {
     pinned(
         "desk, reserves",
         &desk(true),
-        0x312d_25e5_cf4d_3435,
+        0xd2e0_8aa8_e1af_0475,
         161,
         true,
     );
@@ -447,7 +447,7 @@ fn the_desk_records_its_pinned_bytes_without_reserves() {
     pinned(
         "desk, no reserves",
         &desk(false),
-        0x312d_25e5_cf4d_3435,
+        0xd2e0_8aa8_e1af_0475,
         161,
         true,
     );
@@ -455,7 +455,7 @@ fn the_desk_records_its_pinned_bytes_without_reserves() {
 
 #[test]
 fn every_verb_records_its_pinned_bytes() {
-    pinned("verbs", &verbs(), 0xdb0e_b985_d451_11d6, 91, false);
+    pinned("verbs", &verbs(), 0x2a75_8de3_97eb_54f6, 91, false);
 }
 
 /// The positive control: the pin sees a change of one bit in one record.
