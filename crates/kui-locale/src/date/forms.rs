@@ -282,7 +282,6 @@ pub(crate) fn figure(ops: &[Op], arena: &str, at: CivilDateTime, loc: &Locale) -
     out.set_body(&codes[..len], len);
     fill(out.prefix_mut(), prefix)?;
     fill(out.suffix_mut(), suffix)?;
-    out.seal();
     Some(out)
 }
 

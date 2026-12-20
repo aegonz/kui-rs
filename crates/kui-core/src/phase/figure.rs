@@ -407,12 +407,12 @@ impl Parts {
         self.joins = joins;
         self.len = 0;
         self.body = figure.body().len();
-        if joins[0] && !self.put_marks(figure.prefix()) {
+        if joins[0] && !figure.prefix_bytes().is_empty() && !self.put_marks(figure.prefix()) {
             return false;
         }
         self.pre = self.len;
         figure.body().iter().all(|&code| self.put(code))
-            && (!joins[1] || self.put_marks(figure.suffix()))
+            && (!joins[1] || figure.suffix_bytes().is_empty() || self.put_marks(figure.suffix()))
     }
 
     fn put_marks(&mut self, text: &str) -> bool {

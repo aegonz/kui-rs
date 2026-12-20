@@ -161,7 +161,7 @@ impl DigitSystem {
 
 /// A formatted number: a body of codes, a prefix and a suffix.
 ///
-/// `Copy`, `Eq` and `Hash`, 102 bytes, made with no allocation
+/// `Copy`, `Eq` and `Hash`, 101 bytes, made with no allocation
 /// ([`Fmt::figure`](crate::Fmt::figure)). [`Display`](fmt::Display) and
 /// [`Self::write_utf8`] write it as the locale writes it. Two figures are
 /// equal when their body, prefix, suffix, digit system and decimal mark's
@@ -179,15 +179,35 @@ pub struct Figure {
     suffix_len: u8,
     digits: DigitSystem,
     decimal: u8,
-    /// Whether the prefix (bit 0) and the suffix (bit 1) are written in
-    /// marks alone ([`Self::joins`]); set when the formatter has filled
-    /// them ([`Self::seal`]).
-    joins: u8,
 }
 
-/// Whether `text` is written in marks alone ([`codes::of`]).
-fn in_marks(text: &[u8]) -> bool {
-    std::str::from_utf8(text).is_ok_and(|text| text.chars().all(|c| codes::of(c).is_some()))
+/// Whether `bytes[..len]` is written in marks alone ([`codes::of`]): every
+/// mark in [`codes`] is either one of eleven ASCII bytes or one of four
+/// fixed UTF-8 sequences, so scanning bytes directly is exact (and rejects
+/// invalid UTF-8 by construction) without decoding twice.
+const fn in_marks(bytes: &[u8; AFFIX_MAX], len: usize) -> bool {
+    if len > AFFIX_MAX {
+        return false;
+    }
+    let mut i = 0;
+    while i < len {
+        match bytes[i] {
+            b'.' | b',' | b'\'' | b' ' | b'-' | b'+' | b'%' | b':' | b'(' | b')' | b'/' => {
+                i += 1;
+            }
+            // U+00A0 NO-BREAK SPACE: C2 A0.
+            0xc2 if i + 1 < len && bytes[i + 1] == 0xa0 => i += 2,
+            // U+2019 (E2 80 99), U+202F (E2 80 AF), U+2212 (E2 88 92).
+            0xe2 if i + 2 < len
+                && ((bytes[i + 1] == 0x80 && (bytes[i + 2] == 0x99 || bytes[i + 2] == 0xaf))
+                    || (bytes[i + 1] == 0x88 && bytes[i + 2] == 0x92)) =>
+            {
+                i += 3;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 impl Figure {
@@ -207,7 +227,6 @@ impl Figure {
             suffix_len: 0,
             digits: DigitSystem::LATIN,
             decimal: 2,
-            joins: 0b11,
         }
     };
 
@@ -222,7 +241,6 @@ impl Figure {
             suffix_len: 0,
             digits,
             decimal: 0,
-            joins: 0b11,
         }
     }
 
@@ -261,17 +279,15 @@ impl Figure {
     /// ([`codes::of`]: a sign, a percent sign and the space before it,
     /// parentheses; an empty affix too), so a numeric table that draws the
     /// body can draw them with it, as codes. A currency symbol or a letter
-    /// is not a mark. Worked out once, when the figure is made.
+    /// is not a mark. Checked directly on the affix bytes on demand, so
+    /// formatting pays nothing when a caller does not ask.
+    #[inline]
     #[must_use]
     pub const fn joins(&self) -> [bool; 2] {
-        [self.joins & 1 != 0, self.joins & 2 != 0]
-    }
-
-    /// Notes which affixes [`Self::joins`]: the formatter calls it once it
-    /// has written them.
-    pub(crate) fn seal(&mut self) {
-        self.joins =
-            u8::from(in_marks(self.prefix_bytes())) | u8::from(in_marks(self.suffix_bytes())) << 1;
+        [
+            in_marks(&self.prefix, self.prefix_len as usize),
+            in_marks(&self.suffix, self.suffix_len as usize),
+        ]
     }
 
     /// The digit system the body's codes are written in.
@@ -362,8 +378,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_figure_is_102_bytes() {
-        assert_eq!(std::mem::size_of::<Figure>(), 102);
+    fn a_figure_is_101_bytes() {
+        assert_eq!(std::mem::size_of::<Figure>(), 101);
     }
 
     #[test]
@@ -374,9 +390,11 @@ mod tests {
             ("-", "", [true, true]),
             ("\u{2212}", "\u{a0}%", [true, true]),
             ("(", ")", [true, true]),
+            ("\u{2019}", "\u{202f}%", [true, true]),
             ("$", "", [false, true]),
             ("-$", " CHF", [false, false]),
             ("", "\u{a0}\u{20ac}", [true, false]),
+            ("", "\u{202f}$US", [true, false]),
         ] {
             let (buf, len) = figure.prefix_mut();
             buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
@@ -384,10 +402,44 @@ mod tests {
             let (buf, len) = figure.suffix_mut();
             buf[..suffix.len()].copy_from_slice(suffix.as_bytes());
             *len = suffix.len() as u8;
-            figure.seal();
             assert_eq!(figure.joins(), joins, "{prefix:?} {suffix:?}");
             assert_eq!(figure.prefix_bytes(), prefix.as_bytes());
+            assert_eq!(figure.suffix_bytes(), suffix.as_bytes());
         }
+    }
+
+    #[test]
+    fn in_marks_agrees_with_codes_of_for_every_char_and_rejects_bad_utf8() {
+        let mut buf = [0_u8; AFFIX_MAX];
+        for c in '\0'..=char::MAX {
+            let len = c.encode_utf8(&mut buf).len();
+            assert_eq!(
+                in_marks(&buf, len),
+                codes::of(c).is_some(),
+                "char U+{:04X}",
+                u32::from(c),
+            );
+        }
+        // Multi-byte marks combined with other marks and non-marks, plus
+        // truncated or invalid UTF-8 sequences.
+        for (bytes, expected) in [
+            (b"".as_slice(), true),
+            ("-\u{a0}\u{202f}\u{2019}\u{2212}%".as_bytes(), true),
+            ("\u{a0}$".as_bytes(), false),
+            ("\u{202f}$US".as_bytes(), false),
+            (&[0xc2][..], false),
+            (&[0xc2, 0xa1][..], false),
+            (&[0xe2][..], false),
+            (&[0xe2, 0x80][..], false),
+            (&[0xe2, 0x80, 0x80][..], false),
+            (&[0xe2, 0x88, 0x91][..], false),
+            (&[0xff][..], false),
+        ] {
+            buf = [0_u8; AFFIX_MAX];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            assert_eq!(in_marks(&buf, bytes.len()), expected, "{bytes:02x?}");
+        }
+        assert!(!in_marks(&[b'-'; AFFIX_MAX], AFFIX_MAX + 1));
     }
 
     #[test]
