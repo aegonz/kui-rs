@@ -1919,6 +1919,9 @@ impl FirstLight {
             "rise_checks_deep": counts.rise_checks_deep,
             "rise_checks_kept": counts.rise_checks_kept,
             "rise_checks_proven": counts.rise_checks_proven,
+            "rise_checks_stalled": counts.rise_checks_stalled,
+            "suspects_read_clean": counts.suspects_read_clean,
+            "floor_late_rises": counts.floor_late_rises,
             "late_readings": counts.late_readings,
             "replans": counts.replans,
             "restores": counts.restores,
@@ -3149,6 +3152,9 @@ mod tests {
             "a new key's"
         );
         assert_eq!(core.pacer_json()["reserve"]["proven_misses"], 0);
+        assert_eq!(core.pacer_json()["rise_checks_stalled"], 0);
+        assert_eq!(core.pacer_json()["suspects_read_clean"], 0);
+        assert_eq!(core.pacer_json()["floor_late_rises"], 0);
     }
 
     /// The `--trailing-pass` arm, headless: each encoded frame

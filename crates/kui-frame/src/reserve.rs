@@ -907,7 +907,7 @@ impl ReserveEntry {
         self.last_presented_ns = outcome.presented_ns;
         let phase = signed(outcome.presented_ns).saturating_sub(signed(outcome.target_ns));
         let Some(reference) = self.phase_ns else {
-            if grid == 0 {
+            if grid == 0 && (!self.paced || phase_on_grid(phase, signed(self.period_ns))) {
                 self.phase_ns = Some(phase);
             }
             return grid;
@@ -1660,6 +1660,25 @@ impl ReserveController {
             .and_then(|entry| entry.lowered_lead)
     }
 
+    /// Test only: the current key's learned on-time phase, if known.
+    #[cfg(test)]
+    pub(crate) fn phase_ns(&self) -> Option<i64> {
+        self.current
+            .and_then(|index| self.entries[index].as_ref())
+            .and_then(|entry| entry.phase_ns)
+    }
+
+    /// Test only: seed the current key's on-time phase directly, to test
+    /// downstream recovery when an off-grid phase is already in place.
+    #[cfg(test)]
+    pub(crate) fn force_phase_ns(&mut self, phase_ns: i64) {
+        if let Some(entry) = self.current.and_then(|index| self.entries[index].as_mut()) {
+            entry.phase_ns = Some(phase_ns);
+            entry.moved_run = 0;
+            entry.early_ns = 0;
+        }
+    }
+
     /// The floor in force.
     pub const fn floor(&self) -> Duration {
         Duration::from_nanos(self.floor_ns)
@@ -1815,6 +1834,18 @@ pub fn reserve_floor(
         p99(latch)
     };
     late.map_or(UNMEASURED_RESERVE_FLOOR, |late| late + RESERVE_FLOOR_GUARD)
+}
+
+/// Whether `phase` lies within [`PHASE_TIGHT_PERMILLE`] of a whole refresh of
+/// `period`: an on-grid landing on a paced key, whose targets sit on the
+/// presented grid.
+const fn phase_on_grid(phase: i64, period: i64) -> bool {
+    if period <= 0 {
+        return false;
+    }
+    let tight = (period / 1_000) * PHASE_TIGHT_PERMILLE;
+    let rem = phase.rem_euclid(period);
+    rem < tight || rem > period - tight
 }
 
 /// The ceiling: on the latch path min(3/4 T, [`RESERVE_CEILING_CAP`]),
@@ -4666,5 +4697,85 @@ mod tests {
         // Then the oldest, the display-3 key, makes room for a tenth.
         controller.learn_depth(key(10), t, 1);
         assert_eq!(controller.depth(key(3), t), None);
+    }
+
+    /// On a paced key, a frame landing half a refresh after its target does
+    /// not teach the on-time phase while the phase is unknown: it returns
+    /// grid lateness 0, leaves `phase_ns` unset, and subsequent late frames
+    /// still read as misses until an on-grid frame sets the phase. Unpaced
+    /// latch keys keep learning arbitrary target offsets.
+    #[test]
+    fn paced_off_grid_landing_does_not_teach_the_phase() {
+        let mut controller = ReserveController::new();
+        controller.follow_paced(PANEL, Duration::from_nanos(T120));
+        let m = 2 * MS;
+        // Half a refresh late (4.16 ms): rounds to grid 0, must NOT set phase.
+        let half_off = landing(BASE, T120, 0, m, (T120 / 2 - 1_000) as i64, m + MS);
+        assert_eq!(
+            controller.observe_refreshes(&half_off, Some(0), 0),
+            Landing::Clean
+        );
+        assert_eq!(
+            controller.phase_ns(),
+            None,
+            "half-refresh landing must leave paced phase unlearned"
+        );
+        // Because the phase stayed unlearned, a full-refresh-late frame still
+        // reads lateness 1 (grid) and steps the reserve up instead of reading Clean.
+        let late_frame = landing(BASE, T120, 1, m, T120 as i64, m + 100 * US);
+        assert_eq!(
+            controller.observe_refreshes(&late_frame, Some(0), 1),
+            Landing::ReserveMiss
+        );
+        assert_eq!(controller.phase_ns(), None);
+        // An on-grid frame (within PHASE_TIGHT of 0 or T) learns the phase.
+        let on_grid = landing(BASE, T120, 2, m, 20_000, m + MS);
+        assert_eq!(
+            controller.observe_refreshes(&on_grid, Some(0), 0),
+            Landing::Clean
+        );
+        assert_eq!(controller.phase_ns(), Some(20_000));
+        // After a floor change forgets the phase, a negative near-grid offset
+        // (-20 us, within tight of period) still learns cleanly, while +T/2 does not.
+        controller.floor_moved();
+        assert_eq!(controller.phase_ns(), None);
+        let half_again = landing(BASE, T120, 3, m, (T120 / 2 - 500) as i64, m + MS);
+        assert_eq!(
+            controller.observe_refreshes(&half_again, Some(0), 0),
+            Landing::Clean
+        );
+        assert_eq!(controller.phase_ns(), None);
+        let near_neg = landing(BASE, T120, 4, m, -20_000, m + MS);
+        assert_eq!(
+            controller.observe_refreshes(&near_neg, Some(0), 0),
+            Landing::Clean
+        );
+        assert_eq!(controller.phase_ns(), Some(-20_000));
+        // Boundary checks on phase_on_grid directly.
+        assert!(phase_on_grid(0, T120 as i64));
+        assert!(phase_on_grid(T120 as i64, T120 as i64));
+        assert!(phase_on_grid(-50_000, T120 as i64));
+        assert!(!phase_on_grid((T120 / 2) as i64, T120 as i64));
+        assert!(!phase_on_grid(-((T120 / 2) as i64), T120 as i64));
+        assert!(!phase_on_grid((T120 + T120 / 2) as i64, T120 as i64));
+        assert!(!phase_on_grid(0, 0));
+
+        // Unpaced latch keys keep learning arbitrary target offsets so the
+        // scheduler leaves the ceiling once a clean frame arrives.
+        let mut unpaced = ReserveController::new();
+        unpaced.follow(PANEL, Duration::from_nanos(T120), None);
+        let offset = 3_500_000_i64;
+        let frame = landing(BASE, T120, 0, m, offset, m + MS);
+        assert_eq!(unpaced.observe(&frame, Some(0)), Landing::Clean);
+        assert_eq!(
+            unpaced.phase_ns(),
+            Some(offset),
+            "unpaced key must learn its arbitrary target offset"
+        );
+        assert_ne!(
+            unpaced.reserve_to_schedule(),
+            Some(RESERVE_CEILING_CAP),
+            "learned unpaced key must leave the ceiling"
+        );
     }
 }
