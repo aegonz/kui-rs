@@ -161,111 +161,111 @@ fn an_fx_run_reports_what_the_names_list() {
     check(&runs, &["fx/burst_64"]);
 }
 
+const EXPECTED_AB_LIST: &str = "\
+host/idle_tick\nhost/pointer_frame\nhost/paced_idle\nhost/paced_parked\n\
+host/paced_frame\nhost/paced_prewarmed\nhost/pointer_frame_deferring\n\
+host/paced_frame_deferring\n\
+core/cell_store\ncore/cell_store_equal\n\
+core/rows_1k_none\ncore/rows_1k_1pct\ncore/rows_1k_all\ncore/rows_4k_none\n\
+core/rows_4k_1pct\ncore/rows_4k_all\n\
+core/layout_leaf_1k\ncore/layout_resize_1k\ncore/layout_resize_100k\ncore/layout_boxed_1k\ncore/layout_grid_auto_1k\n\
+core/layout_text_1k\n\
+core/layout_text_resize_1k (advisory: its ten shapes a frame are about 90 % of it, and \
+allocate; core/layout_text_resize_seen_1k gates kui-core's share)\n\
+core/layout_text_resize_seen_1k\n\
+core/layout_text_resize_cut_1k (advisory: its ellipsis cuts are most of it, and \
+allocate; perfcheck holds its allocations)\n\
+core/layout_text_resize_cut_jump_1k (advisory: its ten ellipsis cuts a frame are most of \
+it, and allocate; perfcheck holds its allocations)\n\
+core/layout_text_resize_bold_1k (advisory: its ten shapes a frame are most of it, and \
+allocate; perfcheck holds its allocations)\n\
+core/layout_text_decorated_1k\n\
+core/layout_text_paint_1k\n\
+core/layout_text_tofu_resize_1k (advisory: its ten shapes a frame walk the host's \
+fallback faces, which differ by machine; perfcheck holds its allocations)\n\
+core/layout_text_tofu_basic_resize_1k (advisory: its ten shapes a frame walk the host's \
+fallback faces, which differ by machine; perfcheck holds its allocations)\n\
+core/numeric_decorated_1k\ncore/numeric_decorated_2x_1k\n\
+core/icons_1k\ncore/pointer_1k\ncore/hit_100k\ncore/hit_100k_append\ncore/hit_10k_move\n\
+core/focus_1k\ncore/focus_tabs_1k\ncore/focus_scopes_1k\n\
+core/focus_scopes_1k_unmarked\ncore/key_route\n\
+core/key_route_typing\ncore/key_route_both\ncore/key_route_deadline\n\
+core/key_route_unfocused\ncore/key_route_unfocused_home\n\
+core/key_route_unfocused_homes_4\ncore/key_route_unfocused_stale_4\n\
+core/reconcile_10k_equal\ncore/reconcile_10k_one\ncore/reconcile_10k_move\n\
+core/reconcile_10k_move_down\n\
+core/paint_tick\ncore/paint_equal\ncore/paint_full\n\
+core/paint_tick_full\ncore/paint_first_full\ncore/paint_second_full\n\
+core/paint_wake_frame\ncore/paint_wake_128\ncore/paint_wake_sparse\n\
+core/paint_wake_scroll\ncore/paint_wake_scroll_pending\ncore/paint_scroll\n\
+core/paint_wake_scroll_outside\n\
+core/paint_wake_resize_pending\ncore/paint_wake_move_all\n\
+core/chain_tick_pct10\ncore/chain_tick_pct100\ncore/chain_tick_sub\n\
+core/num_format\ncore/palette_equal\ncore/caret_stops\ncore/oneshot_hidden_64\n\
+core/loop_scroll_outside\ncore/loop_move_outside\ncore/loop_toggle\n\
+core/loop_move_all\n\
+widgets/feel_switch_1k\nwidgets/feel_override_1k\nwidgets/scheme_switch_1k\n\
+widgets/reconcile_10k_equal\nwidgets/release_ease_1k\n\
+widgets/scheme_fade_start_1k\nwidgets/scheme_fade_frame_1k\n\
+widgets/feel_switch_parts\nwidgets/feel_switch_generic\n\
+widgets/declared_part_paint_1k\nwidgets/declared_part_paint_1k_styled\n\
+widgets/declared_part_paint_1k_lent\nwidgets/room_paint_switch\n\
+widgets/spinner_tick\nwidgets/busy_bar_tick\n\
+widgets/field_type_2k\n\
+widgets/icon_paint_1k\n\
+widgets/menu_hover_40\nwidgets/menu_hover_256\n\
+widgets/app_root_input\n\
+list/scroll_in_window_1k\nlist/scroll_in_window_100k\nlist/scroll_in_window_10m\n\
+list/step_1k\nlist/step_100k\nlist/step_10m\n\
+list/jump_1k\nlist/jump_100k\nlist/jump_10m\nlist/fling_100k\n\
+table/tick_256x50\ntable/tick_256x50_actions\ntable/tick_256x50_alerts\ntable/arrow\n\
+table/scroll_in_window_1k\ntable/scroll_in_window_100k\ntable/sorted_shift_1\n\
+table/sorted_shift_1_anchored\ntable/step_past_pool\n\
+table/thumb_drag_100k_30x20\ntable/thumb_drag_cold_100k\ntable/thumb_drag_cold_1m\n\
+table/thumb_drag_text_100k (advisory: its text columns shape names never shown on most \
+frames, which allocates until kui-text's shape cache follows (design 1.5 §10); \
+table/thumb_drag_100k_30x20 gates the table's share)\n\
+table/fling_100k_8col\ntable/sorted_ticks_300\n\
+table/sorted_ticks_300_cursor (advisory: table/sorted_ticks_300 on a source that keeps \
+the cursor's row in a cell of its own; the difference between the two is that cell's \
+standing cost, while no drained row is the cursor's)\n\
+table/sorted_ticks_300_cursor_ticking (advisory: table/sorted_ticks_300_cursor with the \
+cursor on a ticking row, whose slot changes and whose row is copied into its cell every \
+frame)\ntable/resort_apply_100k\n\
+table/scroll_in_window_1m\ntable/arrow_fed_100k\ntable/resize_drag_100k\n\
+table/resize_drag_text_100k (advisory: each frame cuts the names in view at a width \
+never seen and shapes each cut, which allocates (a name that fits keeps its shape); \
+table/resize_drag_100k gates the table's share)\n\
+data/resort_100k\ndata/merge_ticks_300_100k\ndata/burst_3000_1m\ndata/totals_only_1m\n\
+render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\n\
+render/quads_145k_churn_held\nrender/quads_145k_class_flip\nrender/list_2k_scroll\n\
+render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
+render/list_flush_2k_resize\nrender/rrect_damaged_tick\nrender/lines_damaged_tick\n\
+render/list_2k_damaged_row\nrender/glyphs_tick\nrender/glyphs_turned_tick\n\
+render/mixed_quads_glyphs_tick\nrender/glyphs_emoji_tick\nrender/feel_switch_1k\n\
+render/scroll_keys_100\nrender/scroll_keys_1k\n\
+render/key_hover_1k\nrender/key_hover_10k\nrender/key_press_1k\n\
+render/key_press_10k\n\
+render/key_hover_whole_after_rects_1k\n\
+render/empty_full\n\
+render/rows_1k_scroll_1\nrender/rows_1k_scroll_subpx\nrender/rows_1k_pan_pane\n\
+render/rows_1k_whole\nrender/rows_4k_scroll_1\nrender/rows_4k_scroll_subpx\n\
+render/rows_4k_pan_pane\nrender/rows_4k_whole\nrender/composite_only\n\
+render/composite_dim\n\
+render/band_tick\n\
+render/band_tick_busy (advisory: back to back, its staging ring waits on the GPU and \
+its polls, staged writes and submits do the work of whichever earlier submissions \
+completed (F-867); render/band_tick gates the in-place route of the same scene)\n\
+render/spinner_tick\n\
+render/band_menu_40\n\
+fx/burst_64\n";
+
 #[test]
 fn the_binary_lists_and_measures_the_render_workloads() {
     let exe = env!("CARGO_BIN_EXE_kui-render-bench");
     let list = Command::new(exe).args(["ab", "list"]).output().unwrap();
     assert!(list.status.success(), "{list:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&list.stdout),
-        "host/idle_tick\nhost/pointer_frame\nhost/paced_idle\nhost/paced_parked\n\
-         host/paced_frame\nhost/paced_prewarmed\nhost/pointer_frame_deferring\n\
-         host/paced_frame_deferring\n\
-         core/cell_store\ncore/cell_store_equal\n\
-         core/rows_1k_none\ncore/rows_1k_1pct\ncore/rows_1k_all\ncore/rows_4k_none\n\
-         core/rows_4k_1pct\ncore/rows_4k_all\n\
-         core/layout_leaf_1k\ncore/layout_resize_1k\ncore/layout_resize_100k\ncore/layout_boxed_1k\ncore/layout_grid_auto_1k\n\
-         core/layout_text_1k\n\
-         core/layout_text_resize_1k (advisory: its ten shapes a frame are about 90 % of it, and \
-         allocate; core/layout_text_resize_seen_1k gates kui-core's share)\n\
-         core/layout_text_resize_seen_1k\n\
-         core/layout_text_resize_cut_1k (advisory: its ellipsis cuts are most of it, and \
-         allocate; perfcheck holds its allocations)\n\
-         core/layout_text_resize_cut_jump_1k (advisory: its ten ellipsis cuts a frame are most of \
-         it, and allocate; perfcheck holds its allocations)\n\
-         core/layout_text_resize_bold_1k (advisory: its ten shapes a frame are most of it, and \
-         allocate; perfcheck holds its allocations)\n\
-         core/layout_text_decorated_1k\n\
-         core/layout_text_paint_1k\n\
-         core/layout_text_tofu_resize_1k (advisory: its ten shapes a frame walk the host's \
-         fallback faces, which differ by machine; perfcheck holds its allocations)\n\
-         core/layout_text_tofu_basic_resize_1k (advisory: its ten shapes a frame walk the host's \
-         fallback faces, which differ by machine; perfcheck holds its allocations)\n\
-         core/numeric_decorated_1k\ncore/numeric_decorated_2x_1k\n\
-         core/icons_1k\ncore/pointer_1k\ncore/hit_100k\ncore/hit_100k_append\ncore/hit_10k_move\n\
-         core/focus_1k\ncore/focus_tabs_1k\ncore/focus_scopes_1k\n\
-         core/focus_scopes_1k_unmarked\ncore/key_route\n\
-         core/key_route_typing\ncore/key_route_both\ncore/key_route_deadline\n\
-         core/key_route_unfocused\ncore/key_route_unfocused_home\n\
-         core/key_route_unfocused_homes_4\ncore/key_route_unfocused_stale_4\n\
-         core/reconcile_10k_equal\ncore/reconcile_10k_one\ncore/reconcile_10k_move\n\
-         core/reconcile_10k_move_down\n\
-         core/paint_tick\ncore/paint_equal\ncore/paint_full\n\
-         core/paint_tick_full\ncore/paint_first_full\ncore/paint_second_full\n\
-         core/paint_wake_frame\ncore/paint_wake_128\ncore/paint_wake_sparse\n\
-         core/paint_wake_scroll\ncore/paint_wake_scroll_pending\ncore/paint_scroll\n\
-         core/paint_wake_scroll_outside\n\
-         core/paint_wake_resize_pending\ncore/paint_wake_move_all\n\
-         core/chain_tick_pct10\ncore/chain_tick_pct100\ncore/chain_tick_sub\n\
-         core/num_format\ncore/palette_equal\ncore/caret_stops\ncore/oneshot_hidden_64\n\
-         core/loop_scroll_outside\ncore/loop_move_outside\ncore/loop_toggle\n\
-         core/loop_move_all\n\
-         widgets/feel_switch_1k\nwidgets/feel_override_1k\nwidgets/scheme_switch_1k\n\
-         widgets/reconcile_10k_equal\nwidgets/release_ease_1k\n\
-         widgets/scheme_fade_start_1k\nwidgets/scheme_fade_frame_1k\n\
-         widgets/feel_switch_parts\nwidgets/feel_switch_generic\n\
-         widgets/declared_part_paint_1k\nwidgets/declared_part_paint_1k_styled\n\
-         widgets/declared_part_paint_1k_lent\nwidgets/room_paint_switch\n\
-         widgets/spinner_tick\nwidgets/busy_bar_tick\n\
-         widgets/field_type_2k\n\
-         widgets/icon_paint_1k\n\
-         widgets/menu_hover_40\nwidgets/menu_hover_256\n\
-         widgets/app_root_input\n\
-         list/scroll_in_window_1k\nlist/scroll_in_window_100k\nlist/scroll_in_window_10m\n\
-         list/step_1k\nlist/step_100k\nlist/step_10m\n\
-         list/jump_1k\nlist/jump_100k\nlist/jump_10m\nlist/fling_100k\n\
-         table/tick_256x50\ntable/tick_256x50_actions\ntable/tick_256x50_alerts\ntable/arrow\n\
-         table/scroll_in_window_1k\ntable/scroll_in_window_100k\ntable/sorted_shift_1\n\
-         table/sorted_shift_1_anchored\ntable/step_past_pool\n\
-         table/thumb_drag_100k_30x20\ntable/thumb_drag_cold_100k\ntable/thumb_drag_cold_1m\n\
-         table/thumb_drag_text_100k (advisory: its text columns shape names never shown on most \
-         frames, which allocates until kui-text's shape cache follows (design 1.5 §10); \
-         table/thumb_drag_100k_30x20 gates the table's share)\n\
-         table/fling_100k_8col\ntable/sorted_ticks_300\n\
-         table/sorted_ticks_300_cursor (advisory: table/sorted_ticks_300 on a source that keeps \
-         the cursor's row in a cell of its own; the difference between the two is that cell's \
-         standing cost, while no drained row is the cursor's)\n\
-         table/sorted_ticks_300_cursor_ticking (advisory: table/sorted_ticks_300_cursor with the \
-         cursor on a ticking row, whose slot changes and whose row is copied into its cell every \
-         frame)\ntable/resort_apply_100k\n\
-         table/scroll_in_window_1m\ntable/arrow_fed_100k\ntable/resize_drag_100k\n\
-         table/resize_drag_text_100k (advisory: each frame cuts the names in view at a width \
-         never seen and shapes each cut, which allocates (a name that fits keeps its shape); \
-         table/resize_drag_100k gates the table's share)\n\
-         data/resort_100k\ndata/merge_ticks_300_100k\ndata/burst_3000_1m\ndata/totals_only_1m\n\
-         render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\n\
-         render/quads_145k_churn_held\nrender/quads_145k_class_flip\nrender/list_2k_scroll\n\
-         render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
-         render/list_flush_2k_resize\nrender/rrect_damaged_tick\nrender/lines_damaged_tick\n\
-         render/list_2k_damaged_row\nrender/glyphs_tick\nrender/glyphs_turned_tick\n\
-         render/mixed_quads_glyphs_tick\nrender/glyphs_emoji_tick\nrender/feel_switch_1k\n\
-         render/scroll_keys_100\nrender/scroll_keys_1k\n\
-         render/key_hover_1k\nrender/key_hover_10k\nrender/key_press_1k\n\
-         render/key_press_10k\n\
-         render/key_hover_whole_after_rects_1k\n\
-         render/empty_full\n\
-         render/rows_1k_scroll_1\nrender/rows_1k_scroll_subpx\nrender/rows_1k_pan_pane\n\
-         render/rows_1k_whole\nrender/rows_4k_scroll_1\nrender/rows_4k_scroll_subpx\n\
-         render/rows_4k_pan_pane\nrender/rows_4k_whole\nrender/composite_only\n\
-         render/composite_dim\n\
-         render/band_tick\n\
-         render/band_tick_busy (advisory: back to back, its staging ring waits on the GPU and \
-         its polls, staged writes and submits do the work of whichever earlier submissions \
-         completed (F-867); render/band_tick gates the in-place route of the same scene)\n\
-         render/spinner_tick\n\
-         render/band_menu_40\n\
-         fx/burst_64\n"
-    );
+    assert_eq!(String::from_utf8_lossy(&list.stdout), EXPECTED_AB_LIST);
     let _gpu = GPU
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
