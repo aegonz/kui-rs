@@ -309,39 +309,49 @@ impl Component for Screen {
 }
 
 impl Screen {
-    /// The charts, in a column.
+    /// Chart `i`, over cell `cell`.
+    fn add_chart(&self, ui: &mut Ui<'_>, i: usize, cell: usize) {
+        let shape = self.shape;
+        let mut chart = BarChart::new(Board::lens(self.board, cell))
+            .stack(shape.stack)
+            .value_axis(shape.axis)
+            .over_under(shape.over_under)
+            .styles(self.figures, self.text);
+        if let Some(target) = shape.target {
+            chart = chart.target(Board::lens(self.board, usize::from(target)));
+        }
+        if shape.horizontal {
+            chart = chart.horizontal();
+        }
+        if let Some(legend) = shape.legend {
+            chart = chart.legend(legend);
+        }
+        if shape.shared {
+            chart = chart
+                .hover(Board::hover(self.board))
+                .hidden(Board::hidden(self.board));
+        }
+        ui.keyed(i as u64, |ui| {
+            if shape.pick {
+                ui.add(chart.on_pick(Action::new(self.board, (), picked)));
+            } else {
+                ui.add(chart);
+            }
+        });
+    }
+
+    /// The charts, in a column (a lone chart at a non-default height takes the
+    /// window's height directly rather than the column's unbounded height).
     fn charts(&self, ui: &mut Ui<'_>) {
         let pick = usize::from(*ui.read(&ui.state(self.board).pick));
+        if self.shape.charts == 1 && !self.shape.scroll && self.shape.size.1 != 240 {
+            self.add_chart(ui, 0, pick);
+            return;
+        }
         ui.column().show(|ui| {
             for i in 0..self.shape.charts {
                 let cell = if i == 0 { pick } else { i };
-                let shape = self.shape;
-                let mut chart = BarChart::new(Board::lens(self.board, cell))
-                    .stack(shape.stack)
-                    .value_axis(shape.axis)
-                    .over_under(shape.over_under)
-                    .styles(self.figures, self.text);
-                if let Some(target) = shape.target {
-                    chart = chart.target(Board::lens(self.board, usize::from(target)));
-                }
-                if shape.horizontal {
-                    chart = chart.horizontal();
-                }
-                if let Some(legend) = shape.legend {
-                    chart = chart.legend(legend);
-                }
-                if shape.shared {
-                    chart = chart
-                        .hover(Board::hover(self.board))
-                        .hidden(Board::hidden(self.board));
-                }
-                ui.keyed(i as u64, |ui| {
-                    if shape.pick {
-                        ui.add(chart.on_pick(Action::new(self.board, (), picked)));
-                    } else {
-                        ui.add(chart);
-                    }
-                });
+                self.add_chart(ui, i, cell);
             }
         });
     }

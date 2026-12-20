@@ -18,8 +18,12 @@
 //!   shown stack under a rule on a stacked chart.
 //!
 //! The card sits beside the slot, past its end or before its start where
-//! the plot ends, centred on the bars' far end, and is kept inside the
-//! plot. It is laid out by sums: the names' column, the held category
+//! the plot ends, centred on the bars' far end from zero, and is kept
+//! inside the plot. Where it fits beside the slot on neither side it sits
+//! along the value axis, past the bars' far end or before them; where a
+//! short plot holds fewer lines, it fits as many as the plot allows and
+//! counts the rest under `+n` while the total still sums every shown stack.
+//! It is laid out by sums: the names' column, the held category
 //! labels' width and the figures' advances are measured in its Measure.
 //! The Measure reads first whether a hover is held, and measures nothing
 //! while none is: a chart not hovered measures no text at its mount, a
@@ -372,21 +376,10 @@ impl<S: State> Body for ReadoutBody<S> {
         let [label, line] = metrics.head(self.unheld.get(), &data.cats()[cat]);
         let stacked = props.stack == Stack::Stacked;
         let hidden = hidden_of::<S, _>(rd, props.st).over(data.stacks());
-        let lines = Lines::of(
-            data.row(cat),
-            data.scale(),
-            hidden,
-            stacked,
-            props.unit,
-            loc,
-        );
         let over_under = (props.over_under)
             .map(|target| OverUnder::new(rd.local(rd.field(target)), data.stacks().len(), hidden));
         let insets = look.layout(rd, READOUT).insets;
         let place = Place::new(size, props.horizontal, cx.scale());
-        let card = metrics
-            .card(&lines, insets, [label, line])
-            .map(|v| place.snap(v));
         let slot = place.slot(cat, data.cats().len());
         let ticks = *rd
             .memo(state.tick_sets(props.stack))
@@ -396,7 +389,8 @@ impl<S: State> Body for ReadoutBody<S> {
             hidden,
             horizontal: props.horizontal,
         };
-        let far = Map::new(&ticks, data.scale(), place.along, place.px)
+        let half = place.along / 2.0;
+        let span = Map::new(&ticks, data.scale(), place.along, place.px)
             .map(|map| {
                 if props.horizontal {
                     map.rightward()
@@ -404,9 +398,48 @@ impl<S: State> Body for ReadoutBody<S> {
                     map
                 }
             })
-            .and_then(|map| place.far_end(data, how, &map, cat))
-            .unwrap_or(place.along / 2.0);
-        let [x, y] = place.card(slot, far, card);
+            .and_then(|map| place.bars_span(data, how, &map, cat))
+            .unwrap_or(BarSpan {
+                lo: half,
+                hi: half,
+                far: half,
+            });
+        let plot_rows = max_rows_for(size.height, insets, line, place);
+        let mut lines = Lines::of(
+            data.row(cat),
+            data.scale(),
+            hidden,
+            stacked,
+            props.unit,
+            loc,
+            plot_rows,
+        );
+        let mut card = metrics
+            .card(&lines, insets, [label, line])
+            .map(|v| place.snap(v));
+        let [x, y] = place.place_card(
+            slot,
+            span,
+            &mut card,
+            |room| {
+                let rows = max_rows_for(room, insets, line, place);
+                (rows < lines.rows()).then(|| {
+                    lines = Lines::of(
+                        data.row(cat),
+                        data.scale(),
+                        hidden,
+                        stacked,
+                        props.unit,
+                        loc,
+                        rows,
+                    );
+                    metrics
+                        .card(&lines, insets, [label, line])
+                        .map(|v| place.snap(v))
+                })
+            },
+            place.snap(line + insets.top + insets.bottom),
+        );
         let rect = [x, y, x + card[0], y + card[1]];
         #[cfg(any(test, feature = "testing"))]
         {
@@ -431,6 +464,26 @@ impl<S: State> Body for ReadoutBody<S> {
     }
 }
 
+/// How many total card rows fit inside `avail_h` (padding, gaps and pixel
+/// snapping included); always at least 1.
+fn max_rows_for(avail_h: f32, insets: EdgeInsets, line: f32, place: Place) -> usize {
+    let pad = insets.top + insets.bottom;
+    let step = line + LINE_GAP;
+    if !avail_h.is_finite() || step <= 0.0 {
+        return MAX_LINES + 3;
+    }
+    let est = ((avail_h - pad + LINE_GAP) / step).floor().max(1.0) as usize;
+    let mut rows = est.min(MAX_LINES + 3);
+    while rows > 1 {
+        let h = place.snap(rows as f32 * line + (rows - 1) as f32 * LINE_GAP + pad);
+        if h <= avail_h {
+            break;
+        }
+        rows -= 1;
+    }
+    rows
+}
+
 /// What a card shows: the shown stacks' exact amounts, at most
 /// [`MAX_LINES`], how many more there are, and their total.
 #[derive(Clone, Copy)]
@@ -443,35 +496,72 @@ struct Lines {
 
 impl Lines {
     /// A category's lines, from its `row` of amounts at `scale` decimals,
-    /// the stacks `hidden` hides left out; a total when `stacked` and more
-    /// than one shows.
-    fn of(row: &[i64], scale: u8, hidden: u16, stacked: bool, unit: Unit, loc: &Locale) -> Self {
+    /// the stacks `hidden` hides left out, fitted to at most `max_rows` total
+    /// rows (label, lines, `+n` and total together; always at least 1); a
+    /// total of every shown stack when `stacked` and more than one shows
+    /// (dropped only when `max_rows < 2`).
+    fn of(
+        row: &[i64],
+        scale: u8,
+        hidden: u16,
+        stacked: bool,
+        unit: Unit,
+        loc: &Locale,
+        max_rows: usize,
+    ) -> Self {
         let mut lines = Self {
             amounts: [(0, Split::EMPTY); MAX_LINES],
             count: 0,
             more: None,
             total: None,
         };
-        let (mut rest, mut shown_n, mut sum) = (0_usize, 0_usize, 0_i128);
+        let max_rows = max_rows.max(1);
+        let (mut shown_n, mut sum) = (0_usize, 0_i128);
         for (k, &minor) in row.iter().enumerate() {
             if !shown(k, hidden) {
                 continue;
             }
             shown_n += 1;
             sum += i128::from(minor);
-            if lines.count == MAX_LINES {
-                rest += 1;
-                continue;
-            }
-            let v = Fixed::new(minor, scale);
-            lines.amounts[lines.count] = (k, Split::of(&labels::exact(v, unit, loc)));
-            lines.count += 1;
         }
-        lines.total = (stacked && shown_n > 1).then(|| {
+        let has_total = stacked && shown_n > 1;
+        let (limit, show_total, show_more) = match max_rows {
+            1 => (0, false, false),
+            2 if shown_n <= 1 => (shown_n, false, false),
+            2 if has_total => (0, true, false),
+            2 => (0, false, true),
+            _ => {
+                let fixed = 1 + usize::from(has_total);
+                if shown_n <= MAX_LINES && fixed + shown_n <= max_rows {
+                    (shown_n, has_total, false)
+                } else {
+                    (
+                        max_rows.saturating_sub(fixed + 1).min(MAX_LINES),
+                        has_total,
+                        true,
+                    )
+                }
+            }
+        };
+        if limit > 0 {
+            for (k, &minor) in row.iter().enumerate() {
+                if !shown(k, hidden) {
+                    continue;
+                }
+                if lines.count == limit {
+                    break;
+                }
+                let v = Fixed::new(minor, scale);
+                lines.amounts[lines.count] = (k, Split::of(&labels::exact(v, unit, loc)));
+                lines.count += 1;
+            }
+        }
+        let rest = shown_n.saturating_sub(lines.count);
+        lines.total = show_total.then(|| {
             let held = i64::try_from(sum).unwrap_or(if sum < 0 { i64::MIN } else { i64::MAX });
             Split::of(&labels::exact(Fixed::new(held, scale), unit, loc))
         });
-        lines.more = (rest > 0).then(|| more(rest)).flatten();
+        lines.more = (show_more && rest > 0).then(|| more(rest)).flatten();
         lines
     }
 
@@ -515,6 +605,16 @@ impl Metrics {
     }
 }
 
+/// Category `cat`'s bar extent along the value axis: its `[lo, hi]` bounds
+/// (top..bottom upright, left..right horizontal) and `far`, the end farthest
+/// from zero (ties toward the positive end).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BarSpan {
+    lo: f32,
+    hi: f32,
+    far: f32,
+}
+
 /// The plot a card is placed in: its length along the value axis and
 /// across the categories, and the device pixel.
 #[derive(Clone, Copy)]
@@ -554,42 +654,143 @@ impl Place {
         )
     }
 
-    /// Where category `cat`'s bars end along the value axis: the far end
-    /// from the base, `None` with no bar drawn.
-    fn far_end(self, data: &Cats, how: Bars, map: &Map, cat: usize) -> Option<f32> {
-        let mut far: Option<f32> = None;
+    /// Where category `cat`'s bars span along the value axis and their far
+    /// end from zero, `None` with no bar drawn.
+    fn bars_span(self, data: &Cats, how: Bars, map: &Map, cat: usize) -> Option<BarSpan> {
+        let mut span: Option<(f32, f32)> = None;
         each_bar_in(data, how, map, (self.cross, self.px), cat..cat + 1, |bar| {
-            let [_, top, right, _] = bar.rect;
-            far = Some(match (far, self.horizontal) {
-                (None, true) => right,
-                (None, false) => top,
-                (Some(f), true) => f.max(right),
-                (Some(f), false) => f.min(top),
+            let [left, top, right, bottom] = bar.rect;
+            let (a, b) = if self.horizontal {
+                (left, right)
+            } else {
+                (top, bottom)
+            };
+            span = Some(match span {
+                None => (a, b),
+                Some((lo, hi)) => (lo.min(a), hi.max(b)),
             });
         });
-        far
+        let (lo, hi) = span?;
+        let zero = map.at(0);
+        let lo_dist = (lo - zero).abs();
+        let hi_dist = (hi - zero).abs();
+        let far = if self.horizontal {
+            if hi_dist >= lo_dist { hi } else { lo }
+        } else if lo_dist >= hi_dist {
+            lo
+        } else {
+            hi
+        };
+        Some(BarSpan { lo, hi, far })
     }
 
-    /// A card of `card`'s size: beside `slot` (past its end, or before its
-    /// start where the plot ends), centred on `far` along the value axis,
-    /// and kept inside the plot. Its top-left corner.
-    fn card(self, slot: (f32, f32), far: f32, card: [f32; 2]) -> [f32; 2] {
+    /// Where a card of `cross_long` fits beside `slot` on either side, if
+    /// anywhere.
+    fn beside(self, slot: (f32, f32), cross_long: f32) -> Option<f32> {
+        if slot.1 + CARD_GAP + cross_long <= self.cross {
+            Some(self.keep(slot.1 + CARD_GAP, cross_long, self.cross))
+        } else if slot.0 - CARD_GAP - cross_long >= 0.0 {
+            Some(self.keep(slot.0 - CARD_GAP - cross_long, cross_long, self.cross))
+        } else {
+            None
+        }
+    }
+
+    /// Room along the value axis on the `lo` and `hi` sides of `span` (past
+    /// [`CARD_GAP`]), and whether the far end sits at `lo`.
+    fn along_rooms(self, span: BarSpan) -> (bool, f32, f32) {
+        let room_lo = (span.lo - CARD_GAP).max(0.0);
+        let room_hi = (self.along - span.hi - CARD_GAP).max(0.0);
+        let past_is_lo = (span.far - span.lo).abs() <= (span.hi - span.far).abs();
+        (past_is_lo, room_lo, room_hi)
+    }
+
+    /// Places a card of `card`'s size: beside `slot` when either side fits,
+    /// centred on `span.far` along the value axis; otherwise along the value
+    /// axis clearing `span` (past its far end, or before it where the plot
+    /// ends). On an upright narrow plot, `refit_height` may shorten the card
+    /// to fit the vertical room past or before the bars when at least
+    /// `min_card_h` is free.
+    fn place_card(
+        self,
+        slot: (f32, f32),
+        span: BarSpan,
+        card: &mut [f32; 2],
+        refit_height: impl FnOnce(f32) -> Option<[f32; 2]>,
+        min_card_h: f32,
+    ) -> [f32; 2] {
+        let [cross_long, along_long] = if self.horizontal {
+            [card[1], card[0]]
+        } else {
+            *card
+        };
+        if let Some(beside) = self.beside(slot, cross_long) {
+            let centred = self.keep(span.far - along_long / 2.0, along_long, self.along);
+            return if self.horizontal {
+                [centred, beside]
+            } else {
+                [beside, centred]
+            };
+        }
+        let (past_is_lo, room_lo, room_hi) = self.along_rooms(span);
+        if !self.horizontal {
+            let (pref, alt) = if past_is_lo {
+                (room_lo, room_hi)
+            } else {
+                (room_hi, room_lo)
+            };
+            if card[1] > pref && card[1] > alt {
+                let best = pref.max(alt);
+                if best >= min_card_h
+                    && let Some(smaller) = refit_height(best)
+                {
+                    *card = smaller;
+                }
+            }
+        }
+        self.card_along(slot, span, *card)
+    }
+
+    /// A card placed along the value axis clearing `span` (past its far end,
+    /// or before it where the plot ends), centred across `slot` and kept
+    /// inside the plot.
+    fn card_along(self, slot: (f32, f32), span: BarSpan, card: [f32; 2]) -> [f32; 2] {
         let [cross_long, along_long] = if self.horizontal {
             [card[1], card[0]]
         } else {
             card
         };
-        let beside = if slot.1 + CARD_GAP + cross_long <= self.cross {
-            slot.1 + CARD_GAP
+        let (past_is_lo, room_lo, room_hi) = self.along_rooms(span);
+        let at_lo = self.keep(span.lo - CARD_GAP - along_long, along_long, self.along);
+        let at_hi = self.keep(span.hi + CARD_GAP, along_long, self.along);
+        let along = if past_is_lo {
+            if along_long <= room_lo {
+                at_lo
+            } else if along_long <= room_hi {
+                at_hi
+            } else if room_lo >= room_hi {
+                at_lo
+            } else {
+                at_hi
+            }
+        } else if along_long <= room_hi {
+            at_hi
+        } else if along_long <= room_lo {
+            at_lo
+        } else if room_hi >= room_lo {
+            at_hi
         } else {
-            slot.0 - CARD_GAP - cross_long
+            at_lo
         };
-        let beside = self.keep(beside, cross_long, self.cross);
-        let centred = self.keep(far - along_long / 2.0, along_long, self.along);
+        let cross = self.keep(
+            (slot.0 + slot.1) / 2.0 - cross_long / 2.0,
+            cross_long,
+            self.cross,
+        );
         if self.horizontal {
-            [centred, beside]
+            [along, cross]
         } else {
-            [beside, centred]
+            [cross, along]
         }
     }
 
@@ -708,7 +909,7 @@ mod tests {
         let unit = Unit::Money(Currency::code(*b"USD"));
         let exact = |minor: i64| Split::of(&labels::exact(Fixed::new(minor, 2), unit, &loc));
         let row: Vec<i64> = (1..=10).map(|k| 100 * k).collect();
-        let lines = Lines::of(&row, 2, 0, true, unit, &loc);
+        let lines = Lines::of(&row, 2, 0, true, unit, &loc, MAX_LINES + 3);
         assert_eq!(lines.count, 8);
         let shown: Vec<usize> = lines.shown().iter().map(|&(k, _)| k).collect();
         assert_eq!(shown, (0..8).collect::<Vec<_>>());
@@ -718,11 +919,123 @@ mod tests {
         assert_eq!(lines.rows(), 1 + 8 + 1 + 1);
         assert!(lines.more_row() < lines.total_row(), "`+2` over the total");
         // The first two hidden.
-        let lines = Lines::of(&row, 2, 0b11, true, unit, &loc);
+        let lines = Lines::of(&row, 2, 0b11, true, unit, &loc, MAX_LINES + 3);
         let shown: Vec<usize> = lines.shown().iter().map(|&(k, _)| k).collect();
         assert_eq!(shown, (2..10).collect::<Vec<_>>());
         assert_eq!(lines.more, None);
         let total = lines.total.expect("a total");
         assert_eq!(pieces(&total), pieces(&exact(5_200)));
+    }
+
+    /// Tight row budgets from 1 to 10 never exceed `max_rows`, drop `+n` and
+    /// total gracefully below 3 rows, and keep the full total of all stacks.
+    #[test]
+    fn lines_respect_every_row_cap_from_one_to_ten() {
+        let loc = crate::ab::locale("en_US");
+        let unit = Unit::Money(Currency::code(*b"USD"));
+        let exact = |minor: i64| Split::of(&labels::exact(Fixed::new(minor, 2), unit, &loc));
+        let row: Vec<i64> = (1..=8).map(|k| 100 * k).collect();
+        for max_rows in 1..=10 {
+            let stacked = Lines::of(&row, 2, 0, true, unit, &loc, max_rows);
+            assert!(
+                stacked.rows() <= max_rows,
+                "stacked max_rows={max_rows}: rows={}",
+                stacked.rows()
+            );
+            let grouped = Lines::of(&row, 2, 0, false, unit, &loc, max_rows);
+            assert!(
+                grouped.rows() <= max_rows,
+                "grouped max_rows={max_rows}: rows={}",
+                grouped.rows()
+            );
+            if max_rows >= 2 {
+                let total = stacked.total.expect("total shown from 2 rows");
+                assert_eq!(pieces(&total), pieces(&exact(3_600)));
+            }
+            if (3..10).contains(&max_rows) {
+                assert_eq!(stacked.more, more(8 - stacked.count));
+                assert!(stacked.more_row() < stacked.total_row());
+            }
+        }
+        assert_eq!(Lines::of(&row, 2, 0, true, unit, &loc, 10).more, None);
+        assert_eq!(Lines::of(&row, 2, 0, true, unit, &loc, 10).count, 8);
+    }
+
+    /// All-negative bars put `far` at their bottom (upright) or left
+    /// (horizontal), away from zero; mixed-sign bars pick the farther side.
+    #[test]
+    fn bars_span_picks_the_far_end_away_from_zero() {
+        let cats = [
+            CatLabel::text("Neg"),
+            CatLabel::text("Pos"),
+            CatLabel::text("MixNeg"),
+        ];
+        let stacks = [CatLabel::text("A"), CatLabel::text("B")];
+        let minor = [-20_000, -10_000, 15_000, 5_000, 5_000, -25_000];
+        let mut data = Cats::with_capacity(3, 2);
+        data.set_from(&cats, &stacks, &minor, 2);
+        let (lo, hi) = data.extent(true);
+        let ticks = crate::ticks::nice(lo, hi, crate::ticks::target_for(200.0), true);
+
+        for horizontal in [false, true] {
+            let size = if horizontal {
+                Size::new(300.0, 120.0)
+            } else {
+                Size::new(120.0, 200.0)
+            };
+            let place = Place::new(size, horizontal, 1.0);
+            let map = Map::new(&ticks, data.scale(), place.along, place.px)
+                .map(|m| if horizontal { m.rightward() } else { m })
+                .expect("a map");
+            let zero = map.at(0);
+            let how = Bars {
+                stacked: true,
+                hidden: 0,
+                horizontal,
+            };
+            let neg = place.bars_span(&data, how, &map, 0).expect("neg span");
+            let pos = place.bars_span(&data, how, &map, 1).expect("pos span");
+            let mix = place.bars_span(&data, how, &map, 2).expect("mix span");
+            if horizontal {
+                assert!(neg.lo < zero && (neg.hi - zero).abs() <= 1.0);
+                assert_eq!(neg.far, neg.lo, "horizontal negative far is left");
+                assert_eq!(pos.far, pos.hi, "horizontal positive far is right");
+                assert_eq!(mix.far, mix.lo, "mixed deeper negative picks left");
+            } else {
+                assert!((neg.lo - zero).abs() <= 1.0 && neg.hi > zero);
+                assert_eq!(neg.far, neg.hi, "upright negative far is bottom");
+                assert_eq!(pos.far, pos.lo, "upright positive far is top");
+                assert_eq!(mix.far, mix.hi, "mixed deeper negative picks bottom");
+            }
+        }
+    }
+
+    /// A horizontal short plot where the card fits neither above nor below
+    /// the slot clears the bar along the value axis (right or left) without
+    /// refitting card height.
+    #[test]
+    fn horizontal_narrow_plot_places_card_along_value_axis() {
+        let place = Place::new(Size::new(360.0, 110.0), true, 1.0);
+        let slot = (40.0, 70.0);
+        let span = BarSpan {
+            lo: 0.0,
+            hi: 150.0,
+            far: 150.0,
+        };
+        let mut card = [120.0, 90.0];
+        let mut refit_called = false;
+        let [x, y] = place.place_card(
+            slot,
+            span,
+            &mut card,
+            |_| {
+                refit_called = true;
+                Some([120.0, 40.0])
+            },
+            24.0,
+        );
+        assert!(!refit_called, "horizontal keeps full plot height");
+        assert!(x >= span.hi + CARD_GAP - 1.0, "right of bar: x={x}");
+        assert!(x + card[0] <= 360.0 && y >= 0.0 && y + card[1] <= 110.0);
     }
 }

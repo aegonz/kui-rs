@@ -803,6 +803,192 @@ fn a_hidden_stack_leaves_the_card_and_the_pick() {
     assert_eq!(load.picked(), None, "an empty slot picks nothing");
 }
 
+/// On a narrow plot where the card fits beside a middle slot on neither side,
+/// the card sits along the value axis inside the plot and never covers the
+/// hovered category's bars.
+#[test]
+fn a_narrow_plot_places_the_card_without_covering_the_bar() {
+    let shape = Shape {
+        size: (260, 240),
+        ..Shape::bars(6, 8)
+    };
+    let data = board_cats(6, 8);
+    let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
+    for cat in 0..shape.cats {
+        load.hover_on(cat);
+        let (card, [w, h]) = load.card(0);
+        let [x0, y0, x1, y1] = card.unwrap_or_else(|| panic!("cat {cat}: no card"));
+        assert!(
+            x0 >= 0.0 && y0 >= 0.0 && x1 <= w + 0.01 && y1 <= h + 0.01,
+            "cat {cat}: card {card:?} outside {w}x{h}"
+        );
+        let bars = bars_in(&load, cat);
+        assert!(!bars.is_empty(), "cat {cat}: no bars");
+        for bar in &bars {
+            let [bx0, by0, bx1, by1] = bar.rect;
+            let overlaps = x0 < bx1 && x1 > bx0 && y0 < by1 && y1 > by0;
+            assert!(
+                !overlaps,
+                "cat {cat}: card {card:?} overlaps bar {:?} in {w}x{h}",
+                bar.rect
+            );
+        }
+    }
+}
+
+/// On a short plot where all eight stacks cannot fit, the card stays inside
+/// the plot, caps its listed stacks to the available height, shows `+n` for
+/// the omitted stacks above the rule, and keeps the total below it.
+#[test]
+fn a_short_plot_caps_card_lines_and_counts_the_rest() {
+    let shape = Shape {
+        size: (640, 150),
+        ..Shape::bars(12, 8)
+    };
+    let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+    for cat in 0..shape.cats {
+        load.hover_on(cat);
+        let (card, [w, h]) = load.card(0);
+        let [x0, y0, x1, y1] = card.unwrap_or_else(|| panic!("cat {cat}: no card"));
+        assert!(
+            x0 >= 0.0 && y0 >= 0.0 && x1 <= w + 0.01 && y1 <= h + 0.01,
+            "cat {cat}: card {card:?} overflows {w}x{h}"
+        );
+        let (quads, lines) = shapes_of(&load, READOUT);
+        let swatches = quads.iter().filter(|q| swatch(q)).count();
+        assert!(
+            swatches < 8,
+            "cat {cat}: short plot ({h} pt) should cap below 8 stacks, got {swatches}"
+        );
+        assert_eq!(lines.len(), 1, "cat {cat}: total rule");
+        let rule = lines[0].ab[1];
+        let glyphs = readout_glyphs(&load);
+        let rows = |above: bool| {
+            let mut ys: Vec<f32> = glyphs
+                .iter()
+                .filter(|g| (g[1] < rule) == above)
+                .map(|g| g[1])
+                .collect();
+            ys.sort_by(f32::total_cmp);
+            ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+            ys
+        };
+        assert_eq!(rows(false).len(), 1, "cat {cat}: total row under rule");
+        // Header + swatches + `+n` row above the rule.
+        let above = rows(true);
+        assert_eq!(
+            above.len(),
+            1 + swatches + 1,
+            "cat {cat}: header + {swatches} lines + `+n` row above rule"
+        );
+        let last = *above.last().expect("`+n` row");
+        let more_glyphs = glyphs
+            .iter()
+            .filter(|g| g[1] < rule && (g[1] - last).abs() < 0.5)
+            .count();
+        assert_eq!(
+            more_glyphs,
+            1 + (8 - swatches).to_string().len(),
+            "cat {cat}: `+{}` glyphs",
+            8 - swatches
+        );
+    }
+}
+
+/// An all-negative category centres its card on the bars' far end away from
+/// zero (the bottom upright, the left horizontal), rather than on the zero
+/// line.
+#[test]
+fn an_all_negative_category_centres_the_card_on_its_bars_far_end() {
+    let cats: Vec<CatLabel> = (1..=6)
+        .map(|m| CatLabel::Month(kui_chart::Month::new(2026, m).unwrap()))
+        .collect();
+    let stacks = [CatLabel::text("A"), CatLabel::text("B")];
+    // Cat 2 is all-negative at -40,000 total; cat 0 reaches +80,000 and cat 5
+    // reaches -80,000 so cat 2's far end sits comfortably inside the plot.
+    let minor = [
+        40_000, 40_000, // cat 0: +800
+        20_000, 10_000, // cat 1: +300
+        -25_000, -15_000, // cat 2: -400 (all negative, un-clamped)
+        15_000, 15_000, // cat 3: +300
+        -10_000, -10_000, // cat 4: -200
+        -40_000, -40_000, // cat 5: -800
+    ];
+    let mut data = Cats::with_capacity(6, 2);
+    data.set_from(&cats, &stacks, &minor, 2);
+
+    for horizontal in [false, true] {
+        let shape = Shape {
+            horizontal,
+            size: (640, 320),
+            ..Shape::bars(6, 2)
+        };
+        let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
+        load.hover_on(2);
+        let (card, [w, h]) = load.card(0);
+        let [x0, y0, x1, y1] = card.expect("a card");
+        let bars = bars_in_axis(&load, 2, horizontal);
+        assert_eq!(bars.len(), 2, "two negative bars");
+        if horizontal {
+            let far = bars.iter().map(|b| b.rect[0]).fold(f32::INFINITY, f32::min);
+            let zero = bars
+                .iter()
+                .map(|b| b.rect[2])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mid = f32::midpoint(x0, x1);
+            assert!(
+                (zero - far) > 20.0,
+                "non-trivial negative bar: {far}..{zero}"
+            );
+            assert!(
+                (mid - far).abs() <= 1.0,
+                "horizontal card {card:?} (mid {mid}) not centred on far {far} (zero {zero}) in {w}x{h}"
+            );
+        } else {
+            let zero = bars.iter().map(|b| b.rect[1]).fold(f32::INFINITY, f32::min);
+            let far = bars
+                .iter()
+                .map(|b| b.rect[3])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mid = f32::midpoint(y0, y1);
+            assert!(
+                (far - zero) > 20.0,
+                "non-trivial negative bar: {zero}..{far}"
+            );
+            assert!(
+                (mid - far).abs() <= 1.0,
+                "upright card {card:?} (mid {mid}) not centred on far {far} (zero {zero}) in {w}x{h}"
+            );
+        }
+    }
+}
+
+/// Like [`bars_in`], supporting both upright and horizontal charts.
+fn bars_in_axis(load: &ChartLoad, cat: usize, horizontal: bool) -> Vec<QuadRec> {
+    let [px, py, w, h] = load.plot();
+    let quads = shapes_of(load, PLOT).0;
+    let cross = if horizontal { h } else { w };
+    let slot = cross / load.shape().cats as f32;
+    let within = cat as f32 * slot..(cat + 1) as f32 * slot;
+    quads
+        .into_iter()
+        .skip(1)
+        .map(|mut q| {
+            let [x0, y0, x1, y1] = q.rect;
+            q.rect = [x0 - px, y0 - py, x1 - px, y1 - py];
+            q
+        })
+        .filter(|q| {
+            let mid = if horizontal {
+                f32::midpoint(q.rect[1], q.rect[3])
+            } else {
+                f32::midpoint(q.rect[0], q.rect[2])
+            };
+            within.contains(&mid)
+        })
+        .collect()
+}
+
 /// The first chart's node of kind number `kind`: its quads and its lines,
 /// in its plot.
 fn shapes_of(load: &ChartLoad, kind: u16) -> (Vec<QuadRec>, Vec<LineRec>) {
