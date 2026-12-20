@@ -97,7 +97,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
         });
     }
     let theme = &kui_theme_rubber::THEME;
-    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let fonts = Arc::new(kui_text::testing::plex_sans_with(
+        kui_theme_rubber::RUBBER_GLYPHS.sets(),
+    ));
     match name {
         BARS_96 | BARS_1000 => {
             let cats = if name == BARS_96 { 12 } else { 125 };

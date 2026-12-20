@@ -161,7 +161,7 @@ fn fed_frames_hold_their_gates() {
 #[test]
 fn pinned_and_totals_frames_hold_their_gates() {
     let theme = &kui_theme_rubber::THEME;
-    let fonts = || Arc::new(kui_text::testing::plex_sans());
+    let fonts = rubber_fonts;
     let mut scroll = PinnedScrollLoad::new(theme, fonts());
     for _ in 0..6 {
         assert_eq!(scroll.step(), 3, "the three ports' Props");

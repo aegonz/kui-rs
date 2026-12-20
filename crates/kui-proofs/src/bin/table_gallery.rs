@@ -21,6 +21,7 @@ fn main() -> ExitCode {
     let fonts = Arc::new(
         kui_text::FontLibraryBuilder::default()
             .system_fonts(kui_text::SystemFonts::Curated)
+            .icon_sets(kui_theme_rubber::RUBBER_GLYPHS.sets())
             .build(),
     );
     let opened = run(table_scene::options(fonts), |cx: &mut SetupCx<'_>| {
@@ -69,7 +70,11 @@ mod tests {
         /// The scene at the window's size, its parcels published and its
         /// figures' numeric table landed.
         fn open() -> Self {
-            let fonts = Arc::new(FontLibraryBuilder::default().build());
+            let fonts = Arc::new(
+                FontLibraryBuilder::default()
+                    .icon_sets(kui_theme_rubber::RUBBER_GLYPHS.sets())
+                    .build(),
+            );
             let mut unrooted = Phases::unrooted(table_scene::config(fonts), || {}, |_| {});
             assert_eq!(
                 SIZE,
