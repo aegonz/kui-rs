@@ -673,10 +673,8 @@ fn a_one_stack_over_under_card_shows_the_bar_s_colour() {
         over_under: true,
         ..Shape::bars(12, 1)
     };
-    // Wide enough for the eight toggles in the legend's one row.
     let eight = Shape {
         legend: Some(Legend::toggles()),
-        size: (960, 240),
         ..Shape { stacks: 8, ..one }
     };
     for shape in [one, eight] {
@@ -754,9 +752,11 @@ fn more_than_eight_stacks_show_how_many_more() {
 /// slot picks nothing.
 #[test]
 fn a_hidden_stack_leaves_the_card_and_the_pick() {
+    // Tall enough for a 2-row wrapped 8-stack legend plus all 7 remaining card lines.
     let shape = Shape {
         pick: true,
         legend: Some(Legend::toggles()),
+        size: (640, 300),
         ..Shape::bars(12, 8)
     };
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);

@@ -26,6 +26,8 @@ kui_types::kinds! {
     READOUT = 4;
     /// A legend entry's swatch.
     SWATCH = 5;
+    /// A chart's legend: wraps its entries into rows within the chart's width.
+    LEGEND = 6;
 }
 
 #[cfg(test)]
@@ -45,11 +47,12 @@ mod tests {
                 (3, "AXIS_Y"),
                 (4, "READOUT"),
                 (5, "SWATCH"),
+                (6, "LEGEND"),
             ]
         );
         assert_eq!(
-            [CHART, PLOT, AXIS_X, AXIS_Y, READOUT, SWATCH].map(|kind| kind.local()),
-            [0, 1, 2, 3, 4, 5]
+            [CHART, PLOT, AXIS_X, AXIS_Y, READOUT, SWATCH, LEGEND].map(|kind| kind.local()),
+            [0, 1, 2, 3, 4, 5, 6]
         );
     }
 }

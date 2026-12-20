@@ -38,16 +38,13 @@ use kui_core::phase::{
 };
 use kui_locale::Fixed;
 use kui_text::StyleId;
-use kui_widgets::{
-    Component, InlineText, Label, OnToggle, Text, Themed, Toggle, Ui, Widget, WidgetProps,
-};
+use kui_widgets::{Component, InlineText, OnToggle, Themed, Ui, Widget, WidgetProps};
 
 use crate::axis::{AxisX, AxisY, MAX_X_LABELS};
-use crate::data::shown;
 use crate::hover::{Hover, OnPick};
 use crate::kinds;
 use crate::labels::Unit;
-use crate::legend::{ENTRY_GAP, LEGEND_GAP, Legend, MAX_ENTRIES, Names, SWATCH_GAP, Swatch};
+use crate::legend::{LEGEND_GAP, Legend, LegendBar, MAX_ENTRIES};
 use crate::locale::Currency;
 use crate::plot::{Cap, Plot};
 use crate::readout::Readout;
@@ -618,6 +615,17 @@ pub(crate) struct Flip<S> {
     list: u64,
 }
 
+impl<S> Flip<S> {
+    pub(crate) const fn new(
+        st: StateId<ChartState>,
+        app: Option<Lens<S, Local<Hidden>>>,
+        k: u8,
+        list: u64,
+    ) -> Self {
+        Self { st, app, k, list }
+    }
+}
+
 impl<S> Clone for Flip<S> {
     fn clone(&self) -> Self {
         *self
@@ -819,7 +827,6 @@ impl<S: State, P: OnPick> Widget for Frame<S, P> {
     fn make() -> FrameBody<S, P> {
         FrameBody {
             st: None,
-            names: Names::default(),
             layout: StdCell::new(Layout::default()),
             _data: PhantomData,
         }
@@ -837,8 +844,6 @@ struct Layout {
 /// The frame's body.
 struct FrameBody<S, P> {
     st: Option<StateId<ChartState>>,
-    /// The legend's names.
-    names: Names,
     layout: StdCell<Layout>,
     _data: PhantomData<fn(&S, &P)>,
 }
@@ -850,54 +855,6 @@ pub(crate) fn pad(cx: &mut MeasureCx<'_>, figures: StyleId) -> f32 {
 }
 
 impl<S: State, P: OnPick> FrameBody<S, P> {
-    /// The legend's row of entries, one a stack.
-    fn legend(
-        &mut self,
-        ui: &mut Ui<'_>,
-        rd: &Rd<'_, lane::Build>,
-        chart: &BarChart<S, P>,
-        legend: Legend,
-    ) {
-        let Some(st) = self.st else {
-            return;
-        };
-        let state = rd.state(st);
-        let names = *rd.memo(&state.stacks);
-        let list = list_of(names.labels());
-        let hidden = hidden_of::<S, _>(rd, st).over(names.labels());
-        let loc = rd.locale();
-        let over_under = chart.over_under && chart.target.is_some();
-        let text = chart.text;
-        let names_held = &mut self.names;
-        ui.row().gap(ENTRY_GAP).center().show(|ui| {
-            for (k, label) in names.labels().iter().enumerate() {
-                let name = Text::shared(names_held.name(k, label, loc));
-                let on = shown(k, hidden);
-                let swatch = Swatch {
-                    stack: k as u8,
-                    over_under,
-                    hidden: !on,
-                };
-                ui.keyed(k as u64, |ui| {
-                    ui.row().gap(SWATCH_GAP).center().show(|ui| {
-                        ui.add(swatch);
-                        if legend.is_toggles() {
-                            let flip = Flip {
-                                st,
-                                app: chart.hidden,
-                                k: k as u8,
-                                list,
-                            };
-                            ui.add(Toggle::labeled(on, name, text, flip));
-                        } else {
-                            ui.add(Label::text(name, text));
-                        }
-                    });
-                });
-            }
-        });
-    }
-
     /// Measures the legend `legend` (if any) in a chart `size` big: the
     /// height it takes with its gap, and its width.
     fn measure_legend(
@@ -961,7 +918,13 @@ impl<S: State, P: OnPick> Body for FrameBody<S, P> {
             horizontal: chart.horizontal,
         });
         if let Some(legend) = chart.legend {
-            self.legend(&mut ui, rd, &chart, legend);
+            ui.add(LegendBar {
+                st,
+                app_hidden: chart.hidden,
+                text: chart.text,
+                legend,
+                over_under: chart.over_under && chart.target.is_some(),
+            });
         }
         if chart.readout {
             ui.add(Readout {

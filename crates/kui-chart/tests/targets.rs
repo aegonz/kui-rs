@@ -475,3 +475,93 @@ fn a_width_only_resize_of_a_horizontal_chart_runs_no_category_axis() {
         );
     }
 }
+
+/// On a 640-wide chart with 8 or 16 toggling stacks, the legend wraps into
+/// rows inside the chart in stack order, every entry is clickable (including
+/// entries past the first row), and the plot shrinks by the added legend rows.
+#[test]
+fn a_wide_legend_wraps_into_rows_inside_the_chart() {
+    let single = ChartLoad::new(
+        &THEME,
+        fonts(),
+        Shape {
+            legend: Some(Legend::toggles()),
+            ..Shape::bars(12, 2)
+        },
+        None,
+    );
+    let single_plot_h = single.plot()[3];
+
+    for (stacks, min_rows) in [(8, 2_usize), (16, 3_usize)] {
+        let shape = Shape {
+            legend: Some(Legend::toggles()),
+            ..Shape::bars(12, stacks)
+        };
+        let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+        let toggles = load.toggles();
+        assert_eq!(toggles.len(), stacks, "{stacks}: one toggle per stack");
+        let mut rows_y: Vec<f32> = Vec::new();
+        for (k, &[cx, cy]) in toggles.iter().enumerate() {
+            assert!(
+                cx > 0.0 && cx < 640.0 && cy > 0.0 && cy < 240.0,
+                "{stacks} stack {k}: toggle center ({cx}, {cy}) outside 640x240"
+            );
+            if let Some(&last_y) = rows_y.last() {
+                if (cy - last_y).abs() > 1.0 {
+                    assert!(cy > last_y, "{stacks} stack {k}: rows flow downward");
+                    rows_y.push(cy);
+                } else {
+                    assert!(
+                        cx > toggles[k - 1][0],
+                        "{stacks} stack {k}: entries flow left-to-right in row"
+                    );
+                }
+            } else {
+                rows_y.push(cy);
+            }
+        }
+        assert!(
+            rows_y.len() >= min_rows,
+            "{stacks}: expected at least {min_rows} rows, got {} ({rows_y:?})",
+            rows_y.len()
+        );
+        // Check every swatch + toggle rect stays strictly inside [0..640, 0..240].
+        let nodes = load.phases().nodes();
+        let (mut seen, mut idx) = (0, 0_u32);
+        while seen < nodes.len() {
+            if let Some(node) = nodes.node_at(idx) {
+                seen += 1;
+                let kind = node.kind();
+                if kind.catalog() == CatalogId::CHART && u16::from(kind.local()) == SWATCH {
+                    let [x, y, w, h] = load.phases().abs_rect(node.id()).expect("swatch rect");
+                    assert!(
+                        x >= 0.0 && y >= 0.0 && x + w <= 640.0 + 0.01 && y + h <= 240.0 + 0.01,
+                        "{stacks}: swatch rect [{x}, {y}, {w}, {h}] outside 640x240"
+                    );
+                }
+            }
+            idx += 1;
+        }
+        let plot_h = load.plot()[3];
+        assert!(
+            plot_h < single_plot_h - 10.0,
+            "{stacks}: plot height {plot_h} should shrink under single-row {single_plot_h}"
+        );
+        // Clicking the last toggle (on a wrapped row) hides its stack.
+        let before = plot(&load).0.len();
+        load.click(toggles[stacks - 1]);
+        load.frame();
+        let after = plot(&load).0.len();
+        assert_eq!(
+            before - after,
+            12,
+            "{stacks}: clicking last wrapped toggle hides 12 bars ({before} -> {after})"
+        );
+        if stacks == 8 {
+            // Clicking the 7th toggle (index 6, previously at x=704) also works.
+            load.click(toggles[6]);
+            load.frame();
+            assert_eq!(plot(&load).0.len(), after - 12);
+        }
+    }
+}

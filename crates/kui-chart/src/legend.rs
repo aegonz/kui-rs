@@ -26,15 +26,20 @@
 //! again only when a stack is toggled, a stack's label changes or the
 //! locale does, and then allocates only for a name whose text changed.
 
+use std::cell::Cell as StdCell;
 use std::sync::Arc;
 
-use kui_core::layout::Size;
+use kui_core::cells::Local;
+use kui_core::layout::{Constraints, Size};
 use kui_core::node::{MountSpec, RecordReserve, SegmentSpec};
-use kui_core::phase::{Body, MeasureCx, PaintCx, Rd, lane};
+use kui_core::phase::{Body, BuildCx, Lens, MeasureCx, PaintCx, PlaceCx, Rd, State, StateId, lane};
 use kui_locale::{DateText, Locale};
 use kui_records::KindId;
-use kui_widgets::{Widget, WidgetProps};
+use kui_text::StyleId;
+use kui_widgets::{Label, Text, Toggle, Ui, Widget, WidgetProps};
 
+use crate::chart::{ChartState, Flip, Hidden, hidden_of, list_of};
+use crate::data::shown;
 use crate::roles::{SOFT_ALPHA, series_paint, with_alpha};
 use crate::{CatLabel, kinds, labels};
 
@@ -44,8 +49,11 @@ pub const MAX_ENTRIES: usize = 16;
 /// The side of an entry's swatch, in points.
 pub const SWATCH: f32 = 10.0;
 
-/// The space between two entries, in points.
+/// The space between two entries in a row, in points.
 pub(crate) const ENTRY_GAP: f32 = 12.0;
+
+/// The space between wrapped legend rows, in points.
+pub(crate) const ROW_GAP: f32 = 6.0;
 
 /// The space between a swatch and its name, in points.
 pub(crate) const SWATCH_GAP: f32 = 6.0;
@@ -53,7 +61,7 @@ pub(crate) const SWATCH_GAP: f32 = 6.0;
 /// The space between the chart and its legend, in points.
 pub(crate) const LEGEND_GAP: f32 = 8.0;
 
-/// A chart's legend ([`crate::BarChart::legend`]), in a row under it.
+/// A chart's legend ([`crate::BarChart::legend`]), wrapped into rows under it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Legend {
     toggles: bool,
@@ -129,6 +137,192 @@ impl Body for SwatchBody {
     }
 }
 
+/// A chart's legend bar: builds one entry per shown stack (swatch + toggle or
+/// label) and wraps them into rows within the chart's width with no
+/// allocation on wrap or resize.
+pub(crate) struct LegendBar<S> {
+    pub(crate) st: StateId<ChartState>,
+    pub(crate) app_hidden: Option<Lens<S, Local<Hidden>>>,
+    pub(crate) text: StyleId,
+    pub(crate) legend: Legend,
+    pub(crate) over_under: bool,
+}
+
+impl<S> PartialEq for LegendBar<S> {
+    fn eq(&self, other: &Self) -> bool {
+        self.st == other.st
+            && self.app_hidden == other.app_hidden
+            && self.text == other.text
+            && self.legend == other.legend
+            && self.over_under == other.over_under
+    }
+}
+
+impl<S: State> Widget for LegendBar<S> {
+    type Body = LegendBarBody<S>;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec::new(kinds::LEGEND)
+    }
+
+    fn make() -> LegendBarBody<S> {
+        LegendBarBody {
+            names: Names::default(),
+            layout: StdCell::new(WrapLayout::default()),
+            _state: std::marker::PhantomData,
+        }
+    }
+}
+
+/// Inline positions for wrapped legend entries (at most [`MAX_ENTRIES`]).
+#[derive(Clone, Copy, Debug)]
+struct WrapLayout {
+    pos: [[f32; 2]; MAX_ENTRIES],
+    count: usize,
+}
+
+impl Default for WrapLayout {
+    fn default() -> Self {
+        Self {
+            pos: [[0.0; 2]; MAX_ENTRIES],
+            count: 0,
+        }
+    }
+}
+
+/// Computes wrapped row placement for `sizes` inside `max_w`, returning the
+/// overall size `(widest_row, total_height)` and each entry's `[x, y]` origin.
+fn wrap_entries(sizes: &[Size], max_w: f32) -> (Size, WrapLayout) {
+    let count = sizes.len().min(MAX_ENTRIES);
+    let mut layout = WrapLayout {
+        pos: [[0.0; 2]; MAX_ENTRIES],
+        count,
+    };
+    if count == 0 {
+        return (Size::ZERO, layout);
+    }
+    let mut rows = [(0_usize, 0_usize, 0.0_f32, 0.0_f32); MAX_ENTRIES];
+    let mut row_count = 0_usize;
+    let mut row_start = 0_usize;
+    let mut row_w = 0.0_f32;
+    let mut row_h = 0.0_f32;
+    let mut row_len = 0_usize;
+    for (i, &s) in sizes[..count].iter().enumerate() {
+        if row_len > 0 && row_w + ENTRY_GAP + s.width > max_w {
+            rows[row_count] = (row_start, i, row_w, row_h);
+            row_count += 1;
+            row_start = i;
+            row_w = s.width;
+            row_h = s.height;
+            row_len = 1;
+        } else {
+            if row_len > 0 {
+                row_w += ENTRY_GAP;
+            }
+            row_w += s.width;
+            row_h = row_h.max(s.height);
+            row_len += 1;
+        }
+    }
+    if row_len > 0 {
+        rows[row_count] = (row_start, count, row_w, row_h);
+        row_count += 1;
+    }
+    let widest = rows[..row_count]
+        .iter()
+        .map(|r| r.2)
+        .fold(0.0_f32, f32::max);
+    let total_h: f32 = rows[..row_count].iter().map(|r| r.3).sum::<f32>()
+        + row_count.saturating_sub(1) as f32 * ROW_GAP;
+    let avail = widest.min(max_w);
+    let mut y = 0.0_f32;
+    for &(start, end, rw, rh) in &rows[..row_count] {
+        let mut x = ((avail - rw) / 2.0).max(0.0);
+        for (pos, size) in layout.pos[start..end].iter_mut().zip(&sizes[start..end]) {
+            let ey = y + ((rh - size.height) / 2.0).max(0.0);
+            *pos = [x, ey];
+            x += size.width + ENTRY_GAP;
+        }
+        y += rh + ROW_GAP;
+    }
+    (Size::new(widest, total_h), layout)
+}
+
+/// The legend bar's body.
+pub(crate) struct LegendBarBody<S> {
+    names: Names,
+    layout: StdCell<WrapLayout>,
+    _state: std::marker::PhantomData<fn(&S)>,
+}
+
+impl<S: State> Body for LegendBarBody<S> {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let bar = rd.widget::<LegendBar<S>>();
+        let state = rd.state(bar.st);
+        let names = *rd.memo(state.stack_names());
+        let list = list_of(names.labels());
+        let hidden = hidden_of::<S, _>(rd, bar.st).over(names.labels());
+        let loc = rd.locale();
+        let mut ui = Ui::new(cx.kids(), rd, bar.look);
+        for (k, label) in names.labels().iter().enumerate() {
+            let name = Text::shared(self.names.name(k, label, loc));
+            let on = shown(k, hidden);
+            let swatch = Swatch {
+                stack: k as u8,
+                over_under: bar.over_under,
+                hidden: !on,
+            };
+            ui.keyed(k as u64, |ui| {
+                ui.row().gap(SWATCH_GAP).center().show(|ui| {
+                    ui.add(swatch);
+                    if bar.legend.is_toggles() {
+                        let flip = Flip::new(bar.st, bar.app_hidden, k as u8, list);
+                        ui.add(Toggle::labeled(on, name, bar.text, flip));
+                    } else {
+                        ui.add(Label::text(name, bar.text));
+                    }
+                });
+            });
+        }
+    }
+
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let c = cx.constraints();
+        let child_c = Constraints {
+            min: Size::ZERO,
+            max: Size::new(f32::INFINITY, c.max.height),
+        };
+        let mut sizes = [Size::ZERO; MAX_ENTRIES];
+        let mut count = 0_usize;
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            if count < MAX_ENTRIES {
+                sizes[count] = cx.measure(child, child_c);
+                count += 1;
+            }
+            next = cx.next_sibling(child);
+        }
+        let (raw, layout) = wrap_entries(&sizes[..count], c.max.width);
+        self.layout.set(layout);
+        c.constrain(raw)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let layout = self.layout.get();
+        let limit = layout.count.min(MAX_ENTRIES);
+        let mut next = cx.first_child();
+        let mut i = 0_usize;
+        while let Some(child) = next {
+            if i < limit {
+                let [x, y] = layout.pos[i];
+                cx.place(child, x, y);
+            }
+            i += 1;
+            next = cx.next_sibling(child);
+        }
+    }
+}
+
 /// The legend's names, made into shared text once a text.
 #[derive(Default)]
 pub(crate) struct Names {
@@ -152,5 +346,29 @@ impl Names {
             self.held.push((text, Arc::clone(&name)));
         }
         name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Entries wrap into rows within `max_w`, stay in stack order, and an
+    /// overwide single entry clamps its origin to `x = 0.0` instead of negative.
+    #[test]
+    fn wrap_entries_keeps_order_and_clamps_overwide_entry() {
+        let sizes = [Size::new(100.0, 20.0); 5];
+        // 250 fits 2 per row (100 + 12 + 100 = 212 <= 250; 3 would be 324).
+        let (total, layout) = wrap_entries(&sizes, 250.0);
+        assert_eq!(layout.count, 5);
+        assert!((total.width - 212.0).abs() < 0.01);
+        assert!((total.height - (3.0 * 20.0 + 2.0 * ROW_GAP)).abs() < 0.01);
+        assert!(layout.pos[0][0] < layout.pos[1][0]);
+        assert!(layout.pos[2][1] > layout.pos[0][1]);
+        assert!(layout.pos[4][1] > layout.pos[2][1]);
+        // Overwide single entry clamps to x >= 0.
+        let wide = [Size::new(300.0, 20.0)];
+        let (_, wide_layout) = wrap_entries(&wide, 200.0);
+        assert_eq!(wide_layout.pos[0][0], 0.0);
     }
 }

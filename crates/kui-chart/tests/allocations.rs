@@ -303,6 +303,44 @@ fn a_rebind_under_a_legend_costs_one_mount() {
 /// afresh).
 const REBIND_LEGEND_ALLOCS: u64 = 12;
 
+/// Re-wrapping a multi-row legend across width changes allocates nothing
+/// once warm.
+#[test]
+fn a_legend_width_change_rewraps_without_allocating() {
+    let theme = &kui_theme_rubber::THEME;
+    let shape = Shape {
+        legend: Some(kui_chart::Legend::toggles()),
+        ..Shape::bars(12, 16)
+    };
+    let mut load = ChartLoad::new(theme, fonts(), shape, None);
+    let row_count = |load: &ChartLoad| {
+        let mut ys: Vec<f32> = load.toggles().into_iter().map(|[_, y]| y).collect();
+        ys.sort_by(f32::total_cmp);
+        ys.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+        ys.len()
+    };
+    let widths = [960, 480, 320, 720, 640];
+    let mut distinct_rows = Vec::new();
+    for width in widths {
+        load.phases_mut().set_viewport(width, 240, 1.0);
+        load.frame();
+        distinct_rows.push(row_count(&load));
+    }
+    distinct_rows.sort_unstable();
+    distinct_rows.dedup();
+    assert!(
+        distinct_rows.len() >= 3,
+        "sweep crossed multiple row counts: {distinct_rows:?}"
+    );
+    let n = allocs(|| {
+        for width in widths {
+            load.phases_mut().set_viewport(width, 240, 1.0);
+            load.frame();
+        }
+    });
+    assert_eq!(n, 0, "width changes re-wrapping legend allocate nothing");
+}
+
 /// Test 14: a first hover sweep across every category allocates nothing
 /// once the stacks' names have been drawn (one card shows them all); a
 /// pointer that stays inside a bar, a click and a pick allocate nothing
