@@ -535,7 +535,15 @@ fn a_click_on_a_title_asks_for_its_column_and_on_the_marked_one_turns_it() {
 #[test]
 fn a_sort_change_repaints_the_head_alone() {
     let mut w = Win::new(true, false, 600);
-    let titles = w.head_glyphs();
+    // `Win::new`'s second frame settles the numeric table landing; with
+    // figures keeping their width on landing, the painter's cutoff suppresses
+    // any unchanged head segment write, so read the held titles via FULL.
+    assert_eq!(
+        w.head_glyphs(),
+        0,
+        "numeric table landing keeps column widths and writes no new head segment"
+    );
+    let titles = w.held_head_recs().len();
     assert!(titles > 0, "control: the head drew its titles");
     for (sort, mark) in [
         (asc(11), 1),
