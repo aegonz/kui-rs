@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io;
 use std::mem;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
@@ -420,10 +421,11 @@ enum Torn {
 
 struct Io {
     /// The next file's bytes, and the bytes last written (or found at
-    /// open), with where its `data` starts; the two swap after a write.
+    /// open), with where its `data` starts (always after the envelope header,
+    /// so non-zero); the two swap after a write.
     next: Vec<u8>,
     last: Vec<u8>,
-    last_data: Option<usize>,
+    last_data: Option<NonZeroUsize>,
     pending: Pending,
     /// A change count no save is tried for until the value changes: its
     /// bytes would not load back, or the value was torn.
@@ -641,7 +643,8 @@ impl<T: Persisted> Store<T> {
                     &mut io.last,
                 )
             })
-            .and_then(Result::ok);
+            .and_then(Result::ok)
+            .and_then(NonZeroUsize::new);
         }
         let shared = Arc::new(Shared {
             paths,
@@ -1097,7 +1100,7 @@ impl<T: Persisted> Shared<T> {
         // The file's `written_unix` is no change: only `data` is compared.
         if io
             .last_data
-            .is_some_and(|last| io.next[data..] == io.last[last..])
+            .is_some_and(|last| io.next[data..] == io.last[last.get()..])
         {
             io.blocked = None;
             self.set_error(None);
@@ -1142,7 +1145,7 @@ impl<T: Persisted> Shared<T> {
         match saved {
             Ok(replaced) => {
                 mem::swap(&mut io.next, &mut io.last);
-                io.last_data = Some(data);
+                io.last_data = NonZeroUsize::new(data);
                 io.blocked = None;
                 io.failures = 0;
                 let written = match replaced {
