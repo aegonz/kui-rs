@@ -2012,6 +2012,79 @@ mod tests {
         drop(layer);
     }
 
+    /// A paced present records its wait's lateness and spin into the
+    /// surface's pace-wait cells after the present call returns; an unpaced
+    /// present records nothing. Needs a Metal device, not a window.
+    #[cfg(all(target_os = "macos", feature = "metrics"))]
+    #[test]
+    fn paced_present_counts_its_wait_and_unpaced_counts_nothing() {
+        use kui_frame::pace_counters::PaceWaitCells;
+
+        const TEST: &str = "paced_present_counts_its_wait_and_unpaced_counts_nothing";
+        static CELLS: PaceWaitCells = PaceWaitCells::new();
+
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(bare) = bare_surface(wgpu::TextureUsages::COPY_DST, TEST) else {
+            return;
+        };
+        let BareSurface {
+            mut window,
+            device,
+            queue: _queue,
+            layer,
+            _root,
+            _gpu,
+        } = bare;
+        window.pace_wait.set_cells(&CELLS);
+        let frame = CopyFrame::new(&device, window.format());
+
+        // Unpaced present: no wait, no count.
+        window
+            .present(Some(1), None, |target| frame.encode(target, None))
+            .expect("unpaced present succeeds");
+        assert_eq!(CELLS.late.read().count, 0, "unpaced present counts no late");
+        assert_eq!(CELLS.spun.read().count, 0, "unpaced present counts no spin");
+
+        // Paced present with a future deadline (long enough to survive encode
+        // and submit): must spin before presenting and record both lateness
+        // and a non-zero spin duration through `self.pace_wait.count`.
+        let mut paced = 0u64;
+        for attempt in 0..20u64 {
+            let lead = std::time::Duration::from_millis(2 + attempt);
+            let deadline = Instant::now() + lead;
+            window
+                .present(Some(2 + attempt), Some(deadline), |target| {
+                    frame.encode(target, None);
+                })
+                .expect("paced present succeeds");
+            paced += 1;
+            let late = CELLS.late.read();
+            let spun = CELLS.spun.read();
+            assert_eq!(late.count, paced, "every paced present records lateness");
+            assert_eq!(spun.count, paced, "every paced present records spin");
+            if spun.total_ns > 0 {
+                break;
+            }
+        }
+        assert!(
+            CELLS.spun.read().total_ns > 0,
+            "at least one paced present spun before presenting"
+        );
+
+        let submission = window.take_submission();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: submission,
+                timeout: Some(std::time::Duration::from_secs(5)),
+            })
+            .expect("device waits cleanly after paced present");
+
+        drop(window);
+        drop(layer);
+    }
+
     /// `F-219`: `WindowSurface::set_background` updates the bare Metal layer's
     /// `backgroundColor` to the exact new sRGB colour at runtime without
     /// opening a native window.

@@ -65,11 +65,13 @@
 //! With `metrics` the thread counts, in kui-frame's `pace_counters` (which
 //! says where each is taken), each spin's length, each paced frame start's
 //! fire lateness and whether a spin led to it, and how far past its end
-//! each timed wait woke: from the clock reads above, none added. A fire, a
-//! spin and an overshoot each keep their instants, and all are recorded
-//! before the next park, after the pass's fires and hook, or before an
-//! entry's removal or the thread's shutdown. Without it the pass counts
-//! nothing.
+//! each timed wait woke: from the clock reads above, none added. Each fire,
+//! spin and timed wait keeps its raw instants with plain stores (two fire
+//! slots per entry), and `flush_counts` records them under the registry lock
+//! before the next park, after the pass's fires and hook, or when an entry
+//! is removed or the thread shuts down; only a rare third fire of the same
+//! entry before a park records the oldest kept fire inline. Without
+//! `metrics` the pass counts nothing.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -274,6 +276,11 @@ struct State {
     counting: Counting,
 }
 
+/// One kept fire of a paced frame start: the armed instant, the firing
+/// pass's clock read, and whether that pass followed a spin (`metrics`).
+#[cfg(feature = "metrics")]
+type KeptFire = (Instant, Instant, bool);
+
 /// What the link thread counts in [`crate::pace_counters`] (`metrics`),
 /// kept in its registry.
 #[cfg(feature = "metrics")]
@@ -282,43 +289,47 @@ struct Counting {
     cells: &'static LinkCells,
     /// The thread's last park ended in a spin.
     spun: bool,
-    /// The instant the last park's timed wait was asked to end, when that
-    /// wait timed out and no pass has counted its overshoot yet.
-    parked_until: Option<Instant>,
-    /// A timed-out wait's end and the next pass's clock read, recorded
-    /// before the next park ([`Counting::flush`]).
-    woke: Option<(Instant, Instant)>,
+    /// The clock read before the last park's timed wait and the duration it
+    /// asked for, when that wait timed out and no pass has closed its
+    /// overshoot yet.
+    parked_until: Option<(Instant, Duration)>,
+    /// A timed-out wait's start, asked duration, and the next pass's clock
+    /// read, recorded before the next park ([`flush_counts`]).
+    woke: Option<(Instant, Duration, Instant)>,
     /// The last spin's first and last clock reads, recorded before the
     /// next park.
     spin: Option<(Instant, Instant)>,
 }
 
-/// Record what the passes since the last park kept (`metrics`): each
-/// paced frame start's fire, the last park's spin and its timed wait's
-/// overshoot. Called before a park, after the passes' fires and hooks,
-/// which recording would delay, and before an entry's removal or the
-/// thread's shutdown, which would drop what is kept.
+/// Record any paced frame-start fires kept on `entry` (`metrics`), oldest
+/// first.
 #[cfg(feature = "metrics")]
-fn flush_counts(state: &mut State) {
-    let counting = &mut state.counting;
-    for entry in &mut state.entries {
-        if let Some((at, fired, spun)) = entry.fired.take() {
-            counting
-                .cells
-                .fire_marked(fired.saturating_duration_since(at), spun);
+fn flush_entry(cells: &LinkCells, entry: &mut Entry) {
+    for slot in &mut entry.fired {
+        if let Some((at, fired, spun)) = slot.take() {
+            cells.fire_marked(fired.saturating_duration_since(at), spun);
         }
     }
-    if let Some((until, woke)) = counting.woke.take() {
-        counting
-            .cells
-            .park_over
-            .record(woke.saturating_duration_since(until));
+}
+
+/// Record what the passes since the last park kept (`metrics`): each
+/// paced frame start's fire, the last park's spin and its timed wait's
+/// overshoot. Called under the registry lock before a park, after the
+/// passes' fires and hooks, which recording would delay, and when an entry
+/// is removed or the thread shuts down, which would drop what is kept.
+#[cfg(feature = "metrics")]
+fn flush_counts(state: &mut State) {
+    let cells = state.counting.cells;
+    for entry in &mut state.entries {
+        flush_entry(cells, entry);
     }
-    if let Some((from, to)) = counting.spin.take() {
-        counting
-            .cells
-            .spin
-            .record(to.saturating_duration_since(from));
+    if let Some((start, wait, woke)) = state.counting.woke.take() {
+        cells
+            .park_over
+            .record(woke.saturating_duration_since(start).saturating_sub(wait));
+    }
+    if let Some((from, to)) = state.counting.spin.take() {
+        cells.spin.record(to.saturating_duration_since(from));
     }
 }
 
@@ -353,11 +364,10 @@ struct Entry {
     /// (`metrics`: its fire is counted).
     #[cfg(feature = "metrics")]
     frame_start: bool,
-    /// Its last frame start's fire, kept for [`flush_counts`]: the armed
-    /// instant, the firing pass's clock read and whether that pass
-    /// followed a spin (`metrics`).
+    /// Up to two frame-start fires kept for [`flush_counts`] (`metrics`):
+    /// oldest in slot 0, second in slot 1.
     #[cfg(feature = "metrics")]
-    fired: Option<(Instant, Instant, bool)>,
+    fired: [Option<KeptFire>; 2],
     hook: Option<Arc<dyn FrameStartHook>>,
     period: Option<Duration>,
     removed: bool,
@@ -432,7 +442,7 @@ impl LinkThread {
             #[cfg(feature = "metrics")]
             frame_start: false,
             #[cfg(feature = "metrics")]
-            fired: None,
+            fired: [None; 2],
             hook,
             period: None,
             removed: false,
@@ -593,18 +603,23 @@ fn run(shared: &Shared) {
             }
             return;
         }
-        #[cfg(feature = "metrics")]
-        if state.entries.iter().any(|entry| entry.removed) {
-            flush_counts(&mut state);
-        }
-        let removed: Vec<Entry> = state
+        #[cfg_attr(
+            not(feature = "metrics"),
+            expect(unused_mut, reason = "removed entries are flushed under metrics")
+        )]
+        let mut removed: Vec<Entry> = state
             .entries
             .extract_if(.., |entry| entry.removed)
             .collect();
         if !removed.is_empty() {
-            // The stops would count as the last park's overshoot.
             #[cfg(feature = "metrics")]
             {
+                let cells = state.counting.cells;
+                for entry in &mut removed {
+                    flush_entry(cells, entry);
+                }
+                flush_counts(&mut state);
+                // The stops would count as the last park's overshoot.
                 state.counting.parked_until = None;
             }
             // Unlocked, so a source's or sink's `Drop` may use a LinkHandle.
@@ -683,12 +698,21 @@ fn service(state: &mut State, now: Instant) -> (Option<Instant>, Option<HookDue>
                 entry.deadline = None;
                 entry.sink.deadline(at);
                 #[cfg(feature = "metrics")]
-                if entry.frame_start
-                    && let Some((at, fired, spun)) = entry.fired.replace((at, now, spun))
-                {
-                    // A second fire before a park: the first is recorded
-                    // now rather than lost.
-                    cells.fire_marked(fired.saturating_duration_since(at), spun);
+                if entry.frame_start {
+                    let sample = (at, now, spun);
+                    if entry.fired[0].is_none() {
+                        entry.fired[0] = Some(sample);
+                    } else if entry.fired[1].is_none() {
+                        entry.fired[1] = Some(sample);
+                    } else {
+                        // A rare third fire of the same entry before a park:
+                        // record the oldest inline and shift to preserve FIFO.
+                        let oldest = entry.fired[0].take();
+                        entry.fired[0] = entry.fired[1].replace(sample);
+                        if let Some((at, fired, spun)) = oldest {
+                            cells.fire_marked(fired.saturating_duration_since(at), spun);
+                        }
+                    }
                 }
             }
             pending => earliest = earlier(earliest, pending),
@@ -697,8 +721,8 @@ fn service(state: &mut State, now: Instant) -> (Option<Instant>, Option<HookDue>
     // After the fires: a timed-out wait's overshoot ends at this pass's
     // clock read, recorded before the next park.
     #[cfg(feature = "metrics")]
-    if let Some(until) = state.counting.parked_until.take() {
-        state.counting.woke = Some((until, now));
+    if let Some((start, wait)) = state.counting.parked_until.take() {
+        state.counting.woke = Some((start, wait, now));
     }
     // Another entry's deadline due within HOOK_DEFER, and before the
     // hook's start, comes first: the hook waits for a pass after it
@@ -783,7 +807,7 @@ fn park_within<'a>(
         let state = {
             let mut state = state;
             if result.timed_out() {
-                state.counting.parked_until = Some(now + wait);
+                state.counting.parked_until = Some((now, wait));
             }
             state
         };
@@ -1550,7 +1574,7 @@ mod tests {
                 #[cfg(feature = "metrics")]
                 frame_start: false,
                 #[cfg(feature = "metrics")]
-                fired: None,
+                fired: [None; 2],
                 hook: Some(Arc::clone(*hook) as Arc<dyn FrameStartHook>),
                 period: None,
                 removed: false,
@@ -1917,7 +1941,7 @@ mod tests {
                 deadline: None,
                 mark: None,
                 frame_start: false,
-                fired: None,
+                fired: [None; 2],
                 hook: None,
                 period: None,
                 removed: false,
@@ -1941,12 +1965,35 @@ mod tests {
             // A start fired 5 µs late, by a pass that followed no spin.
             arm(&mut state, true);
             service(&mut state, at + 5 * US);
-            // Two fired 2 µs and 1 µs late, each by a pass after a spin.
-            for late in [2 * US, US] {
-                state.counting.spun = true;
-                arm(&mut state, true);
-                service(&mut state, at + late);
-            }
+            assert_eq!(
+                read(&CELLS).link_late_marked.count,
+                0,
+                "first fire kept in slot 0"
+            );
+            // Second fire before a park (2 µs late, after a spin): kept in
+            // slot 1 without recording inline.
+            state.counting.spun = true;
+            arm(&mut state, true);
+            service(&mut state, at + 2 * US);
+            assert_eq!(
+                read(&CELLS).link_late_marked.count,
+                0,
+                "second fire kept in slot 1 without inline record"
+            );
+            // Rare third fire before a park (1 µs late, after a spin):
+            // flushes the oldest (5 µs, unspun) inline and shifts slot 1 -> 0.
+            state.counting.spun = true;
+            arm(&mut state, true);
+            service(&mut state, at + US);
+            assert_eq!(
+                (
+                    read(&CELLS).link_late_marked.count,
+                    read(&CELLS).link_late_marked.total_ns,
+                    read(&CELLS).link_nospin_marked,
+                ),
+                (1, 5_000, 1),
+                "third fire records only the oldest kept fire inline"
+            );
             // Another deadline, fired 40 µs late.
             arm(&mut state, false);
             service(&mut state, at + 40 * US);
@@ -1975,10 +2022,11 @@ mod tests {
             static CELLS: LinkCells = LinkCells::new();
             let log = Arc::new(Log::default());
             let mut state = counted_state(&log, &CELLS);
-            let until = Instant::now();
-            state.counting.parked_until = Some(until);
-            service(&mut state, until + 7 * US);
-            service(&mut state, until + 9 * US);
+            let start = Instant::now();
+            let wait = 10 * US;
+            state.counting.parked_until = Some((start, wait));
+            service(&mut state, start + wait + 7 * US);
+            service(&mut state, start + wait + 9 * US);
             assert_eq!(
                 read(&CELLS).link_park_over.count,
                 0,
@@ -2043,8 +2091,16 @@ mod tests {
                     flush_counts(&mut state);
                     continue;
                 }
-                if let Some(until) = state.counting.parked_until {
-                    assert!(until <= due, "the wait's end is short of the due instant");
+                if let Some((start, wait)) = state.counting.parked_until {
+                    let until = start + wait;
+                    assert!(
+                        until < due,
+                        "the wait's end ({until:?}) is strictly short of due ({due:?}), not due"
+                    );
+                    assert!(
+                        wait < due.saturating_duration_since(start),
+                        "kept wait ({wait:?}) is scaled down from due - start"
+                    );
                     break;
                 }
             }
@@ -2096,7 +2152,10 @@ mod tests {
                 {
                     let mut state = lock(&shared.state);
                     *state = counted_state(&log, cells);
-                    state.entries[0].fired = Some((at, at + 3 * US, false));
+                    state.entries[0].fired = [
+                        Some((at, at + 3 * US, false)),
+                        Some((at, at + 2 * US, true)),
+                    ];
                     state.entries[0].removed = removed;
                     state.shutdown = !removed;
                 }
@@ -2115,13 +2174,168 @@ mod tests {
                 }
                 drop(LinkThread { shared });
                 join.join().expect("the link thread ends");
-                let late = read(cells).link_late_marked;
+                let counts = read(cells);
+                let late = counts.link_late_marked;
                 assert_eq!(
-                    (late.count, late.total_ns),
-                    (1, 3_000),
+                    (late.count, late.total_ns, counts.link_nospin_marked),
+                    (2, 5_000, 1),
                     "removed first: {removed}"
                 );
             }
+        }
+
+        /// A removal pass drops any pending timed-wait end without counting
+        /// the source stops as park overshoot on the pass that follows.
+        #[test]
+        fn a_removal_pass_clears_a_timed_waits_end_without_counting_overshoot() {
+            static CELLS: LinkCells = LinkCells::new();
+            let log = Arc::new(Log::default());
+            let shared = Arc::new(Shared::new());
+            let past = Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .expect("a clock past its first ms");
+            {
+                let mut state = lock(&shared.state);
+                *state = counted_state(&log, &CELLS);
+                state.entries[0].removed = true;
+                // A surviving entry whose due frame start forces a real
+                // `service()` pass right after the removal pass.
+                state.entries.push(Entry {
+                    id: 1,
+                    source: idle_source(&log),
+                    sink: log.clone(),
+                    want_running: false,
+                    deadline: Some(past),
+                    mark: None,
+                    frame_start: true,
+                    fired: [None; 2],
+                    hook: None,
+                    period: None,
+                    removed: false,
+                });
+                state.counting.parked_until = Some((past, 10 * US));
+            }
+            let thread_shared = Arc::clone(&shared);
+            let join = std::thread::Builder::new()
+                .name("kui-link-test-rem-over".to_owned())
+                .spawn(move || {
+                    let _abort = AbortOnPanic;
+                    run(&thread_shared);
+                })
+                .expect("spawn the link thread");
+            log.wait_deadlines(1);
+            drop(LinkThread { shared });
+            join.join().expect("the link thread ends");
+            let counts = read(&CELLS);
+            assert_eq!(
+                counts.link_late_marked.count, 1,
+                "surviving entry serviced after removal: {counts:?}"
+            );
+            assert_eq!(
+                counts.link_park_over.count, 0,
+                "removal cleared parked_until before the next service pass: {counts:?}"
+            );
+        }
+
+        /// A pass that runs a pre-warm hook keeps its fire, overshoot and
+        /// spin samples unrecorded while the hook runs, recording them only
+        /// when the thread later parks or shuts down.
+        #[test]
+        fn a_hook_pass_keeps_its_samples_until_the_next_park() {
+            static CELLS: LinkCells = LinkCells::new();
+            let log = Arc::new(Log::default());
+            let hook = Arc::new(HeldHook {
+                entered: AtomicBool::new(false),
+                leave: AtomicBool::new(false),
+            });
+            let shared = Arc::new(Shared::new());
+            let past = Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .expect("a clock past its first ms");
+            {
+                let mut state = lock(&shared.state);
+                *state = counted_state(&log, &CELLS);
+                state.entries[0].hook = Some(Arc::clone(&hook) as Arc<dyn FrameStartHook>);
+                state.entries[0].deadline = Some(past);
+                state.entries[0].mark = Some((1, past));
+                state.entries[0].frame_start = true;
+                state.counting.parked_until = Some((past, 10 * US));
+                state.counting.spin = Some((past, past + 50 * US));
+            }
+            let thread_shared = Arc::clone(&shared);
+            let join = std::thread::Builder::new()
+                .name("kui-link-test-hook-keep".to_owned())
+                .spawn(move || {
+                    let _abort = AbortOnPanic;
+                    run(&thread_shared);
+                })
+                .expect("spawn the link thread");
+            assert!(
+                wait_until(|| hook.entered.load(Ordering::Acquire)),
+                "hook entered"
+            );
+            let during = read(&CELLS);
+            assert_eq!(
+                (
+                    during.link_late_marked.count,
+                    during.link_park_over.count,
+                    during.link_spin.count,
+                ),
+                (0, 0, 0),
+                "no sample is recorded ahead of the hook: {during:?}"
+            );
+            hook.leave.store(true, Ordering::Release);
+            assert!(
+                wait_until(|| read(&CELLS).link_spin.count == 1),
+                "samples recorded before the next park"
+            );
+            drop(LinkThread { shared });
+            join.join().expect("the link thread ends");
+            let after = read(&CELLS);
+            assert_eq!(
+                (
+                    after.link_late_marked.count,
+                    after.link_park_over.count,
+                    after.link_spin.count,
+                ),
+                (1, 1, 1),
+                "all kept samples recorded after the hook: {after:?}"
+            );
+        }
+
+        /// A timed wait woken early by a command (not by timeout) leaves no
+        /// pending overshoot end.
+        #[test]
+        fn a_command_woken_wait_leaves_no_overshoot_end() {
+            static CELLS: LinkCells = LinkCells::new();
+            let shared = Arc::new(Shared::new());
+            let mut stretch = INITIAL_STRETCH;
+            // Hold the mutex before spawning the waker so it can only lock
+            // and notify once `park_within` has entered `wait_timeout`.
+            let guard = {
+                let mut state = lock(&shared.state);
+                state.counting.cells = &CELLS;
+                state
+            };
+            let waker_shared = Arc::clone(&shared);
+            let waker = std::thread::spawn(move || {
+                let _guard = lock(&waker_shared.state);
+                waker_shared.changed.notify_all();
+            });
+            let state = park_within(
+                &shared,
+                guard,
+                Some(Instant::now() + FAR),
+                &mut stretch,
+                Duration::ZERO,
+            );
+            assert!(!state.counting.spun, "timed wait did not spin");
+            assert_eq!(
+                state.counting.parked_until, None,
+                "command-woken wait leaves no overshoot end"
+            );
+            drop(state);
+            waker.join().expect("waker thread ends");
         }
 
         /// On a running thread whose only deadlines are frame starts, each

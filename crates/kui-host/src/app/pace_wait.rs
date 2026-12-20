@@ -185,10 +185,13 @@ impl PaceWait {
                 return waited;
             };
             if left <= PACE_MAX_SPIN {
-                while Instant::now() < deadline {
+                waited.end = loop {
+                    let end = Instant::now();
+                    if end >= deadline {
+                        break end;
+                    }
                     std::hint::spin_loop();
-                }
-                waited.end = Instant::now();
+                };
                 waited.spin_from = Some(now);
                 return waited;
             }
@@ -212,6 +215,13 @@ impl PaceWait {
     #[inline]
     pub fn count(&self, waited: &Waited) {
         self.cells.record(waited.late(), waited.spun());
+    }
+
+    /// Direct a test's wait counts to its own cells instead of the
+    /// process-wide ones.
+    #[cfg(all(test, feature = "metrics"))]
+    pub(crate) fn set_cells(&mut self, cells: &'static PaceWaitCells) {
+        self.cells = cells;
     }
 
     #[cfg(target_os = "macos")]
@@ -345,10 +355,12 @@ mod tests {
         let mut wait = PaceWait::new();
         let past = Instant::now();
         let waited = wait.until(past);
+        assert!(waited.end >= past, "{waited:?}");
         assert_eq!((waited.sleeps, waited.spun()), (0, Duration::ZERO));
         let near = Instant::now() + Duration::from_micros(100);
         let waited = wait.until(near);
         assert_eq!(waited.sleeps, 0);
+        assert!(waited.end >= near, "{waited:?}");
         assert!(Instant::now() >= near);
         // Its first read came before the deadline (unless the test thread
         // was descheduled past it): it spun from that read, and is late

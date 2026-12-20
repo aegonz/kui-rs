@@ -16,10 +16,9 @@
 //!   thread's wait for its present call's instant: the clock read it
 //!   returns on less that instant. It returns on its first read at or past
 //!   the instant: its first, the one after waking held wakes, a sleep's
-//!   wake, or, after a spin, the read it makes once the spin loop has seen
-//!   the instant. Recorded after the present call the wait was for
-//!   (kui-host's `PaceWait::count`), which it would delay; the wait itself
-//!   only keeps its clock reads.
+//!   wake, or, after a spin, the spin loop's last read. Recorded after the
+//!   present call the wait was for (kui-host's `PaceWait::count`), which
+//!   it would delay; the wait itself only keeps its clock reads.
 //! - `pace_spun`: the same returns: from the wait's last clock read before
 //!   its spin (its first, the one after waking held wakes, or its last
 //!   sleep's wake) to the spin's last read; 0 for a wait that returned
@@ -59,10 +58,14 @@
 //! disassembly at one pace wait, one frame start fired after a spin, one
 //! spin and 1.7 timed-out parks a frame: the pace wait's two samples (about
 //! 160 instructions, the two subtractions they need included, on the frame
-//! thread after its present call) and the link thread's fire, spin and park
-//! overshoots (about 75 each, before its next park, after the pass's fires
-//! and hook). None of it runs between a wait and the work it gates. About
-//! 200 of the 500 are std's `Instant` subtraction.
+//! thread after its present call; only plain stores sit between the spin's
+//! exit read and the present call) and the link thread's fire, spin and park
+//! overshoots (about 80 each, recorded under the registry lock before its
+//! next park, after the pass's fires and hook, or at removal or shutdown).
+//! Between a wait and the work it gates, only plain stores keep raw instants
+//! (two fire slots per link-thread entry; only a rare third fire of the same
+//! entry before a park records its oldest kept fire inline). About 200 of
+//! the 500 are std's `Instant` subtraction.
 //!
 //! The counts only rise, from the process's start; a window is the
 //! difference of two reads ([`PaceCounters::since`]). A read is not one
@@ -352,6 +355,12 @@ const _: () = assert!(
     size_of::<PaceWaitCells>() + size_of::<LinkCells>() <= 6 * 1024,
     "the pace counters' statics stay within 6 KB"
 );
+const _: () = assert!(
+    align_of::<DurationCells>() == 128
+        && align_of::<PaceWaitCells>() == 128
+        && align_of::<LinkCells>() == 128,
+    "the pace counters' statics stay aligned to a 128-byte cache line"
+);
 
 impl LinkCells {
     pub(crate) const fn new() -> Self {
@@ -637,5 +646,19 @@ mod tests {
         );
         assert_eq!(window.pace_spun.total_ns, 120 * US);
         assert_eq!(window.pace_spun.buckets[0], 1, "the unspun wait");
+    }
+
+    /// Both process-wide statics stay aligned to 128-byte cache lines and
+    /// share no line with each other.
+    #[test]
+    fn the_statics_sit_on_distinct_128_byte_cache_lines() {
+        let wait_addr = (&raw const PACE_WAIT).addr();
+        let link_addr = (&raw const LINK).addr();
+        assert_eq!(align_of::<DurationCells>(), 128);
+        assert_eq!(align_of::<PaceWaitCells>(), 128);
+        assert_eq!(align_of::<LinkCells>(), 128);
+        assert_eq!(wait_addr % 128, 0, "PACE_WAIT is 128-byte aligned");
+        assert_eq!(link_addr % 128, 0, "LINK is 128-byte aligned");
+        assert_ne!(wait_addr / 128, link_addr / 128, "distinct cache lines");
     }
 }
