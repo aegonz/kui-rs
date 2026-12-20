@@ -783,7 +783,7 @@ impl Encoder {
                         .binary_search(&layers[p as usize])
                         .unwrap_or(0);
                     let entry = painter[p as usize];
-                    any_full |= !entry.slim;
+                    any_full |= entry.is_full();
                     damage.painter.push(entry);
                     damage.layer.push(dense as u32);
                 }
@@ -818,7 +818,7 @@ impl Encoder {
             let start = damage.items.len() as u32;
             for item in &damage.lists.items {
                 let mut item = *item;
-                if item.ordered {
+                if item.is_ordered() {
                     item.first += offset;
                 }
                 damage.items.push(item);

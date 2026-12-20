@@ -13,7 +13,7 @@
 use kui_records::{KindId, Layer, Run};
 
 use super::alloc::Block;
-use crate::kinds::DRAWN;
+use crate::kinds::{CHART_FREE, DRAWN};
 
 /// No container yet: a run whose footprint was never computed.
 pub(crate) const NO_CONTAINER: u32 = u32::MAX - 1;
@@ -80,12 +80,19 @@ impl RunInfo {
     /// keeps its bounds and pad, and loses the flags; a narrow quad split
     /// in two along its box keeps its bounds and flags, and is exact no
     /// longer.)
-    pub(crate) fn same_shape(&self, other: &Self) -> bool {
+    ///
+    /// `K`: the kinds the caller walks; over [`CHART_FREE`] no kept run is
+    /// a series draw, so the series pipeline bits are not compared.
+    /// `flags_diff`: `self.flags ^ other.flags`, already in hand from the
+    /// caller's readdress check.
+    #[inline]
+    pub(crate) fn same_shape_in<const K: usize>(&self, other: &Self, flags_diff: u8) -> bool {
         self.bounds == other.bounds
             && self.row == other.row
             && self.pad == other.pad
             && self.kind == other.kind
-            && (self.flags ^ other.flags) & !super::CLASS == 0
+            && flags_diff & !super::CLASS_AND_PIPE == 0
+            && (K == CHART_FREE || flags_diff & Run::SERIES_PIPE == 0)
             && (self.flags & (Run::SNAPPED_PLAIN | Run::WIDE) != Run::SNAPPED_PLAIN
                 || (self.count == 1) == (other.count == 1))
     }

@@ -476,8 +476,10 @@ impl Encoder {
     pub(crate) fn hollow_band(&mut self, items: &mut [Item]) {
         let hollow = self.lists.split().hollow;
         for item in items {
-            item.inset &= hollow;
-            self.stats.hollow_draws += u64::from(item.inset);
+            if !hollow {
+                item.set_inset(false);
+            }
+            self.stats.hollow_draws += u64::from(item.is_inset());
         }
     }
 
@@ -857,7 +859,15 @@ impl Encoder {
         (
             self.lists.order.clone(),
             items
-                .map(|item| (item.slot, item.ordered, item.full, item.first, item.count))
+                .map(|item| {
+                    (
+                        item.slot,
+                        item.is_ordered(),
+                        item.is_full(),
+                        item.first,
+                        item.count,
+                    )
+                })
                 .collect(),
         )
     }
@@ -1086,18 +1096,17 @@ impl Encoder {
     }
 }
 
-/// A pipeline's key: its kind's slot (or [`BARRIER`] for the fill),
-/// whether it reads the order list and is the kind's full one, and its
-/// pipeline index (series draws': [`crate::kinds::series_pipe`]; 0 for the other
-/// kinds). The band's emitter keys ([`EMITTER`]) use the second field for
-/// "under the modal" (`draw_band`): an emitter never reads the order list.
-type PipelineKey = (u8, bool, bool, u8);
+/// A pipeline's key: `(slot, pipe, ordered|full)` ([`Item::pipeline_key`]),
+/// or [`BARRIER`] for the fill / left-dimmed sentinels. The band's emitter
+/// keys ([`EMITTER`]) use the third byte for "under the modal"
+/// (`draw_band`): an emitter never reads the order list.
+type PipelineKey = (u8, u8, u8);
 
 /// The pipeline key of the fill: no kind's, and it binds the main group.
-const FILL_KEY: PipelineKey = (BARRIER, true, false, 0);
+const FILL_KEY: PipelineKey = (BARRIER, 0, 1);
 /// The key a band pass holds once it leaves its dimmed items: no item's, so
 /// the next one switches pipelines and keeps the groups bound.
-const LEFT_DIMMED: PipelineKey = (BARRIER, false, true, 0);
+const LEFT_DIMMED: PipelineKey = (BARRIER, 0, 2);
 
 /// What a pass has bound so far.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1169,12 +1178,15 @@ fn draw_items_as<const DIMMED: bool>(
     // takes it when any of them holds one.
     let mut open: Option<(Range<u32>, bool)> = None;
     for item in items {
-        let key = (item.slot, item.ordered, item.full, item.pipe);
+        let key = item.pipeline_key();
+        let ordered = item.is_ordered();
+        let full = item.is_full();
+        let item_inset = item.is_inset();
         debug_assert!(
-            !item.inset || (item.slot == QUAD_SLOT && item.full),
+            !item_inset || (item.slot == QUAD_SLOT && full),
             "only a full quad draw takes the inset strip"
         );
-        let first = if item.ordered {
+        let first = if ordered {
             base + item.first
         } else {
             item.first
@@ -1186,7 +1198,7 @@ fn draw_items_as<const DIMMED: bool>(
             && draw.end == first
         {
             draw.end += item.count;
-            *inset |= item.inset;
+            *inset |= item_inset;
             continue;
         }
         if let Some((draw, inset)) = open.take() {
@@ -1195,10 +1207,10 @@ fn draw_items_as<const DIMMED: bool>(
         if bound.pipeline != Some(key) {
             let slot = item.slot as usize;
             let pipeline = if DIMMED {
-                debug_assert!(!item.ordered, "the band draws directly");
-                kinds.dimmed_pipeline(slot, item.pipe, item.full, bound.slotted)
+                debug_assert!(!ordered, "the band draws directly");
+                kinds.dimmed_pipeline(slot, item.pipe, full, bound.slotted)
             } else {
-                kinds.pipeline(slot, item.pipe, item.ordered, item.full, bound.slotted)
+                kinds.pipeline(slot, item.pipe, ordered, full, bound.slotted)
             };
             #[cfg(any(test, feature = "testing"))]
             {
@@ -1229,11 +1241,11 @@ fn draw_items_as<const DIMMED: bool>(
             bound.pipeline = Some(key);
             bound.vertices = vertices(item.slot, item.pipe);
         }
-        open = Some((first..first + item.count, item.inset));
+        open = Some((first..first + item.count, item_inset));
         recorded.draws += 1;
         let kind = DRAWN.get(item.slot as usize);
-        recorded.full_draws += u32::from(item.full && kind == Some(&KindId::Quad));
-        recorded.color_draws += u32::from(item.full && kind == Some(&KindId::Glyph));
+        recorded.full_draws += u32::from(full && kind == Some(&KindId::Quad));
+        recorded.color_draws += u32::from(full && kind == Some(&KindId::Glyph));
     }
     if let Some((draw, inset)) = open {
         draw_open(pass, bound.vertices, draw, inset, recorded);
@@ -1330,42 +1342,43 @@ pub(crate) fn build_band_items(
                     continue;
                 }
                 has_emitters = true;
-                out.push(Item {
-                    slot: EMITTER,
-                    ordered: false,
-                    full: false,
-                    pipe: 0,
-                    inset: false,
-                    first: rec_idx << 6,
-                    count: instances,
-                });
+                out.push(Item::new(
+                    EMITTER,
+                    false,
+                    false,
+                    0,
+                    false,
+                    rec_idx << 6,
+                    instances,
+                ));
             }
             continue;
         }
         // Its class, as the main lists take a direct unit's: a quad entry
         // with a full record draws with the full pipeline.
-        let full = !entry.slim;
+        let full = entry.is_full();
+        let inset = entry.is_inset();
         let at_split = split == Some(out.len());
         if let Some(last) = out.last_mut()
             && !at_split
             && last.slot == entry.slot
-            && last.full == full
+            && last.is_full() == full
             && last.pipe == entry.pipe
             && last.first + last.count == entry.first
         {
             last.count += entry.count;
-            last.inset |= entry.inset;
+            last.or_inset(inset);
             continue;
         }
-        out.push(Item {
-            slot: entry.slot,
-            ordered: false,
+        out.push(Item::new(
+            entry.slot,
+            false,
             full,
-            pipe: entry.pipe,
-            inset: entry.inset,
-            first: entry.first,
-            count: entry.count,
-        });
+            entry.pipe,
+            inset,
+            entry.first,
+            entry.count,
+        ));
     }
     // A modal whose segments hold no entry and come last: all under it.
     let dimmed = split.unwrap_or(if modal == painter.len() { out.len() } else { 0 });
@@ -1413,7 +1426,7 @@ pub(crate) fn draw_band(
         }
         if item.slot == EMITTER {
             if let Some(emitter_group) = groups.emitter.as_ref() {
-                let emitter_key = (EMITTER, under, false, 0);
+                let emitter_key = (EMITTER, 0, u8::from(under));
                 if bound.pipeline != Some(emitter_key) {
                     let pipeline = if under {
                         &kinds.emitter_dimmed
@@ -1476,9 +1489,8 @@ mod band_split_tests {
             run: seg,
             seg,
             slot: 0,
-            slim: true,
             pipe: 0,
-            inset: false,
+            class: PRun::SLIM,
         }
     }
 
@@ -1525,8 +1537,11 @@ mod band_split_tests {
     #[test]
     fn a_band_item_holding_an_inset_takes_the_inset_strip() {
         let full = |seg, first, inset| PRun {
-            slim: false,
-            inset,
+            class: if inset {
+                PRun::FULL | PRun::INSET
+            } else {
+                PRun::FULL
+            },
             ..quad(seg, first, 1)
         };
         let painter = [
@@ -1539,7 +1554,7 @@ mod band_split_tests {
         build_band_items(&painter, &[], 0, 1.0, None, &mut out);
         let held: Vec<_> = out
             .iter()
-            .map(|item| (item.full, item.inset, item.count))
+            .map(|item| (item.is_full(), item.is_inset(), item.count))
             .collect();
         assert_eq!(held, [(true, true, 2), (false, false, 1), (true, false, 1)]);
     }

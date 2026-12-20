@@ -3750,8 +3750,7 @@ mod tests {
                     first: p,
                     count: 1,
                     pipe: 0,
-                    slim: true,
-                    inset: false,
+                    class: PRun::SLIM,
                 })
                 .collect();
             layering.index_rows(&painter, &runs, max_rows);
@@ -3799,8 +3798,7 @@ mod tests {
             first,
             count: 1,
             pipe: 0,
-            slim: true,
-            inset: false,
+            class: PRun::SLIM,
         };
         let mut rows = Rows::new(N as u32);
         let mut delta = FrameDelta::new();
@@ -3927,8 +3925,7 @@ mod tests {
             first: 0,
             count: 1,
             pipe: 0,
-            slim: true,
-            inset: false,
+            class: PRun::SLIM,
         };
         let structural = |reset| LayerInput {
             changes: PainterChanges {
@@ -4038,8 +4035,7 @@ mod tests {
                 first: p,
                 count: 1,
                 pipe: 0,
-                slim: true,
-                inset: false,
+                class: PRun::SLIM,
             })
             .collect();
         let mut layering = Layering::default();
