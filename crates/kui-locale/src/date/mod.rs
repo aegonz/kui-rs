@@ -10,6 +10,7 @@ mod forms;
 mod parse;
 mod parts;
 mod pattern;
+mod range;
 
 pub use civil::{CivilDate, CivilDateTime, MAX_YEAR, Weekday};
 pub use forms::{DATE_TEXT_MAX, DateText};
@@ -18,12 +19,14 @@ pub use parse::{
     parse_date,
 };
 pub use parts::{DATE_PARTS_MAX, DateNameKind, DateNames, DatePart, DateParts, date_parts};
+pub use range::range;
 
 use crate::facts::{Fallbacks, Locale, Span};
-use crate::figure::Figure;
+use crate::figure::{DigitSystem, Figure};
 use crate::raw::RawFacts;
 use crate::samples::{RELATIVE_DAYS, RELATIVE_NAMED};
 use pattern::{Cycle, Names, Op, Width, month_list, weekday_list};
+use range::Ranges;
 
 /// A date or time form, each read from one of the locale's patterns.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -134,15 +137,31 @@ pub(crate) struct Dates {
     zero: char,
     first_weekday: Weekday,
     min_days: u8,
+    /// Recovered date-range interval patterns (`yMMMd`, `yMd`, `MMMd`).
+    pub(super) ranges: Ranges,
 }
 
 impl Dates {
-    fn ops(&self, form: DateForm) -> &[Op] {
+    pub(super) fn ops(&self, form: DateForm) -> &[Op] {
         let (start, len) = self.forms[form as usize];
         let start = usize::from(start);
         self.ops
             .get(start..start + usize::from(len))
             .unwrap_or_default()
+    }
+
+    pub(super) fn range_single_ops(&self, slot: usize) -> &[Op] {
+        let (start, len) = self.ranges.single(slot);
+        let start = usize::from(start);
+        self.ops
+            .get(start..start + usize::from(len))
+            .unwrap_or_default()
+    }
+
+    /// Drops recovered interval patterns (when a later fallback forces ASCII
+    /// digits on a non-Latin locale).
+    pub(crate) fn drop_ranges(&mut self) {
+        self.ranges = Ranges::default();
     }
 }
 
@@ -150,6 +169,8 @@ impl Dates {
 /// they took, the forms in `force` among them.
 pub(crate) fn derive<'r>(
     raw: &'r RawFacts,
+    digits: DigitSystem,
+    digits_fallback: bool,
     force: Fallbacks,
     push: &mut impl FnMut(&str) -> Span,
 ) -> (Dates, Fallbacks) {
@@ -201,7 +222,61 @@ pub(crate) fn derive<'r>(
         eras: eras_ok,
     };
 
-    // Relative words that fit [`DateText`]; the others are none.
+    let (by_name, numeric, counted, zero) = relative_words(raw, &mut put);
+
+    let widest = Widest {
+        months: months.map(|list| widest_of(&list)),
+        weekdays: weekdays.map(|list| widest_of(&list)),
+        periods: widest_of(&periods),
+        eras: eras.map(|list| widest_of(&list)),
+        digit: raw.digits[0].chars().next().map_or(1, char::len_utf8),
+    };
+    let (mut ops, forms, mut taken) = compile_forms(raw, names, &widest, force, push);
+    let (ranges, range_fb) = range::derive(
+        raw,
+        names,
+        &widest,
+        digits,
+        digits_fallback,
+        force,
+        &mut ops,
+        push,
+    );
+    taken |= range_fb;
+    // ISO 8601's week (Monday, 4 days) where the OS gave none.
+    let first_weekday = match raw.first_weekday {
+        day @ 1..=7 => Weekday::from_sunday(i64::from(day) - 1),
+        _ => Weekday::Monday,
+    };
+    let min_days = match raw.min_days_in_first_week {
+        days @ 1..=7 => days,
+        _ => 4,
+    };
+    let dates = Dates {
+        ops: ops.into_boxed_slice(),
+        forms,
+        names,
+        months,
+        weekdays,
+        periods,
+        eras,
+        named: by_name,
+        numeric,
+        counted,
+        zero,
+        first_weekday,
+        min_days,
+        ranges,
+    };
+    (dates, taken)
+}
+
+/// Relative day words that fit [`DateText`], split around their count where
+/// possible.
+fn relative_words<'r>(
+    raw: &'r RawFacts,
+    put: &mut impl FnMut(&'r str) -> Option<Span>,
+) -> ([Span; 5], [[Span; 2]; 60], u64, char) {
     let words = |list: &'r [(i8, String)], day: i8| -> Option<&'r str> {
         (list.iter())
             .find(|(d, _)| *d == day)
@@ -210,7 +285,7 @@ pub(crate) fn derive<'r>(
     };
     let by_name = RELATIVE_NAMED.map(|day| {
         words(&raw.relative_named, day)
-            .and_then(&mut put)
+            .and_then(&mut *put)
             .unwrap_or_default()
     });
     let zero = (raw.digits[0].chars().next())
@@ -239,50 +314,17 @@ pub(crate) fn derive<'r>(
             counted &= !(1 << i);
         }
     }
-
-    let widest = Widest {
-        months: months.map(|list| widest_of(&list)),
-        weekdays: weekdays.map(|list| widest_of(&list)),
-        periods: widest_of(&periods),
-        eras: eras.map(|list| widest_of(&list)),
-        digit: raw.digits[0].chars().next().map_or(1, char::len_utf8),
-    };
-    let (ops, forms, taken) = compile_forms(raw, names, &widest, force, push);
-    // ISO 8601's week (Monday, 4 days) where the OS gave none.
-    let first_weekday = match raw.first_weekday {
-        day @ 1..=7 => Weekday::from_sunday(i64::from(day) - 1),
-        _ => Weekday::Monday,
-    };
-    let min_days = match raw.min_days_in_first_week {
-        days @ 1..=7 => days,
-        _ => 4,
-    };
-    let dates = Dates {
-        ops,
-        forms,
-        names,
-        months,
-        weekdays,
-        periods,
-        eras,
-        named: by_name,
-        numeric,
-        counted,
-        zero,
-        first_weekday,
-        min_days,
-    };
-    (dates, taken)
+    (by_name, numeric, counted, zero)
 }
 
 /// The widest text of each name list and of one digit, in bytes: what a
 /// form's widest output is bounded with.
-struct Widest {
-    months: [usize; 5],
+pub(super) struct Widest {
+    pub(super) months: [usize; 5],
     weekdays: [usize; 6],
     periods: usize,
     eras: [usize; 2],
-    digit: usize,
+    pub(super) digit: usize,
 }
 
 /// The longest of `spans`.
@@ -293,7 +335,7 @@ fn widest_of(spans: &[Span]) -> usize {
 /// The most bytes `ops` write for any date of years 1 to 9999: the widest
 /// name of each list they read, at least two digits for a day, a month or
 /// a time field, four for a year.
-fn widest_output(ops: &[Op], widest: &Widest) -> usize {
+pub(super) fn widest_output(ops: &[Op], widest: &Widest) -> usize {
     let digits = |count: u8, at_least: u8| usize::from(count.max(at_least)) * widest.digit;
     (ops.iter())
         .map(|&op| match op {
@@ -327,7 +369,7 @@ fn compile_forms(
     widest: &Widest,
     force: Fallbacks,
     push: &mut impl FnMut(&str) -> Span,
-) -> (Box<[Op]>, [(u16, u8); 12], Fallbacks) {
+) -> (Vec<Op>, [(u16, u8); 12], Fallbacks) {
     let pattern = |key: &str| {
         (raw.patterns.iter())
             .find(|(k, _)| k == key)
@@ -365,11 +407,11 @@ fn compile_forms(
             taken |= Fallbacks::date(form);
         }
     }
-    (ops.into_boxed_slice(), forms, taken)
+    (ops, forms, taken)
 }
 
 /// Whether `c` is a digit of the system whose zero is `zero`.
-fn in_digits(c: char, zero: char) -> bool {
+pub(super) fn in_digits(c: char, zero: char) -> bool {
     (u32::from(zero)..=u32::from(zero) + 9).contains(&u32::from(c))
 }
 
@@ -447,6 +489,17 @@ pub fn date(at: CivilDateTime, form: DateForm, loc: &Locale) -> DateText {
         }
     }
     iso(at, form)
+}
+
+/// `date` in ISO 8601 (`YYYY-MM-DD`, ASCII digits, the astronomical year).
+pub(super) fn iso_date(date: CivilDate) -> DateText {
+    let mut out = DateText::EMPTY;
+    push_number(&mut out, i64::from(date.year()), 4);
+    out.push("-");
+    push_number(&mut out, i64::from(date.month()), 2);
+    out.push("-");
+    push_number(&mut out, i64::from(date.day()), 2);
+    out
 }
 
 /// `at` in ISO 8601, ASCII digits, the astronomical year (0 is 1 BC).

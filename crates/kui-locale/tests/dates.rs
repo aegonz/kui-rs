@@ -3,12 +3,12 @@
 //! (test 8, dates), the digit forms as figures (test 26), relative days
 //! (test 27), and the patterns' fallbacks (test 11's compiler half).
 
-use kui_locale::samples::{Civil, DATES, RELATIVE_DAYS, RELATIVE_NAMED};
+use kui_locale::samples::{Civil, DATES, HELD_OUT_RANGES, RELATIVE_DAYS, RELATIVE_NAMED};
 use kui_locale::testing::{FIXTURE_IDS, fixture, format_pattern};
 use kui_locale::{
     CivilDate, CivilDateTime, DATE_PARTS_MAX, DATE_TEXT_MAX, DateForm, DateNameKind, DatePart,
     DateParts, Fallbacks, Locale, MAX_YEAR, RawFacts, Weekday, date, date_figure, date_parts,
-    relative_day,
+    range, relative_day,
 };
 
 fn at(c: Civil) -> CivilDateTime {
@@ -782,4 +782,366 @@ fn forced_date_fallbacks_beside_the_others() {
     );
     let (medium, _) = Locale::from_raw_with(&ar, Fallbacks::date(DateForm::Medium));
     assert_eq!(date(at, DateForm::Medium, &medium).as_str(), "2026-01-15");
+}
+
+/// Test 28, date ranges (design note §3.6, §9): every fixture's three
+/// interval skeletons (`yMMMd`, `yMd`, `MMMd`) reproduce all 7 held-out
+/// OS range goldens (462/462 byte for byte, including same-day index 3
+/// via `tpl.<sk>`), `en_US@rg=dezzzz` keeps its own order distinct from
+/// `en_DE`, broken or forced ranges report `Fallbacks::RANGES` and write
+/// the en-dash fallback, `DateForm::Long` same-year fallback strips the
+/// year across leading/trailing/suffix/era scripts, `DateForm::Year`
+/// collapses same-year to the year alone, reversed dates (`a > b`)
+/// preserve caller order without eliding, and BC / 5-digit years and
+/// 128-byte overflows degrade cleanly.
+#[test]
+fn ranges() {
+    let skeletons = [
+        (DateForm::Medium, "yMMMd"),
+        (DateForm::Numeric, "yMd"),
+        (DateForm::MonthDay, "MMMd"),
+    ];
+    let mut checked = 0;
+    for id in FIXTURE_IDS {
+        let f = fixture(id);
+        let loc = locale(id);
+        for (form, skeleton) in skeletons {
+            for (i, &(a, b)) in HELD_OUT_RANGES.iter().enumerate() {
+                let key = format!("range.{skeleton}.{i}");
+                let want = f
+                    .goldens
+                    .get(&key)
+                    .unwrap_or_else(|| panic!("{id}: no {key}"));
+                let got = range(
+                    day(a.year, a.month, a.day),
+                    day(b.year, b.month, b.day),
+                    form,
+                    &loc,
+                );
+                assert_eq!(
+                    got.as_str(),
+                    want,
+                    "{id} {skeleton}.{i} ({form:?}) {a:?}..{b:?}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, FIXTURE_IDS.len() * 3 * HELD_OUT_RANGES.len());
+
+    // Region override vs language-region: `en_US@rg=dezzzz` follows US
+    // English interval wording while `en_DE` follows European day-first order.
+    let rg = locale("en_US@rg=dezzzz");
+    let en_de = locale("en_DE");
+    let a = day(2026, 3, 1);
+    let b = day(2026, 3, 31);
+    assert_ne!(
+        range(a, b, DateForm::Medium, &rg).as_str(),
+        range(a, b, DateForm::Medium, &en_de).as_str(),
+    );
+}
+
+/// Range fallbacks: `Fallbacks::RANGES` naming, empty-ranges neutrality,
+/// and short, corrupt, or forced samples falling back to `{start} – {end}`.
+#[test]
+fn range_fallbacks() {
+    assert_eq!(
+        Fallbacks::RANGES.names().collect::<Vec<_>>(),
+        ["date ranges"]
+    );
+    let mut empty = fixture("en_US").raw;
+    empty.ranges.clear();
+    let (no_ranges, taken) = Locale::from_raw(&empty);
+    assert_eq!(taken, Fallbacks::NONE);
+    assert_eq!(
+        range(
+            day(2026, 3, 1),
+            day(2026, 3, 31),
+            DateForm::Medium,
+            &no_ranges
+        )
+        .as_str(),
+        "Mar 1 \u{2013} Mar 31, 2026"
+    );
+
+    let mut short = fixture("en_US").raw;
+    short.ranges[0].1.truncate(2);
+    let (short_loc, taken) = Locale::from_raw(&short);
+    assert_eq!(taken, Fallbacks::RANGES);
+    assert_eq!(
+        range(
+            day(2026, 3, 1),
+            day(2026, 3, 31),
+            DateForm::Medium,
+            &short_loc
+        )
+        .as_str(),
+        "Mar 1 \u{2013} Mar 31, 2026"
+    );
+
+    let mut corrupt = fixture("en_US").raw;
+    corrupt.ranges[0].1[1] = "garbage not a date".to_owned();
+    let (corrupt_loc, taken) = Locale::from_raw(&corrupt);
+    assert_eq!(taken, Fallbacks::RANGES);
+    assert_eq!(
+        range(
+            day(2026, 3, 1),
+            day(2026, 3, 31),
+            DateForm::Medium,
+            &corrupt_loc
+        )
+        .as_str(),
+        "Mar 1 \u{2013} Mar 31, 2026"
+    );
+
+    let (forced, taken) = Locale::from_raw_with(&fixture("en_US").raw, Fallbacks::RANGES);
+    assert_eq!(taken, Fallbacks::RANGES);
+    assert_eq!(
+        range(day(2026, 3, 1), day(2026, 3, 31), DateForm::Medium, &forced).as_str(),
+        "Mar 1 \u{2013} Mar 31, 2026"
+    );
+    // Forced `RANGES` drops recovered patterns for all three skeletons.
+    assert_eq!(
+        range(
+            day(2026, 3, 1),
+            day(2026, 3, 31),
+            DateForm::MonthDay,
+            &forced
+        )
+        .as_str(),
+        "Mar 1 \u{2013} Mar 31"
+    );
+}
+
+/// Non-interval range forms: same-year `DateForm::Long` year stripping
+/// across trailing, leading, suffix, and era-bearing scripts, `DateForm::Year`,
+/// and cross-year `MonthDay`.
+#[test]
+fn range_long_year_and_month_day() {
+    let (forced, _) = Locale::from_raw_with(&fixture("en_US").raw, Fallbacks::RANGES);
+
+    // Same-year `DateForm::Long` fallback strips the year cleanly across
+    // trailing, leading, suffix, and era-bearing scripts.
+    let mar2 = day(2026, 3, 2);
+    let jun14 = day(2026, 6, 14);
+    assert_eq!(
+        range(mar2, jun14, DateForm::Long, &locale("en_US")).as_str(),
+        "March 2 \u{2013} June 14, 2026"
+    );
+    assert_eq!(
+        range(mar2, jun14, DateForm::Long, &locale("ja_JP")).as_str(),
+        "3月2日 \u{2013} 2026年6月14日"
+    );
+    assert_eq!(
+        range(mar2, jun14, DateForm::Long, &locale("ko_KR")).as_str(),
+        "3월 2일 \u{2013} 2026년 6월 14일"
+    );
+    assert_eq!(
+        range(mar2, jun14, DateForm::Long, &locale("ru_RU")).as_str(),
+        "2 марта \u{2013} 14 июня 2026\u{202f}г."
+    );
+    assert_eq!(
+        range(mar2, jun14, DateForm::Long, &locale("es_ES")).as_str(),
+        "2 de marzo \u{2013} 14 de junio de 2026"
+    );
+    let th = range(mar2, jun14, DateForm::Long, &locale("th_TH"));
+    assert!(
+        th.as_str().starts_with("2 มีนาคม \u{2013} "),
+        "th_TH long same-year should drop era with year: {th:?}"
+    );
+    // Cross-year `DateForm::Long` keeps both years.
+    assert_eq!(
+        range(
+            day(2025, 12, 28),
+            day(2026, 1, 4),
+            DateForm::Long,
+            &locale("en_US")
+        )
+        .as_str(),
+        "December 28, 2025 \u{2013} January 4, 2026"
+    );
+
+    // `DateForm::Year`: single-field form keeps the year on same-year and
+    // joins both on cross-year.
+    let en = locale("en_US");
+    assert_eq!(
+        range(day(2026, 1, 1), day(2026, 12, 31), DateForm::Year, &en).as_str(),
+        "2026"
+    );
+    assert_eq!(
+        range(day(2025, 1, 1), day(2026, 12, 31), DateForm::Year, &en).as_str(),
+        "2025 \u{2013} 2026"
+    );
+
+    // Cross-year `MonthDay` preserves both years (recovered OS pattern uses
+    // thin spaces; fallback promotes `MonthDay` to `Medium`).
+    assert_eq!(
+        range(day(2025, 12, 28), day(2026, 1, 4), DateForm::MonthDay, &en).as_str(),
+        "Dec 28, 2025\u{2009}\u{2013}\u{2009}Jan 4, 2026"
+    );
+    assert_eq!(
+        range(
+            day(2025, 12, 28),
+            day(2026, 1, 4),
+            DateForm::MonthDay,
+            &forced
+        )
+        .as_str(),
+        "Dec 28, 2025 \u{2013} Jan 4, 2026"
+    );
+}
+
+/// Range edge cases: reversed endpoints (`a > b`) preserve caller order
+/// without eliding, BC and 5-digit years match `date()` without negative
+/// `% 100`, 128-byte overflow chains `form -> Medium -> ISO`, and
+/// `Locale::ascii()` / `Locale::builder()` take no fallback.
+#[test]
+fn range_edge_cases() {
+    let en = locale("en_US");
+    let (forced, _) = Locale::from_raw_with(&fixture("en_US").raw, Fallbacks::RANGES);
+
+    // Reversed dates (`a > b`) preserve caller order without eliding, and
+    // cross-year `MonthDay` promotes to `Medium`.
+    assert_eq!(
+        range(day(2026, 3, 15), day(2026, 3, 10), DateForm::Medium, &en).as_str(),
+        "Mar 15, 2026 \u{2013} Mar 10, 2026"
+    );
+    assert_eq!(
+        range(day(2026, 1, 4), day(2025, 12, 28), DateForm::MonthDay, &en).as_str(),
+        "Jan 4, 2026 \u{2013} Dec 28, 2025"
+    );
+    assert_eq!(
+        range(day(2026, 3, 15), day(2026, 3, 10), DateForm::MonthDay, &en).as_str(),
+        "Mar 15 \u{2013} Mar 10"
+    );
+
+    // Non-positive (BC) and 5-digit years degrade cleanly without negative
+    // `% 100` or truncation; 128-byte overflow degrades `form -> Medium -> ISO`.
+    let bc_a = day(-43, 3, 15);
+    let bc_b = day(-43, 3, 20);
+    assert_eq!(
+        range(bc_a, bc_b, DateForm::Medium, &en).as_str(),
+        "Mar 15\u{2009}\u{2013}\u{2009}20, 44"
+    );
+    assert_eq!(
+        range(bc_a, bc_b, DateForm::Medium, &forced).as_str(),
+        "Mar 15 \u{2013} Mar 20, 44"
+    );
+    let yr0 = range(day(0, 1, 1), day(0, 1, 5), DateForm::Numeric, &en);
+    assert!(
+        !yr0.as_str().contains('-'),
+        "no negative two-digit year: {yr0:?}"
+    );
+    let five_digit = range(day(12_026, 3, 1), day(12_026, 3, 15), DateForm::Medium, &en);
+    assert_eq!(
+        five_digit.as_str(),
+        "Mar 1\u{2009}\u{2013}\u{2009}15, 12026"
+    );
+    let big_cross = range(
+        day(12_025, 12, 28),
+        day(12_026, 1, 4),
+        DateForm::Medium,
+        &en,
+    );
+    assert_eq!(
+        big_cross.as_str(),
+        "Dec 28, 12025\u{2009}\u{2013}\u{2009}Jan 4, 12026"
+    );
+
+    // 128-byte overflow chain: an artificially wide Long pattern degrades
+    // to Medium, and when Medium also overflows, degrades to ISO 8601.
+    let pad = "'".to_owned() + &"x".repeat(55) + "'";
+    let wide_long = with_pattern(
+        fixture("en_US").raw,
+        "date.long",
+        &format!("{pad} MMMM d, y"),
+    );
+    let (wide_loc, _) = Locale::from_raw(&wide_long);
+    let degraded_to_med = range(
+        day(2025, 12, 28),
+        day(2026, 1, 4),
+        DateForm::Long,
+        &wide_loc,
+    );
+    assert_eq!(
+        degraded_to_med.as_str(),
+        "Dec 28, 2025 \u{2013} Jan 4, 2026"
+    );
+    let wide_both = with_pattern(wide_long, "date.medium", &format!("{pad} MMM d, y"));
+    let (wide_both_loc, _) = Locale::from_raw_with(&wide_both, Fallbacks::RANGES);
+    let degraded_to_iso = range(
+        day(2025, 12, 28),
+        day(2026, 1, 4),
+        DateForm::Long,
+        &wide_both_loc,
+    );
+    assert_eq!(degraded_to_iso.as_str(), "2025-12-28 \u{2013} 2026-01-04");
+
+    // `Locale::ascii()` and `Locale::builder().build()` have no range samples
+    // and use the en-dash fallback with `Fallbacks::NONE`.
+    let ascii = Locale::ascii();
+    assert_eq!(
+        range(day(2026, 3, 1), day(2026, 3, 15), DateForm::Medium, &ascii).as_str(),
+        "1 Mar \u{2013} 15 Mar 2026"
+    );
+    assert_eq!(
+        range(
+            day(2025, 12, 28),
+            day(2026, 1, 4),
+            DateForm::Numeric,
+            &ascii
+        )
+        .as_str(),
+        "2025-12-28 \u{2013} 2026-01-04"
+    );
+    let (built, taken) = Locale::builder().build();
+    assert_eq!(taken, Fallbacks::NONE);
+    assert_eq!(
+        range(day(2026, 3, 1), day(2026, 3, 15), DateForm::Medium, &built).as_str(),
+        "1 Mar \u{2013} 15 Mar 2026"
+    );
+}
+
+/// Word-boundary guard: a short month name (`Mar`) must not match mid-word
+/// inside a wide month name (`March`), so wide-month samples select `Wide`.
+#[test]
+fn range_month_word_boundary() {
+    let mut wide_en = fixture("en_US").raw;
+    wide_en.ranges[0].1 = vec![
+        "March 2\u{2009}\u{2013}\u{2009}9, 2026".to_owned(),
+        "May 4\u{2009}\u{2013}\u{2009}July 8, 2026".to_owned(),
+        "July 3, 2025\u{2009}\u{2013}\u{2009}February 8, 2026".to_owned(),
+    ];
+    let (wide_en_loc, taken) = Locale::from_raw(&wide_en);
+    assert_eq!(taken, Fallbacks::NONE);
+    assert_eq!(
+        range(
+            day(2026, 1, 15),
+            day(2026, 1, 20),
+            DateForm::Medium,
+            &wide_en_loc
+        )
+        .as_str(),
+        "January 15\u{2009}\u{2013}\u{2009}20, 2026"
+    );
+
+    // Attached leading prefix (as in Hebrew `במרץ`) still recovers cleanly.
+    let mut prefixed = fixture("en_US").raw;
+    prefixed.ranges[0].1 = vec![
+        "2\u{2013}9 inMar 2026".to_owned(),
+        "4 inMay \u{2013} 8 inJul 2026".to_owned(),
+        "3 inJul 2025 \u{2013} 8 inFeb 2026".to_owned(),
+    ];
+    let (prefixed_loc, taken) = Locale::from_raw(&prefixed);
+    assert_eq!(taken, Fallbacks::NONE);
+    assert_eq!(
+        range(
+            day(2026, 1, 15),
+            day(2026, 1, 20),
+            DateForm::Medium,
+            &prefixed_loc
+        )
+        .as_str(),
+        "15\u{2013}20 inJan 2026"
+    );
 }

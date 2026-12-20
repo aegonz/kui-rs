@@ -800,13 +800,16 @@ fn digit_systems_and_fallbacks() {
     assert_eq!(deva.1, Fallbacks::NONE);
     assert_eq!(text(Fmt::number(fx(12_345, 1)), &deva.0), "१,२३४.५");
 
-    // Not ten consecutive digits: ASCII.
+    // Not ten consecutive digits: ASCII. Range samples written in the OS's
+    // own digits are dropped too, reported as `RANGES` when present.
     let mut raw = fixture("ar_EG").raw;
     raw.digits[7] = "x".to_owned();
     let (broken, fallbacks) = Locale::from_raw(&raw);
-    assert_eq!(fallbacks, Fallbacks::DIGITS);
+    assert_eq!(fallbacks, Fallbacks::DIGITS | Fallbacks::RANGES);
     assert_eq!(text(Fmt::number(fx(12_345, 1)), &broken), "1٬234٫5");
     assert_eq!(broken.digits(), DigitSystem::LATIN.with_arabic_marks());
+    raw.ranges.clear();
+    assert_eq!(Locale::from_raw(&raw).1, Fallbacks::DIGITS);
 
     // A mark no body holds.
     let (dot, fallbacks) = Locale::builder().marks('\u{b7}', ',').build();
@@ -857,9 +860,13 @@ fn digit_systems_and_fallbacks() {
     assert_eq!(text(Fmt::money(v, USD).accounting(), &forced), "-$1,234.50");
     assert_eq!(text(Fmt::percent(fx(-125, 3)), &forced), "-12.5%");
     // A locale has one digit system: the decimal fallback's ASCII digits
-    // are every style's, reported as the digits' fallback too.
+    // are every style's, reported as the digits' fallback too (and range
+    // samples written in the OS's own digits are dropped).
     let (forced, taken) = Locale::from_raw_with(&fixture("ar_EG").raw, Fallbacks::DECIMAL);
-    assert_eq!(taken, Fallbacks::DECIMAL | Fallbacks::DIGITS);
+    assert_eq!(
+        taken,
+        Fallbacks::DECIMAL | Fallbacks::DIGITS | Fallbacks::RANGES
+    );
     assert_eq!(
         text(Fmt::number(fx(-12_345, 1)), &forced),
         "\u{61c}-1٬234٫5"
@@ -1155,7 +1162,8 @@ fn other_text_past_64_kb_gives_the_ascii_locale() {
         | Fallbacks::PERCENT
         | Fallbacks::CURRENCY
         | Fallbacks::ACCOUNTING
-        | Fallbacks::DATES;
+        | Fallbacks::DATES
+        | Fallbacks::RANGES;
     assert_eq!(taken, every);
     assert!(full.same_facts(&Locale::ascii()));
     assert_eq!(text(Fmt::number(fx(-12_345, 1)), &full), "-1,234.5");

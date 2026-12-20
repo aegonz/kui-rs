@@ -197,8 +197,12 @@ impl Fallbacks {
     /// `contains` it only when every form fell back; [`Self::intersects`]
     /// asks whether any did.
     pub const DATES: Self = Self(0xfff << 8);
+    /// Date ranges: one or more interval skeletons (`yMMMd`, `yMd`, `MMMd`)
+    /// could not be recovered or failed round-trip verification (or was
+    /// forced); affected forms use `{start} – {end}`.
+    pub const RANGES: Self = Self(1 << 20);
 
-    const NAMES: [(Self, &'static str); 20] = [
+    const NAMES: [(Self, &'static str); 21] = [
         (Self::DIGITS, "digits"),
         (Self::MARKS, "marks"),
         (Self::DECIMAL, "decimal"),
@@ -219,6 +223,7 @@ impl Fallbacks {
         (Self::date(DateForm::Time), "time"),
         (Self::date(DateForm::TimeSeconds), "time with seconds"),
         (Self::date(DateForm::DateTime), "date and time"),
+        (Self::RANGES, "date ranges"),
     ];
 
     /// The fallback of a number style.
@@ -995,11 +1000,9 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
     let language = push(&raw.language);
     let region = push(&raw.region);
     let (signs, sign_chars) = own_signs(raw, &mut push);
-    // Dates first: a pattern's literals must sit in the first 64 KB.
-    let (dates, date_fallbacks) = date::derive(raw, force, &mut push);
-    taken |= date_fallbacks;
 
-    // Digits: ten consecutive code points from a zero KUI writes.
+    // Digits: ten consecutive code points from a zero KUI writes. Derived
+    // before dates so date-range recovery uses the exact digit system.
     let mut digits = digit_system(&raw.digits).unwrap_or_else(|| {
         taken |= Fallbacks::DIGITS;
         DigitSystem::LATIN
@@ -1009,35 +1012,21 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         digits = DigitSystem::LATIN;
     }
 
+    // Dates first: a pattern's literals must sit in the first 64 KB.
+    let (mut dates, date_fallbacks) = date::derive(
+        raw,
+        digits,
+        taken.contains(Fallbacks::DIGITS),
+        force,
+        &mut push,
+    );
+    taken |= date_fallbacks;
+
     // Marks: each pair as body codes, the Arabic marks swapped in at write.
-    // A pair a body cannot hold takes the other pair's codes (pt_CV's money
-    // decimal mark is `$`), and `.` and `,` when neither holds.
-    let pairs = [
-        (&raw.decimal, &raw.grouping),
-        (&raw.currency_decimal, &raw.currency_grouping),
-    ];
-    let mut read: [Option<([u8; 2], bool)>; 2] = pairs.map(|(d, g)| mark_pair(d, g));
-    let arabic = read.iter().flatten().any(|&(_, arabic)| arabic);
-    for pair in &mut read {
-        // Under the Arabic swap a literal `.` or `,` would be swapped too.
-        if let Some((codes, false)) = *pair
-            && arabic
-            && codes.iter().any(|c| matches!(c, b'.' | b','))
-        {
-            *pair = None;
-        }
-    }
-    if force.contains(Fallbacks::MARKS) {
-        read = [None, None];
-    }
-    if read.contains(&None) {
+    let (marks, swapped, marks_fallback) = derive_marks(raw, force);
+    if marks_fallback {
         taken |= Fallbacks::MARKS;
     }
-    let (marks, swapped) = match read {
-        [Some((numbers, a)), Some((money, b))] => ([numbers, money], a || b),
-        [Some((codes, arabic)), None] | [None, Some((codes, arabic))] => ([codes, codes], arabic),
-        [None, None] => ([[b'.', b','], [b'.', b',']], false),
-    };
     if swapped {
         digits = digits.with_arabic_marks();
     }
@@ -1061,6 +1050,10 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         // locale has one digit system, so every style does.
         if digits.zero() != '0' {
             taken |= Fallbacks::DIGITS;
+            if !raw.ranges.is_empty() {
+                dates.drop_ranges();
+                taken |= Fallbacks::RANGES;
+            }
         }
         digits = if swapped {
             DigitSystem::LATIN.with_arabic_marks()
@@ -1116,6 +1109,36 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
     (locale, taken)
 }
 
+/// Derives number and currency decimal/grouping marks; returns the marks,
+/// whether Arabic marks are swapped in at write time, and whether a fallback
+/// was taken.
+fn derive_marks(raw: &RawFacts, force: Fallbacks) -> ([[u8; 2]; 2], bool, bool) {
+    let pairs = [
+        (&raw.decimal, &raw.grouping),
+        (&raw.currency_decimal, &raw.currency_grouping),
+    ];
+    let mut read: [Option<([u8; 2], bool)>; 2] = pairs.map(|(d, g)| mark_pair(d, g));
+    let arabic = read.iter().flatten().any(|&(_, arabic)| arabic);
+    for pair in &mut read {
+        if let Some((codes, false)) = *pair
+            && arabic
+            && codes.iter().any(|c| matches!(c, b'.' | b','))
+        {
+            *pair = None;
+        }
+    }
+    if force.contains(Fallbacks::MARKS) {
+        read = [None, None];
+    }
+    let fallback = read.contains(&None);
+    let (marks, swapped) = match read {
+        [Some((numbers, a)), Some((money, b))] => ([numbers, money], a || b),
+        [Some((codes, arabic)), None] | [None, Some((codes, arabic))] => ([codes, codes], arabic),
+        [None, None] => ([[b'.', b','], [b'.', b',']], false),
+    };
+    (marks, swapped, fallback)
+}
+
 /// The locale of raw facts whose text, currency names aside, passes the
 /// 64 KB a locale holds (raw facts an app makes; the OS's come nowhere
 /// near): an empty sign or symbol would write a wrong amount, so it is
@@ -1130,6 +1153,9 @@ fn past_the_limit(raw: &RawFacts, force: Fallbacks) -> (Locale, Fallbacks) {
         | Fallbacks::CURRENCY
         | Fallbacks::ACCOUNTING
         | Fallbacks::DATES;
+    if !raw.ranges.is_empty() {
+        taken |= Fallbacks::RANGES;
+    }
     if digit_system(&raw.digits).is_none_or(|d| d.zero() != '0') {
         taken |= Fallbacks::DIGITS;
     }
@@ -1237,7 +1263,13 @@ fn date_text_size(raw: &RawFacts) -> usize {
         .map(|(_, t)| t.len())
         .sum();
     let patterns: usize = raw.patterns.iter().map(|(_, p)| p.len()).sum();
-    names + raw.am.len() + raw.pm.len() + relative + 2 * patterns
+    let ranges: usize = raw
+        .ranges
+        .iter()
+        .flat_map(|(_, outputs)| outputs.iter())
+        .map(String::len)
+        .sum();
+    names + raw.am.len() + raw.pm.len() + relative + 2 * patterns + ranges
 }
 
 /// The minus, plus and percent signs as the locale writes them on their

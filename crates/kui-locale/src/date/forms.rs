@@ -150,7 +150,7 @@ pub(super) fn number(op: Op, at: CivilDateTime) -> Option<(u32, u8)> {
 
 /// The digits of `value`, at least `fewest` of them, as ASCII codes in
 /// `out`; returns how many.
-fn digits_of(mut value: u32, fewest: u8, out: &mut [u8; 10]) -> usize {
+pub(super) fn digits_of(mut value: u32, fewest: u8, out: &mut [u8; 10]) -> usize {
     let mut len = 0;
     while value > 0 || len < usize::from(fewest).clamp(1, 10) {
         out[9 - len] = b'0' + (value % 10) as u8;
@@ -159,6 +159,23 @@ fn digits_of(mut value: u32, fewest: u8, out: &mut [u8; 10]) -> usize {
     }
     out.copy_within(10 - len.., 0);
     len
+}
+
+/// Appends `value` padded to at least `fewest` digits in `digits`'s script
+/// into `out`; `false` when it does not fit.
+pub(super) fn write_digits(
+    value: u32,
+    fewest: u8,
+    digits: DigitSystem,
+    out: &mut DateText,
+) -> bool {
+    let mut codes = [0; 10];
+    let len = digits_of(value, fewest, &mut codes);
+    if digits.is_latin() {
+        out.push(std::str::from_utf8(&codes[..len]).unwrap_or_default())
+    } else {
+        codes[..len].iter().all(|&c| out.push_char(digits.char(c)))
+    }
 }
 
 /// Writes `ops` for `at` into `out`, literals read from `arena`, names and
@@ -197,13 +214,7 @@ pub(crate) fn write(
             Op::DayPeriod => out.push(loc.text(dates.periods[usize::from(at.hour() >= 12)])),
             op => {
                 let (value, fewest) = number(op, at).unwrap_or_default();
-                let mut codes = [0; 10];
-                let len = digits_of(value, fewest, &mut codes);
-                if digits.is_latin() {
-                    out.push(std::str::from_utf8(&codes[..len]).unwrap_or_default())
-                } else {
-                    codes[..len].iter().all(|&c| out.push_char(digits.char(c)))
-                }
+                write_digits(value, fewest, digits, out)
             }
         };
         if !fits {

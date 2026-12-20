@@ -15,7 +15,7 @@ use kui_locale::testing::{FIXTURE_IDS, fixture};
 use kui_locale::{
     CivilDate, CivilDateTime, Currency, CurrencyDisplay, DateForm, DateParse, DatePart, Fixed, Fmt,
     Locale, NumberParse, Round, Sign, UTF8_MAX, check_partial, date, date_figure, date_parts,
-    parse_date, parse_number, relative_day,
+    parse_date, parse_number, range, relative_day,
 };
 
 #[global_allocator]
@@ -240,8 +240,10 @@ fn dates_allocate_nothing() {
         }
     }
     let iso = Locale::from_raw(&raw).0;
+    let ascii = Locale::ascii();
     let mut out = [0_u8; UTF8_MAX];
-    let (mut written, mut figures, mut relative, mut parsed, mut parts) = (0, 0, 0, 0, 0);
+    let (mut written, mut figures, mut relative, mut parsed, mut parts, mut ranges) =
+        (0, 0, 0, 0, 0, 0);
     let mut names = |at, form, locale: &Locale| {
         let mut bytes = 0;
         for part in date_parts(at, form, locale) {
@@ -277,6 +279,23 @@ fn dates_allocate_nothing() {
             relative += 1;
             written += words.len();
         }
+        let range_loc = if i % 9 == 8 { &ascii } else { locale };
+        let other = match i % 5 {
+            0 => at.date(),
+            1 => today.date(),
+            _ => CivilDateTime::from_local_ns(
+                (seed >> 2) as i64 + ((seed >> 20) % 500) as i64 * 86_400_000_000_000,
+            )
+            .date(),
+        };
+        let (a, b) = if i % 11 == 0 {
+            (other, at.date())
+        } else {
+            (at.date(), other)
+        };
+        let r = range(a, b, form, range_loc);
+        ranges += 1;
+        written += std::hint::black_box(&r).len();
     }
     for (i, year) in [12_026, -43].into_iter().cycle().take(240).enumerate() {
         let at = CivilDateTime::new(CivilDate::new(year, 9, 30).unwrap(), 15, 4, 0, 0).unwrap();
@@ -287,17 +306,23 @@ fn dates_allocate_nothing() {
         };
         written += std::hint::black_box(date(at, DateForm::ALL[i % 12], locale)).len();
         written += names(at, DateForm::ALL[i % 12], locale);
+        let b = CivilDate::new(year, 10, 5).unwrap();
+        written += std::hint::black_box(range(at.date(), b, DateForm::ALL[i % 12], locale)).len();
     }
     let counts = Snapshot::now().since(start);
     assert!(
-        written > 100_000 && figures > 10_000 && relative > 10_000 && parsed > 10_000,
-        "{written} {figures} {relative} {parsed}"
+        written > 100_000
+            && figures > 10_000
+            && relative > 10_000
+            && parsed > 10_000
+            && ranges == 100_000,
+        "{written} {figures} {relative} {parsed} {ranges}"
     );
     assert!(parts > 200_000, "{parts}");
     assert_eq!(
         (counts.allocs(), counts.deallocs()),
         (0, 0),
-        "100,000 dates, figures, parts, relative days and parses"
+        "100,000 dates, figures, parts, relative days, ranges and parses"
     );
 }
 

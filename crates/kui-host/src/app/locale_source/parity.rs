@@ -21,6 +21,7 @@ use kui_locale::samples;
 use kui_locale::testing::reported;
 use kui_locale::{
     CivilDate, CivilDateTime, Currency, DateForm, Fallbacks, Fixed, Fmt, Locale, NumberStyle, date,
+    range,
 };
 use objc2_06::rc::{Retained, autoreleasepool};
 use objc2_foundation_03::{NSDate, NSDateFormatter, NSNumberFormatter, NSString};
@@ -88,6 +89,8 @@ const EVERY_CURRENCY: [&str; 3] = ["en_US", "de_DE", "fr_FR"];
 const VALUES_EVERY_CURRENCY: usize = 40;
 /// Instants per date and time form.
 const DATES: usize = 500;
+/// Random range pairs per interval skeleton (in addition to `HELD_OUT_RANGES`).
+const RANDOM_RANGES: usize = 100;
 
 /// A small, fixed random source.
 struct Rng(u64);
@@ -133,13 +136,14 @@ enum Kind {
     Numbers,
     Money,
     Dates,
+    Ranges,
 }
 
 /// The mismatches of one locale, the first few written out.
 #[derive(Default)]
 struct Report {
     /// The values compared, by [`Kind`].
-    compared: [usize; 3],
+    compared: [usize; 4],
     differ: usize,
     first: String,
 }
@@ -279,12 +283,92 @@ fn dates(reader: &Reader, locale: &Locale, taken: Fallbacks, rng: &mut Rng, repo
     }
 }
 
+/// One locale's three recovered interval skeletons (`yMMMd`, `yMd`,
+/// `MMMd`) across all held-out range pairs and [`RANDOM_RANGES`] random
+/// same-day, same-month, same-year and cross-year pairs each.
+fn ranges(reader: &Reader, locale: &Locale, taken: Fallbacks, rng: &mut Rng, report: &mut Report) {
+    if taken.contains(Fallbacks::RANGES) {
+        return;
+    }
+    let f = reader.intervals();
+    let skeletons = [
+        (DateForm::Medium, "yMMMd"),
+        (DateForm::Numeric, "yMd"),
+        (DateForm::MonthDay, "MMMd"),
+    ];
+    for (form, skeleton) in skeletons {
+        f.setDateTemplate(Some(&NSString::from_str(skeleton)));
+        let mut check_pair = |a: samples::Civil, b: samples::Civil| {
+            let ca = CivilDate::new(a.year, a.month, a.day).expect("a day in every month");
+            let cb = CivilDate::new(b.year, b.month, b.day).expect("a day in every month");
+            let kui = range(ca, cb, form, locale);
+            let os = text_of(&f.stringFromDate_toDate(&super::date(a), &super::date(b)));
+            report.compare(
+                Kind::Ranges,
+                || format!("range.{skeleton} {a:?}..{b:?}"),
+                kui.as_str(),
+                &os,
+            );
+        };
+        for (a, b) in samples::HELD_OUT_RANGES {
+            check_pair(a, b);
+        }
+        for i in 0..RANDOM_RANGES {
+            let y1 = 1970 + rng.below(100) as i32;
+            let m1 = 1 + rng.below(12) as u8;
+            let d1 = 1 + rng.below(28) as u8;
+            let (y2, m2, d2) = match i % 4 {
+                // Same day.
+                0 => (y1, m1, d1),
+                // Same month.
+                1 => {
+                    let d2 = d1 + rng.below(u64::from(29 - d1)) as u8;
+                    (y1, m1, d2)
+                }
+                // Same year, different month (or same if Dec).
+                2 => {
+                    let m2 = m1 + rng.below(u64::from(13 - m1)) as u8;
+                    let d2 = if m2 == m1 {
+                        d1 + rng.below(u64::from(29 - d1)) as u8
+                    } else {
+                        1 + rng.below(28) as u8
+                    };
+                    (y1, m2, d2)
+                }
+                // Cross-year.
+                _ => (
+                    y1 + 1 + rng.below(5) as i32,
+                    1 + rng.below(12) as u8,
+                    1 + rng.below(28) as u8,
+                ),
+            };
+            let a = samples::Civil {
+                year: y1,
+                month: m1,
+                day: d1,
+                hour: 12,
+                minute: 0,
+                second: 0,
+            };
+            let b = samples::Civil {
+                year: y2,
+                month: m2,
+                day: d2,
+                hour: 12,
+                minute: 0,
+                second: 0,
+            };
+            check_pair(a, b);
+        }
+    }
+}
+
 /// Test 9: KUI and the OS write the same text for every value compared,
 /// in 40 locales read fresh.
 #[test]
 fn os_parity() {
     let mut failed = String::new();
-    let mut compared = [0; 3];
+    let mut compared = [0; 4];
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     for id in IDS {
         let report = autoreleasepool(|_| {
@@ -309,12 +393,13 @@ fn os_parity() {
                     money(&reader, &locale, &every, count, &mut rng, &mut report);
                 }
                 dates(&reader, &locale, taken, &mut rng, &mut report);
+                ranges(&reader, &locale, taken, &mut rng, &mut report);
             }
             report
         });
-        let [numbers, money, dates] = report.compared;
+        let [numbers, money, dates, ranges] = report.compared;
         println!(
-            "{id}: {numbers} numbers, {money} money, {dates} dates compared, {} differ",
+            "{id}: {numbers} numbers, {money} money, {dates} dates, {ranges} ranges compared, {} differ",
             report.differ
         );
         for (sum, count) in compared.iter_mut().zip(report.compared) {
@@ -329,21 +414,28 @@ fn os_parity() {
         }
     }
     assert!(failed.is_empty(), "{failed}");
-    let [numbers, money, dates] = compared;
+    let [numbers, money, dates, ranges] = compared;
     println!(
         "os_parity: {} values compared in {} locales ({numbers} numbers, {money} money, \
-         {dates} dates)",
-        numbers + money + dates,
+         {dates} dates, {ranges} ranges)",
+        numbers + money + dates + ranges,
         IDS.len()
     );
     // Each kind's floor: every locale's two number styles; both money
     // styles in the ten common currencies; at least 9 of the 12 forms (a
     // locale skips only a form with a flexible day period or a field KUI
-    // does not write), also held per locale above.
+    // does not write), also held per locale above; and every recovered
+    // interval skeleton across the 40 locales.
     assert_eq!(numbers, IDS.len() * 2 * VALUES, "numbers");
     assert!(
         money >= IDS.len() * 2 * COMMON.len() * VALUES,
         "money {money}"
     );
     assert!(dates >= IDS.len() * 9 * DATES, "dates {dates}");
+    let per_locale_ranges = 3 * (samples::HELD_OUT_RANGES.len() + RANDOM_RANGES);
+    assert!(
+        ranges >= IDS.len() * per_locale_ranges,
+        "ranges {ranges} (expected >= {})",
+        IDS.len() * per_locale_ranges
+    );
 }
