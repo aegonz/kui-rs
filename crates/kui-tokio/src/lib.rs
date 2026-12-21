@@ -7,7 +7,8 @@
 //! event-loop proxy, and the UI side has no `async` method and no receive.
 //!
 //! - [`Scope`]: the tasks one owner runs, ended with it. A state owns it
-//!   (`Untracked<Scope>`), so an unmount ends the work.
+//!   (`Untracked<Scope>`), so an unmount ends the work. That suits a read; see
+//!   "Where a write runs" below.
 //! - [`Sender`]: a task's async send into a window inbox; a full inbox parks
 //!   the task, never a thread.
 //! - [`outbox`]: the UI sends to a task without waiting (a queue, or one
@@ -30,6 +31,23 @@
 //! and kui-core takes no runtime dependency (kui-core's `dependency_gate`).
 //! A future kui-tokio hands out asserts in debug that it is not polled on a
 //! frame-path thread.
+//!
+//! **Where a write runs.** A scope that ends stops its tasks part way, and a
+//! request stopped part way may or may not have reached its server: nobody can
+//! tell. That is right for a read whose page has gone. It is wrong for a write
+//! (a save, an upload, a payment). So serve a write in the window's scope or
+//! the app's, never in the scope of a page, a sheet or a row. There a [`Call`]
+//! that drops leaves its request to finish, and one the server had not taken
+//! yet is still taken. A grace on a page's scope is not enough, because after
+//! the soft cancel a server takes no request that it has not started.
+//!
+//! **At quit** a window's states drop before the app's exit hook runs, so a
+//! scope that a state owns ends there, with a write in flight. Keep a root
+//! scope in `main`, give the window a child of it with a grace
+//! (`root.child().with_grace(..)`), and once the run has returned wait for the
+//! root with a bound: `handle.block_on(root.close(..))`. That finishes what
+//! had started; a request that had not is never sent. A crash or a force quit
+//! still ends a write part way, so its server must be able to take it twice.
 
 mod call;
 mod qos;
