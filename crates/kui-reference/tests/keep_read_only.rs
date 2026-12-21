@@ -4,14 +4,17 @@
 //! the run's exit flush has nothing to refuse. Its own test binary: a
 //! change to a read-only store marks the whole process.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::open;
 use kui::app::LastLaunch;
 use kui::persist::{Flushed, flush_all};
 use kui::testing::{Env, Harness, fonts_for};
-use kui_reference::{Keep, Kept, Reference, app, format_count};
+use kui_reference::{Kept, Reference, app, format_count};
 
 /// A scratch data folder, removed on drop.
 struct Folder(PathBuf);
@@ -30,7 +33,7 @@ fn a_read_only_store_keeps_nothing_and_its_flush_refuses_nothing() {
     )));
     let _ = std::fs::remove_dir_all(&folder.0);
     {
-        let keep = Keep::open_in(LastLaunch::Restored, Some(&folder.0));
+        let keep = open(LastLaunch::Restored, &folder.0);
         keep.keep(Kept {
             count: 5,
             name: "Saved".to_owned(),
@@ -51,7 +54,7 @@ fn a_read_only_store_keeps_nothing_and_its_flush_refuses_nothing() {
         .expect("the file names its version 1 once");
     std::fs::write(&file, &newer).expect("write the newer file");
 
-    let keep = Arc::new(Keep::open_in(LastLaunch::Restored, Some(&folder.0)));
+    let keep = Arc::new(open(LastLaunch::Restored, &folder.0));
     assert!(keep.is_open(), "a newer build's file opens, read-only");
     let app = app();
     let fonts = fonts_for(&app);

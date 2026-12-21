@@ -185,10 +185,11 @@ impl Keep {
     }
 
     /// [`Self::open_in`], with the reason a store that cannot open gives:
-    /// [`OpenError::AlreadyOpen`] while this process holds the folder's
-    /// store, or while the last one it dropped is still making its final
-    /// save. A run that keeps no session, or has no `dir`, opens no store
-    /// and is no error.
+    /// for one, [`OpenError::AlreadyOpen`] while this process holds the
+    /// folder's store, or after its last handle dropped while the final
+    /// save outran the open's wait (half a second); [`OpenError::Folder`]
+    /// when the folder cannot be made. A run that keeps no session, or has
+    /// no `dir`, opens no store and is no error.
     ///
     /// # Errors
     ///

@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
-use common::{AppSnapshot, snapshot};
+use common::{AppSnapshot, open, snapshot};
 use kui::app::LastLaunch;
 use kui::persist::{Flushed, OpenError, flush_all};
 use kui::testing::{Env, Harness, fonts_for};
@@ -59,42 +59,6 @@ fn listing(dir: &Path) -> Option<Vec<(String, u64, SystemTime)>> {
         .collect();
     found.sort();
     Some(found)
-}
-
-/// The most running time [`open`] tries again for.
-const NO_HURRY: Duration = Duration::from_mins(1);
-
-/// [`Keep::try_open_in`] over `dir`, tried again while the folder's store
-/// is still closing: the last launch dropped its last handle as it ended,
-/// and a pass of the save thread closes it, which a loaded or stopped
-/// machine can run later than an open waits (half a second). At most
-/// [`NO_HURRY`] of running time: each try counts what passed since the last,
-/// but at most a second, so a run the fence stopped counts little of the
-/// stop. Any other error fails the test, and so does a store that does not
-/// open for a launch that keeps a session.
-fn open(last: LastLaunch, dir: &Path) -> Keep {
-    let (mut ran, mut at) = (Duration::ZERO, Instant::now());
-    loop {
-        match Keep::try_open_in(last, Some(dir)) {
-            Ok(keep) => {
-                assert_eq!(
-                    keep.is_open(),
-                    last != LastLaunch::Off,
-                    "the store in {} is open: {}, for a launch found as {last:?}",
-                    dir.display(),
-                    keep.is_open()
-                );
-                return keep;
-            }
-            Err(OpenError::AlreadyOpen) if ran < NO_HURRY => {
-                thread::sleep(Duration::from_millis(5));
-                let now = Instant::now();
-                ran += now.duration_since(at).min(Duration::from_secs(1));
-                at = now;
-            }
-            Err(e) => panic!("the store in {} did not open: {e:?}", dir.display()),
-        }
-    }
 }
 
 /// One launch of the reference over `dir`, its session found as `last`:
@@ -277,11 +241,45 @@ fn a_store_that_cannot_open_says_why() {
         ),
         "a run that keeps no session opens no store and no error"
     );
+    assert!(
+        matches!(
+            Keep::try_open_in(LastLaunch::Restored, None),
+            Ok(ref keep) if !keep.is_open()
+        ),
+        "a run with no data folder opens no store and no error"
+    );
+    let file = folder.0.with_extension("file");
+    std::fs::write(&file, b"not a folder").expect("write the file");
+    let under = file.join("data");
+    let refused = Keep::try_open_in(LastLaunch::Restored, Some(&under));
+    let _ = std::fs::remove_file(&file);
+    assert!(
+        matches!(refused, Err(OpenError::Folder(_))),
+        "a folder under a file did not report it: {refused:?}"
+    );
     drop(held);
     assert!(
         open(LastLaunch::Restored, &folder.0).is_open(),
         "the store did not open again once its holder closed"
     );
+}
+
+#[test]
+fn a_store_opens_once_its_holder_lets_go() {
+    let folder = Folder::new("let-go");
+    let held = open(LastLaunch::Restored, &folder.0);
+    // The holder lets go a little after the next open starts: that open is
+    // refused (the store is held, not closing) and tried again until it
+    // opens. A stop of the process only makes it try more.
+    let holder = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        drop(held);
+    });
+    assert!(
+        open(LastLaunch::Restored, &folder.0).is_open(),
+        "the store did not open once its holder let go"
+    );
+    holder.join().expect("the holder's thread");
 }
 
 #[test]

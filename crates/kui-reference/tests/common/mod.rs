@@ -1,18 +1,23 @@
-//! Shared test helpers for `kui-reference` integration suites (`headless` and
-//! `allocations`): widget geometry walker, snapshot seeding for fresh-window
-//! incremental equivalence checks, and harness spawning.
+//! Shared test helpers for `kui-reference` integration suites (`headless`,
+//! `allocations`, `keep` and `keep_read_only`): widget geometry walker,
+//! snapshot seeding for fresh-window incremental equivalence checks, harness
+//! spawning, and opening the app's store again while its last one closes.
 
 #![allow(dead_code)]
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use kui::app::CoreWindow;
+use kui::app::{CoreWindow, LastLaunch};
 use kui::core::node::{NodeFlags, NodeId, NodeKind};
+use kui::persist::OpenError;
 use kui::prelude::*;
 use kui::testing::{Env, Harness, Tapped, fonts_for, tap};
 use kui::theme::Themes;
 use kui::widgets::AppRoot;
-use kui_reference::{Reference, app, format_count};
+use kui_reference::{Keep, Reference, app, format_count};
 
 /// Plain snapshot of `RA0`'s model and scroll state, used to seed a fresh
 /// window for incremental-equals-fresh comparisons.
@@ -186,4 +191,43 @@ pub fn spawn_app(
         .expect("window root is AppRoot<Reference>")
         .component();
     (harness, screen, themes.expect("the setup ran"), tapped)
+}
+
+/// The most running time [`open`] tries again for.
+const NO_HURRY: Duration = Duration::from_mins(1);
+
+/// [`Keep::try_open_in`] over `dir`, tried again while the folder's store
+/// is still closing: the last launch dropped its last handle as it ended,
+/// and a pass of the save thread closes it, which a loaded or stopped
+/// machine can run later than an open waits (half a second). At most
+/// [`NO_HURRY`] of running time: each try counts what passed since the last,
+/// but at most a second, so a run the fence stopped counts little of the
+/// stop. Any other error fails the test, and so does a store that does not
+/// open for a launch that keeps a session.
+pub fn open(last: LastLaunch, dir: &Path) -> Keep {
+    let (mut ran, mut at) = (Duration::ZERO, Instant::now());
+    loop {
+        match Keep::try_open_in(last, Some(dir)) {
+            Ok(keep) => {
+                assert_eq!(
+                    keep.is_open(),
+                    last != LastLaunch::Off,
+                    "the store in {} is open: {}, for a launch found as {last:?}",
+                    dir.display(),
+                    keep.is_open()
+                );
+                return keep;
+            }
+            Err(OpenError::AlreadyOpen) if ran < NO_HURRY => {
+                thread::sleep(Duration::from_millis(5));
+                let now = Instant::now();
+                ran += now.duration_since(at).min(Duration::from_secs(1));
+                at = now;
+            }
+            Err(e) => panic!(
+                "the store in {} did not open after {ran:?} of tries: {e:?}",
+                dir.display()
+            ),
+        }
+    }
 }
