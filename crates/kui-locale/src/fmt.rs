@@ -10,7 +10,7 @@
 
 use std::cmp::Ordering;
 
-use crate::facts::{Affix, Currency, Entry, Locale, Style};
+use crate::facts::{Affix, Currency, Entry, Locale, Style, code_text};
 use crate::figure::{AFFIX_MAX, BODY_MAX, Figure};
 use crate::fixed::POW10;
 use crate::raw::NumberStyle;
@@ -482,21 +482,17 @@ fn put_affixes(
     display: CurrencyDisplay,
     letter: Option<&str>,
 ) {
-    let letters = currency.map(|(code, _)| code.letters());
-    // A code that is no text shows as `Currency`'s `Display` does.
-    let code = letters
-        .as_ref()
-        .map(|l| std::str::from_utf8(l).unwrap_or("???"))
-        .unwrap_or_default();
+    // Read only where a code is written; it shows as `Currency`'s `Display`.
+    let letters = currency.map_or([0; 3], |(code, _)| code.letters());
+    let code = || code_text(&letters);
     let shown = match (currency, display) {
         (None, _) => None,
         (Some(_), CurrencyDisplay::Hidden) => Some(("", [true, true])),
-        (Some((_, entry)), CurrencyDisplay::Symbol) if !style.iso => {
-            Some(entry.map_or((code, [false, false]), |e| {
-                (locale.text(e.symbol), e.edges())
-            }))
-        }
-        (Some(_), _) => Some((code, [false, false])),
+        (Some((_, entry)), CurrencyDisplay::Symbol) if !style.iso => Some(entry.map_or_else(
+            || (code(), [false, false]),
+            |e| (locale.text(e.symbol), e.edges()),
+        )),
+        (Some(_), _) => Some((code(), [false, false])),
     };
     for (i, affix) in affixes.iter().enumerate() {
         let prefix = i == 0;
@@ -524,7 +520,7 @@ fn put_affixes(
                             &mut w,
                             text,
                             usize::from(slot),
-                            (code, [false, false]),
+                            (code(), [false, false]),
                             prefix,
                         )
                     }

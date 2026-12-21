@@ -64,10 +64,20 @@ impl Currency {
     }
 }
 
+/// A code's letters as text; `???` for a code that is not ASCII, so a code
+/// brings a figure no text its locale does not write
+/// ([`figure::digit_byte`]).
+pub(crate) fn code_text(letters: &[u8; 3]) -> &str {
+    if letters.is_ascii() {
+        std::str::from_utf8(letters).unwrap_or("???")
+    } else {
+        "???"
+    }
+}
+
 impl fmt::Display for Currency {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let letters = self.letters();
-        f.write_str(std::str::from_utf8(&letters).unwrap_or("???"))
+        f.write_str(code_text(&self.letters()))
     }
 }
 
@@ -1086,6 +1096,7 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
 
     // The numbers' marks as written, after every fallback.
     let [decimal, grouping] = marks[0];
+    text.shrink_to_fit();
     let facts = Facts {
         id,
         language,
@@ -1109,10 +1120,7 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         compact,
         compact_money,
         dates,
-        text: {
-            text.shrink_to_fit();
-            text
-        },
+        text,
     };
     let locale = Locale {
         epoch: EPOCH.fetch_add(1, Ordering::Relaxed),

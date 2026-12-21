@@ -548,8 +548,9 @@ fn route(
 /// algorithm orders its parts. An affix joins only when it is written in
 /// marks, which are never right-to-left, and a body is shaped with the
 /// affixes it joins: a figure whose affixes both join pays one compare. One
-/// with an affix apart (a currency, a day period) tests its digits and
-/// scans that affix's bytes ([`kui_locale::AFFIX_MAX`] at most).
+/// with an affix apart (a currency, a day period) pays two bit tests more;
+/// only a locale that writes right-to-left text has that affix's bytes
+/// read ([`kui_locale::AFFIX_MAX`] at most).
 ///
 /// [`DigitSystem::is_rtl`]: kui_locale::DigitSystem::is_rtl
 #[inline]

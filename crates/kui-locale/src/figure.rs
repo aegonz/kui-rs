@@ -269,6 +269,11 @@ const fn holds_rtl(bytes: &[u8], len: usize) -> bool {
     let len = if len < bytes.len() { len } else { bytes.len() };
     let mut i = 0;
     while i < len {
+        // Every lead byte below is 0xD6 or more: most text ends here.
+        if bytes[i] < 0xd6 {
+            i += 1;
+            continue;
+        }
         let (b1, b2) = (byte_at(bytes, len, i + 1), byte_at(bytes, len, i + 2));
         let rtl = match bytes[i] {
             // U+0590..=U+07FF (U+061C ARABIC LETTER MARK too).
@@ -398,6 +403,10 @@ impl Figure {
     #[inline]
     #[must_use]
     pub const fn has_rtl_affix(&self) -> bool {
+        debug_assert!(
+            self.digits & WRITES_RTL != 0 || !self.scan_affixes(),
+            "an affix holds right-to-left text its locale does not write"
+        );
         self.digits & WRITES_RTL != 0 && self.scan_affixes()
     }
 
@@ -672,8 +681,69 @@ mod tests {
             let mut other = figure;
             other.digits ^= WRITES_RTL;
             assert_eq!(figure, other, "{id}: the bit is no part of the text");
+            assert_eq!(hash(&figure), hash(&other), "{id}: nor of its hash");
         }
         assert_eq!(Locale::ascii().figure_digits(), 0);
+    }
+
+    fn hash(figure: &Figure) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        figure.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Any one text of a locale sets the bit: each alone, in a locale that
+    /// writes no other right-to-left text, so a scan that misses one of
+    /// them is seen.
+    #[test]
+    fn right_to_left_text_from_any_source_is_found() {
+        use crate::testing::fixture;
+        use crate::{
+            CivilDate, CivilDateTime, Currency, DateForm, Fixed, Fmt, Locale, NumberStyle, Sign,
+            date_figure,
+        };
+        let alef = "\u{5d0}";
+        let ils = Currency::code(*b"ILS");
+        let (number, money) = (
+            Fmt::number(Fixed::new(-12, 0)),
+            Fmt::money(Fixed::new(1, 0), ils),
+        );
+        for (what, builder, fmt) in [
+            ("minus", Locale::builder().signs("\u{200f}-", "+"), number),
+            (
+                "plus",
+                Locale::builder().signs("-", "\u{200f}+"),
+                Fmt::number(Fixed::new(12, 0)).sign(Sign::Always),
+            ),
+            (
+                "affix",
+                Locale::builder().affixes(NumberStyle::Decimal, ["", ""], ["-", alef]),
+                number,
+            ),
+            (
+                "symbol",
+                Locale::builder().add_currency(ils, alef, 2, [false, false]),
+                money,
+            ),
+            (
+                "compact letter",
+                Locale::builder().compact(Some([alef; 4])),
+                Fmt::compact(Fixed::new(12_000, 0)),
+            ),
+        ] {
+            assert!(fmt.figure(&builder.build().0).has_rtl_affix(), "{what}");
+        }
+        let at = CivilDate::new(2026, 3, 14).and_then(|day| CivilDateTime::new(day, 15, 9, 0, 0));
+        let at = at.expect("an afternoon");
+        let mut raw = fixture("en_US").raw;
+        raw.pm = "\u{645}".to_owned();
+        let time = date_figure(at, DateForm::Time, &Locale::from_raw(&raw).0);
+        assert!(time.expect("a time").has_rtl_affix(), "day period");
+        // A date's figures write the digits without the Arabic marks.
+        let ar = Locale::from_raw(&fixture("ar_EG").raw).0;
+        let time = date_figure(at, DateForm::Time, &ar).expect("a time");
+        assert_eq!(Some(time.digits()), DigitSystem::from_zero('\u{660}'));
     }
 
     /// The digit zeros whose Bidi_Class is R or AL (UnicodeData.txt): N'Ko

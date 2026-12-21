@@ -525,6 +525,13 @@ fn signs_and_symbols() {
         text(Fmt::money(fx(-12_345, 1), odd), &Locale::ascii()),
         "-??? 1,234.50"
     );
+    // Nor does one that is text but no code: U+FDFC, the rial sign, would
+    // bring a figure right-to-left text its locale does not write.
+    let sign = Currency::code([0xef, 0xb7, 0xbc]);
+    assert_eq!(sign.to_string(), "???");
+    let figure = Fmt::money(fx(12_345, 1), sign).figure(&en);
+    assert_eq!(figure.to_string(), "???\u{a0}1,234.50");
+    assert!(!figure.has_rtl_affix());
     // No symbol: the spaces beside its place go too.
     assert_eq!(
         text(
