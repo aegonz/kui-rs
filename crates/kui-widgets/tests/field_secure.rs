@@ -898,6 +898,71 @@ fn a_password_field_refuses_cut_and_copy_and_takes_a_paste() {
     assert_eq!(rig.value().text(), "", "positive control: a cut deletes");
 }
 
+/// A password put in another's place (a sign-in form emptied after a
+/// refusal, by `FieldState::edit` or through the value's cell) is as
+/// secret as the one before it, whichever way it could leave: Cut and Copy
+/// beep and put nothing on the clipboard; the host's text system hears
+/// bullets; Undo brings no text back, then or once the field shows its
+/// text; and the value's `Debug`, as a log line or a crash report prints
+/// it, hides the text.
+#[test]
+fn a_replaced_password_is_as_secret() {
+    for through_the_cell in [false, true] {
+        let why = format!("through the cell: {through_the_cell}");
+        let mut rig = Rig::new(true, "hunter2");
+        rig.focus(rig.password);
+        let st = rig.st;
+        let replaced = rig.phases.lease().update(st, |login, marks| {
+            let put = |value: &mut FieldValue| *value = FieldValue::with_text("swordfish");
+            if through_the_cell {
+                login.password.value.edit(marks, put);
+            } else {
+                login.password.edit(marks, put);
+            }
+        });
+        assert!(replaced.is_some(), "the form");
+        // Before a frame paints the new value: a log line the app writes
+        // in the same handler hides it.
+        if !through_the_cell {
+            let printed = format!("{:?}", rig.value());
+            assert!(!printed.contains("swordfish"), "at once: {printed}");
+        }
+        let _ = rig.phases.take_beep();
+        let all = rig.menu(Command::SelectAll, "");
+        let copy = rig.menu(Command::Copy, "");
+        rig.send(&[all, copy]);
+        assert_eq!(rig.phases.take_clipboard(), None, "{why}: at once");
+        assert!(rig.phases.take_beep(), "{why}: at once");
+        assert_eq!(rig.value().text(), "swordfish", "{why}");
+        assert!(rig.value().is_secure(), "{why}");
+        let printed = format!("{:?}", rig.value());
+        assert!(!printed.contains("swordfish"), "{why}: {printed}");
+
+        let _ = rig.phases.take_beep();
+        for command in [Command::Copy, Command::Cut] {
+            rig.select_all();
+            let input = rig.menu(command, "");
+            rig.send(&[input]);
+            assert_eq!(rig.phases.take_clipboard(), None, "{why}: {command:?}");
+            assert!(rig.phases.take_beep(), "{why}: {command:?} beeps");
+            assert_eq!(rig.value().text(), "swordfish", "{why}: {command:?}");
+        }
+        let own = rig.own_answer(Some(&rig.props(true))).expect("an answer");
+        assert!(own.secure && own.window_len > 0, "{why}");
+        let bullet = ImeSnapshotLocal::BULLET;
+        assert!(own.window.iter().all(|&unit| unit == bullet), "{why}");
+
+        rig.type_keys("x");
+        let typed = rig.value().text().to_owned();
+        for shown in [false, true] {
+            rig.set_secure(!shown);
+            let undo = rig.menu(Command::Undo, "");
+            rig.send(&[undo]);
+            assert_eq!(rig.value().text(), typed, "{why}: Undo, shown: {shown}");
+        }
+    }
+}
+
 /// One warm interaction: its name and what it does to the rig.
 type Check<'a> = (&'a str, &'a dyn Fn(&mut Rig));
 

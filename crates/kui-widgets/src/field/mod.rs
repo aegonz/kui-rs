@@ -640,9 +640,13 @@ impl FieldState {
 
     /// Mutate the underlying [`FieldValue`] in place and mark readers.
     pub fn edit<R>(&mut self, marks: &mut Marks, f: impl FnOnce(&mut FieldValue) -> R) -> R {
-        let before = self.value.current().mark();
+        let value = self.value.current();
+        let (before, secure) = (value.mark(), value.is_secure());
         let out = self.value.edit(marks, |value| {
             let out = f(value);
+            // Whether the text is hidden is the field's to say, not the
+            // value's: one put in another's place is as secret.
+            value.secure = secure;
             if value.instance != before.instance {
                 // Another value, maybe one the field's history saw before
                 // (taken out and put back): the write counts as an edit, so
@@ -771,6 +775,10 @@ mod sealed {
         /// state: the source names the state the write is queued against,
         /// and an index lens is never followed.
         fn report(&self, cx: &mut PaintCx<'_>, node: NodeId, report: TextUndo);
+        /// Whether the field is a password field, into its value again,
+        /// from its Paint: the value was replaced through its cell, and a
+        /// new one says it is not secure.
+        fn secure_again(&self, cx: &mut PaintCx<'_>, secure: bool);
         #[cfg(debug_assertions)]
         fn claim_mount(&self, cx: &mut PlaceCx<'_>, live: Arc<AtomicBool>);
     }
@@ -835,6 +843,10 @@ mod sealed {
             cx.update(*self, move |_, marks| marks.text_undo_replace(node, report));
         }
 
+        fn secure_again(&self, cx: &mut PaintCx<'_>, secure: bool) {
+            cx.update(*self, move |field, marks| set_secure(field, marks, secure));
+        }
+
         #[cfg(debug_assertions)]
         fn claim_mount(&self, cx: &mut PlaceCx<'_>, live: Arc<AtomicBool>) {
             cx.update(*self, move |field, _marks| {
@@ -874,6 +886,13 @@ mod sealed {
         fn report(&self, cx: &mut PaintCx<'_>, node: NodeId, report: TextUndo) {
             cx.update(self.state(), move |_, marks| {
                 marks.text_undo_replace(node, report)
+            });
+        }
+
+        fn secure_again(&self, cx: &mut PaintCx<'_>, secure: bool) {
+            let lens = *self;
+            cx.update(lens.state(), move |state, marks| {
+                set_secure(lens.get_mut(state), marks, secure);
             });
         }
 
@@ -943,6 +962,13 @@ mod sealed {
         fn report(&self, cx: &mut PaintCx<'_>, node: NodeId, report: TextUndo) {
             cx.update(self.state(), move |_, marks| {
                 marks.text_undo_replace(node, report)
+            });
+        }
+
+        fn secure_again(&self, cx: &mut PaintCx<'_>, secure: bool) {
+            let lens = *self;
+            cx.update(lens.state(), move |state, marks| {
+                set_secure(lens.get_mut(state), marks, secure);
             });
         }
 
@@ -2032,6 +2058,7 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         cx: &mut PaintCx<'_>,
         node: NodeId,
         source: Src,
+        secure: bool,
         value: &FieldValue,
     ) where
         Src: FieldSource,
@@ -2044,6 +2071,11 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         // with no key (design 2.1 §3.3).
         if let Some(report) = self.history.behind(Now::of(value)) {
             source.report(cx, node, report);
+        }
+        // One put in another's place through its cell is not marked secure:
+        // Place marks it, and does not run for a value.
+        if value.is_secure() != secure {
+            source.secure_again(cx, secure);
         }
     }
 
@@ -2866,7 +2898,11 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
             self.scratch_text.clear();
             {
                 let lease = cx.lease();
-                if let Some(state) = source.get(lease) {
+                // By the field's own rule too: a value written into its cell
+                // is not marked secure until Place has laid the field out.
+                if !self.secure
+                    && let Some(state) = source.get(lease)
+                {
                     self.scratch_text.push_str(state.get(lease).selected_text());
                 }
             }
@@ -3077,7 +3113,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
         let field = rd.widget::<TextField<Src, OnChg, OnSub, OnBlur>>();
         let look = field.look;
         let value = field.source.read(rd).read(rd);
-        self.follow_value(cx, rd.node(), field.source, value);
+        self.follow_value(cx, rd.node(), field.source, field.secure, value);
 
         if !field.enabled && !cx.is_recheck() {
             self.dragging = false;
