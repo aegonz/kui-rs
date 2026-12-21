@@ -23,8 +23,9 @@
 //!   kept from the last. Called on this thread, with no store and no
 //!   write. Each pull is read alone (the window's frame before it is
 //!   not), less what the counters' own read costs. Bar: [`PULL_BAR`]
-//!   instructions a pull. It allocates (the file's window and entry
-//!   names), on the save thread only.
+//!   instructions a pull. It allocates nothing once the window and its
+//!   entries are in the file (keys up to 250 bytes, as here): a pull
+//!   updates their values in place.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample after
 //! a warm-up, counted on this thread, so its counts are exact; perfcheck
@@ -74,16 +75,16 @@ const TRIES: usize = 4;
 
 /// The most frame-thread instructions the session adds to a frame that
 /// changes one value: on minus off, medians. Optimized builds read 503 in
-/// each of three runs; debug builds (the test profile) 807 in each of
-/// three, and hold a bar of their own.
-const WRITE_BAR: u64 = if cfg!(debug_assertions) { 1_200 } else { 750 };
+/// each of four runs; debug builds (the test profile) 807, and hold a bar
+/// of their own. Each bar in this file is its reading with a quarter added.
+const WRITE_BAR: u64 = if cfg!(debug_assertions) { 1_010 } else { 630 };
 /// The most instructions a turn that changed nothing takes (optimized
-/// builds: they read 87 in each of twelve runs).
-const TURN_BAR: u64 = 130;
+/// builds: they read 90 in each of four runs).
+const TURN_BAR: u64 = 113;
 /// The most instructions a pull and its serialization take, less the
-/// counters' own read (optimized builds: they read 38,021, 38,039,
-/// 38,041, 38,021, 38,039 and 38,039).
-const PULL_BAR: u64 = 57_000;
+/// counters' own read (optimized builds: they read 36,205, 36,205, 36,206
+/// and 36,205, with no allocation).
+const PULL_BAR: u64 = 45_300;
 
 /// The build's profile, as the bars name it.
 const PROFILE: &str = if cfg!(debug_assertions) {
