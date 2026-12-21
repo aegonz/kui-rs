@@ -365,12 +365,17 @@ impl Window {
             && held.base == map.base
             && match held.thinned {
                 None => whole && held.smoothed == smooth_whole.then_some(scale.rounded),
+                // A zoom inside the margin moves the density across the
+                // smoothing limit too, so that is asked again of the points
+                // it was asked of when they were written.
                 Some((k, kept)) => {
+                    let thinned = held.smoothed.map_or(&self.points, |_| &self.raw);
+                    let smooth = self.smooth && sparse_points(thinned, scale.px_per_unit[0]);
                     !whole
                         && k == scale.bucket
                         && kept[0] <= start
                         && end <= kept[1]
-                        && held.smoothed.is_none_or(|cut| cut == scale.rounded)
+                        && held.smoothed == smooth.then_some(scale.rounded)
                 }
             }
         {
@@ -406,7 +411,7 @@ impl Window {
         let smooth = if whole {
             smooth_whole
         } else {
-            self.smooth && self.sparse_written(scale.px_per_unit[0])
+            self.smooth && sparse_points(&self.points, scale.px_per_unit[0])
         };
         if smooth {
             self.smooth_written(scale.rounded.map(|k| 2.0f64.powi(k)));
@@ -424,18 +429,6 @@ impl Window {
         self.points()
     }
 
-    /// Whether the points written hold at most half a point a px.
-    fn sparse_written(&self, px_per_x: f64) -> bool {
-        match (self.points.first(), self.points.last()) {
-            (Some(a), Some(b)) => sparse(
-                self.points.len(),
-                f64::from(b[0]) - f64::from(a[0]),
-                px_per_x,
-            ),
-            _ => false,
-        }
-    }
-
     /// Smooths the points written, cut for `px_per_unit` of x and y.
     fn smooth_written(&mut self, px_per_unit: [f64; 2]) {
         let reserved = self.raw.capacity();
@@ -444,6 +437,18 @@ impl Window {
         warn_grew("series window (smooth)", self.raw.len(), reserved);
         self.points.clear();
         smooth::flatten(&self.raw, px_per_unit, &mut self.tangents, &mut self.points);
+    }
+}
+
+/// [`sparse`] of `points`, by their first and last x.
+fn sparse_points(points: &[[f32; 2]], px_per_x: f64) -> bool {
+    match points {
+        [first, .., last] => sparse(
+            points.len(),
+            f64::from(last[0]) - f64::from(first[0]),
+            px_per_x,
+        ),
+        _ => false,
     }
 }
 

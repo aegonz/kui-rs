@@ -511,6 +511,39 @@ fn a_smooth_window_keeps_its_points_through_a_resize() {
     assert_eq!((stats.writes, stats.kept), (2, 1));
 }
 
+/// A zoom inside a thinned window's margin moves its density across the
+/// smoothing limit and keeps its buckets: the line is smoothed, or straight,
+/// as a window that holds nothing yet draws it, whatever it showed before.
+#[test]
+fn a_zoom_inside_the_margin_smooths_as_a_fresh_window_does() {
+    // One point every 0.7 units, and a plot 1,000 px wide: a view of 420
+    // units holds 0.6 points a px, one of 320 units 0.46. Buckets are 2^-6
+    // units wide for both.
+    let mut rng = Rng(12);
+    let s = series((0..10_000).map(|i| (f(i) * 0.7, rng.unit())));
+    let view = |base: &mut Base, units: f64| {
+        let x = 3_000.0 - units / 2.0..3_000.0 + units / 2.0;
+        base.follow([0.0, 0.0, 1_000.0, 100.0], x, 0.0..1.0)
+    };
+    for (from, to) in [(420.0, 320.0), (320.0, 420.0)] {
+        let mut base = Base::new();
+        let mut live = Window::for_series(&s, 1_000.0).smooth(true);
+        s.window(&mut live, &view(&mut base, from), DRAW_1X);
+        assert!(!live.stats().whole);
+        assert_eq!(live.stats().smoothed, from < 350.0, "{from} units");
+        let map = view(&mut base, to);
+        s.window(&mut live, &map, DRAW_1X);
+        assert_eq!(live.stats().smoothed, to < 350.0, "{from} to {to} units");
+        let mut fresh = Window::for_series(&s, 1_000.0).smooth(true);
+        s.window(&mut fresh, &map, DRAW_1X);
+        assert_eq!(live.stats().smoothed, fresh.stats().smoothed);
+        // The same view again writes nothing.
+        let writes = live.stats().writes;
+        s.window(&mut live, &map, DRAW_1X);
+        assert_eq!(live.stats().writes, writes, "{from} to {to}, again");
+    }
+}
+
 /// The base stays within reach of a pan and moves past it.
 #[test]
 fn the_base_moves_only_past_its_reach() {
