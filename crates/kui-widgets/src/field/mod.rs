@@ -404,13 +404,13 @@ impl FieldValue {
     /// undo, during a composition, or when the text no longer holds what
     /// the group did (the history is then cleared).
     pub(crate) fn undo(&mut self, history: &mut TextHistory) -> Option<Applied> {
-        let applied = history.undo(&mut self.buffer, &PlainLine)?;
+        let applied = history.undo(&mut self.buffer)?;
         Some(self.applied(applied))
     }
 
     /// Redo `history`'s group undone last, as [`Self::undo`].
     pub(crate) fn redo(&mut self, history: &mut TextHistory) -> Option<Applied> {
-        let applied = history.redo(&mut self.buffer, &PlainLine)?;
+        let applied = history.redo(&mut self.buffer)?;
         Some(self.applied(applied))
     }
 

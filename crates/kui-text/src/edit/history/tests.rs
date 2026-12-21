@@ -70,11 +70,11 @@ impl Rig {
     }
 
     fn undo(&mut self) -> Option<Applied> {
-        self.history.undo(&mut self.buffer, &PlainLine)
+        self.history.undo(&mut self.buffer)
     }
 
     fn redo(&mut self) -> Option<Applied> {
-        self.history.redo(&mut self.buffer, &PlainLine)
+        self.history.redo(&mut self.buffer)
     }
 
     fn text(&self) -> &str {

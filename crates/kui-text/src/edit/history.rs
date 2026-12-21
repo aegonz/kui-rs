@@ -278,13 +278,11 @@ impl TextHistory {
     /// composition, or when the text no longer holds what the group
     /// inserted (the history is then cleared).
     ///
-    /// `_map` is the caret map [`EditBuffer::apply`] takes; a group keeps
-    /// its selections as offsets, so it is not read yet.
-    pub fn undo(
-        &mut self,
-        buffer: &mut EditBuffer,
-        _map: &(impl CaretMap + ?Sized),
-    ) -> Option<Applied> {
+    /// It takes no caret map, unlike [`EditBuffer::apply`]: the selection
+    /// it puts back was a caret of exactly the text it puts back (the
+    /// group kept it as offsets when the map placed it), and it splices
+    /// only where the text still holds what it replaces.
+    pub fn undo(&mut self, buffer: &mut EditBuffer) -> Option<Applied> {
         if self.composing.is_some() || buffer.marked.is_some() {
             return None;
         }
@@ -304,12 +302,9 @@ impl TextHistory {
     }
 
     /// Redo the newest undone group into `buffer`: its inserted bytes back,
-    /// and the selection after it. `None` as [`Self::undo`].
-    pub fn redo(
-        &mut self,
-        buffer: &mut EditBuffer,
-        _map: &(impl CaretMap + ?Sized),
-    ) -> Option<Applied> {
+    /// and the selection after it. `None` as [`Self::undo`], and with no
+    /// caret map for the same reason.
+    pub fn redo(&mut self, buffer: &mut EditBuffer) -> Option<Applied> {
         if self.redo == 0 || self.composing.is_some() || buffer.marked.is_some() {
             return None;
         }
