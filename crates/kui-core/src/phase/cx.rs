@@ -640,9 +640,10 @@ impl Queue {
         }
     }
 
-    /// Room in the order for `asks` entries, at the end of a frame that
-    /// mounted (F-746): a window with more nodes than it declared grows it
-    /// in the frame that mounts them, not in its first resize.
+    /// Room in the order for `asks` entries, when the awake high-water
+    /// passes the room it has (F-746, `Phases::fit_awake_room`): a window
+    /// with more nodes awake than it declared grows it in the frame that
+    /// shows them, not in its first resize.
     pub(crate) fn fit(&mut self, asks: usize) {
         super::reserve_to(&mut self.order, asks);
     }

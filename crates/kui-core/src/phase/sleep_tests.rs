@@ -1936,7 +1936,7 @@ fn unmounting_a_whole_sleeping_page_keeps_awake_and_room_kept() {
 }
 
 #[test]
-fn waking_past_shown_grows_frame_lists_at_frame_end() {
+fn waking_past_shown_grows_frame_lists_in_its_frame() {
     let config = Config {
         nodes: 512,
         ..Config::default().with_shown(64)
@@ -2000,6 +2000,133 @@ fn waking_past_shown_grows_frame_lists_at_frame_end() {
         assert!(cap >= 104, "awake list {i} did not grow: {cap}");
     }
     phases.tree.check_awake();
+}
+
+/// Every frame list the awake count sizes: [`awake_capacities`], then the
+/// Props order and the moves' walk.
+fn frame_capacities(phases: &Phases) -> Vec<usize> {
+    let mut all = awake_capacities(phases).to_vec();
+    all.push(phases.queue.room().1);
+    all.push(phases.walk.capacity());
+    all
+}
+
+/// What one reserve of `want` entries gives a list of capacity `had`: the
+/// list as it was when it holds them already, else the larger of `want`
+/// and twice `had` (std's growth). A list a frame grew by pushing past it,
+/// a doubling at a time, ends at `had` times a power of two instead.
+fn one_reserve(had: usize, want: usize) -> usize {
+    if had >= want { had } else { want.max(2 * had) }
+}
+
+#[test]
+fn the_first_wake_past_shown_reserves_each_frame_list_once() {
+    let config = Config {
+        nodes: 2048,
+        ..Config::default().with_shown(64)
+    };
+    let mut phases = Phases::new(config, || {}, Page);
+    phases.set_viewport(800, 600, 1.0);
+    let st = insert_cells(&mut phases);
+    let (deck, p1) = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let deck = lease
+            .mount(
+                Some(root),
+                At::End,
+                PLAIN,
+                TwoPassDeck {
+                    st,
+                    show_both: false,
+                },
+            )
+            .unwrap();
+        let p0 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        let p1 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        for _ in 0..50 {
+            lease
+                .mount(Some(p0), At::End, PAINTS, Row::new(st))
+                .unwrap();
+        }
+        (deck, p1)
+    };
+    let mut delta = FrameDelta::new();
+    step_frame(&mut phases, &mut delta);
+    // A page far past `shown`, mounted asleep: no frame has listed it.
+    {
+        let mut lease = phases.lease();
+        for _ in 0..1000 {
+            lease
+                .mount(Some(p1), At::End, PAINTS, Row::new(st))
+                .unwrap();
+        }
+    }
+    step_frame(&mut phases, &mut delta);
+    assert_eq!(phases.tree.paint.awake(), 53);
+    let had = frame_capacities(&phases);
+
+    // Its first wake, beside the page that was shown.
+    phases
+        .tree
+        .body_mut::<TwoPassDeck>(deck)
+        .expect("deck")
+        .show_both = true;
+    phases.lease().update(st, |c, m| c.shown[0].set(m, 1));
+    step_frame(&mut phases, &mut delta);
+    assert_eq!(phases.tree.paint.awake(), 1054);
+    let awake = phases.tree.paint.awake_high_water() as usize;
+    let slots = phases.tree.table.slots() as usize;
+    let switch = (2 * awake).min(slots);
+    let props = crate::paint::props_asks(awake);
+    // [`awake_capacities`]'s order: the Work lists, the Painter's, then
+    // Layout's touched, resized, moved and paint_moved; then the Props
+    // order and the walk.
+    let want = [
+        awake, awake, awake, awake, awake, awake, awake, awake, awake, awake, awake, switch,
+        switch, awake, awake, props, awake,
+    ];
+    let got = frame_capacities(&phases);
+    let grown: Vec<String> = had
+        .iter()
+        .zip(&want)
+        .zip(&got)
+        .enumerate()
+        .filter(|&(_, ((&had, &want), &got))| got != one_reserve(had, want))
+        .map(|(i, ((had, want), got))| format!("list {i}: {had} grew to {got}, not to {want}"))
+        .collect();
+    assert!(
+        grown.is_empty(),
+        "frame lists not grown by one reserve: {grown:#?}"
+    );
+    let _ = p1;
+    phases.tree.check_awake();
+}
+
+#[test]
+fn an_awake_count_past_the_table_reserves_no_more_than_its_slots() {
+    let config = Config {
+        nodes: 512,
+        ..Config::default().with_shown(64)
+    };
+    let mut phases = Phases::new(config, || {}, Page);
+    phases.set_viewport(800, 600, 1.0);
+    let mut delta = FrameDelta::new();
+    step_frame(&mut phases, &mut delta);
+    let slots = phases.tree.table.slots() as usize;
+    // A miscount no path makes today: the room it asks for stays within
+    // the table, which bounds what can be awake.
+    if phases.tree.paint.note_awake_added(100_000) {
+        phases.tree.work.awake_grew = true;
+    }
+    phases.fit_room();
+    phases.tree.paint.note_awake_removed(100_000);
+    for (i, cap) in frame_capacities(&phases).into_iter().enumerate() {
+        assert!(
+            cap <= slots.max(128),
+            "frame list {i} reserved {cap} for a table of {slots} slots"
+        );
+    }
 }
 
 struct MultiQuad {

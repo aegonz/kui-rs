@@ -695,9 +695,10 @@ impl Layout {
     }
 
     /// Room for `awake` nodes (and `(2 * awake).min(slots)` for `touched` and
-    /// `resized`, which hold both hidden and shown pages during a switch) at
-    /// the end of a frame that mounted or grew awake high-water (F-746): a
-    /// window grows them in that frame, not in its first resize or crossing.
+    /// `resized`, which hold both hidden and shown pages during a switch)
+    /// when the awake high-water passes the room they have (F-746,
+    /// `Phases::fit_awake_room`): a window grows them before the Measure of
+    /// the frame that shows the nodes, not in its first resize or crossing.
     /// A reserve that grows a list doubles it.
     pub(crate) fn fit(&mut self, slots: usize, awake: usize) {
         use super::reserve_to;

@@ -247,6 +247,13 @@ impl Tree {
         } = self;
         let woke = u32::try_from(walk.len()).expect("awake count fits u32");
         if paint.note_awake_added(woke) {
+            // Room first in the lists a wake can fill before its frame's
+            // Measure: the Work lists, which the marks below fill in this
+            // Build, and the painter's. The frame's other lists get theirs
+            // before that Measure (`Phases::fit_awake_room`).
+            let awake = paint.awake_high_water().min(table.slots()) as usize;
+            work.fit_awake(awake);
+            paint.fit_awake(awake);
             work.awake_grew = true;
         }
         for &node in &walk {

@@ -998,8 +998,8 @@ pub(crate) struct Painter {
     /// Highest `awake` seen since the window was made.
     awake_high_water: u32,
     /// Awake count the frame lists are fitted to (`Config::shown_nodes()`
-    /// initially; raised in `Phases::fit_room` when `awake_high_water` passes
-    /// it).
+    /// initially; raised in `Phases::fit_awake_room` when `awake_high_water`
+    /// passes it).
     fitted_awake: u32,
     stats: PaintStats,
     /// Runs a FULL publish pushed as they were kept. Counted only in
@@ -1039,8 +1039,8 @@ impl Painter {
     }
 
     /// Count `count` live nodes becoming awake; returns whether
-    /// `awake_high_water` passed `fitted_awake`, so frame end fits the awake
-    /// lists.
+    /// `awake_high_water` passed `fitted_awake`, so the frame lists get room
+    /// before the next Measure ([`crate::phase::Phases`]'s `fit_awake_room`).
     #[inline]
     pub(crate) fn note_awake_added(&mut self, count: u32) -> bool {
         self.awake = self.awake.checked_add(count).expect("awake count fits u32");
@@ -1050,7 +1050,9 @@ impl Painter {
         self.awake_high_water > self.fitted_awake
     }
 
-    /// Count `count` live awake nodes sleeping or unmounting.
+    /// Count `count` live awake nodes sleeping or unmounting. A miscount
+    /// (none is known) stops at 0 in a release build: a wrapped count
+    /// would ask the frame lists for room for billions of nodes.
     #[inline]
     pub(crate) fn note_awake_removed(&mut self, count: u32) {
         debug_assert!(
@@ -1058,7 +1060,7 @@ impl Painter {
             "awake underflow: {} < {count}",
             self.awake
         );
-        self.awake -= count;
+        self.awake = self.awake.saturating_sub(count);
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -1089,9 +1091,10 @@ impl Painter {
     /// Room for `awake` nodes in the lists a frame fills at most once per
     /// awake node (the segments and keys to write, the origin rows, the
     /// segments to remove: every published node was awake at the previous
-    /// publish boundary) and for their `Props` asks ([`props_asks`]), at the
-    /// end of a frame that mounted or grew awake high-water (F-746): a
-    /// window grows them in that frame, not in a later resize, crossing or
+    /// publish boundary) and for their `Props` asks ([`props_asks`]), when
+    /// the awake high-water passes the room they have (F-746,
+    /// `Phases::fit_awake_room`): a window grows them before the Measure of
+    /// the frame that shows the nodes, not in a later resize, crossing or
     /// unmount. A reserve that grows a list doubles it.
     pub(crate) fn fit_awake(&mut self, awake: usize) {
         use crate::phase::reserve_to;

@@ -270,8 +270,12 @@ pub struct Config {
     /// Nodes the table holds before it allocates.
     pub nodes: usize,
     /// Nodes expected awake in one frame (frame-list reserve). `None` uses
-    /// `nodes`. Clamped to `nodes` at construction; waking or mounting more
-    /// nodes awake grows the frame lists at the end of that frame.
+    /// `nodes`. Clamped to `nodes` at construction. Waking more nodes than
+    /// any frame held awake gives the frame lists room for them in that
+    /// frame, one reserve a list, before they are listed. Mounting them
+    /// grows the lists the mount fills itself (the work lists, the origin
+    /// rows) as it goes, as a mount allocates anyway, and the others before
+    /// the frame's Measure.
     pub shown: Option<usize>,
     /// Property rows the table holds before it allocates.
     pub rows: usize,
@@ -560,8 +564,9 @@ struct Work {
     /// A node was mounted since the last frame's end: that frame fits the
     /// kept lists to the table and refreshes awake room ([`Phases::fit_room`]).
     mounted: bool,
-    /// Awake high-water passed the fitted awake room since the last frame's
-    /// end: packed in the padding beside `mounted` (0 B growth to `Work`).
+    /// Awake high-water passed the fitted awake room since the frame lists
+    /// last got room ([`Phases::fit_awake_room`]): packed in the padding
+    /// beside `mounted` (0 B growth to `Work`).
     awake_grew: bool,
     /// The nodes unmounted since every list's last drop
     /// ([`Self::unmounted`]).
@@ -3868,33 +3873,45 @@ impl Phases {
         frame
     }
 
-    /// The end of a frame that mounted (in it or since the last frame): the
-    /// frame lists get room for every slot of the node table, so no later
-    /// frame that lists them all grows one, however the window was built
-    /// (F-746), and the read edges get room past what they hold
-    /// ([`edges::Edges::fit`]); a later frame whose reads need more than
-    /// that still grows an arena. A frame that mounts allocates anyway; one
-    /// that does not tests one flag. With room for the slots already, it
+    /// The end of a frame that mounted (in it or since the last frame), or
+    /// whose awake high-water grew after its last Measure: the kept lists
+    /// (the per-slot check flags, the painter's freed rows) get room for
+    /// every slot of the node table (F-746), the read edges room past what
+    /// they hold ([`edges::Edges::fit`]; a later frame whose reads need
+    /// more still grows an arena), and the frame lists room for the awake
+    /// high-water ([`Self::fit_awake_room`]). A frame that mounts allocates
+    /// anyway; one that does not tests two flags. With room already, it
     /// compares capacities and allocates nothing.
     #[cold]
     #[inline(never)]
     fn fit_room(&mut self) {
-        let mounted = std::mem::take(&mut self.tree.work.mounted);
-        let awake_grew = std::mem::take(&mut self.tree.work.awake_grew);
-        let slots = self.tree.table.slots() as usize;
-        if mounted {
+        if std::mem::take(&mut self.tree.work.mounted) {
+            let slots = self.tree.table.slots() as usize;
             self.tree.work.fit_kept(slots);
             self.tree.paint.fit_kept(slots);
             self.edges.fit(slots);
         }
-        if mounted || awake_grew {
-            let awake = self.tree.paint.awake_high_water() as usize;
-            self.tree.work.fit_awake(awake);
-            self.layout.fit(slots, awake);
-            self.tree.paint.fit_awake(awake);
-            self.queue.fit(crate::paint::props_asks(awake));
-            reserve_to(&mut self.walk, awake);
-        }
+        self.fit_awake_room();
+    }
+
+    /// Room in every frame list for the awake high-water, each node listed
+    /// at most once a list: before the Measure after a Build that woke or
+    /// mounted past it ([`Self::lanes`]), and at the end of a frame that
+    /// mounted. A wake gives the lists it fills itself theirs first
+    /// (`Tree::wake`), so the frame that first shows a page larger than any
+    /// shown before grows each list by one reserve. The high-water is
+    /// clamped to the table's slots, which bound what can be awake.
+    #[cold]
+    #[inline(never)]
+    fn fit_awake_room(&mut self) {
+        self.tree.work.awake_grew = false;
+        let slots = self.tree.table.slots() as usize;
+        let awake = (self.tree.paint.awake_high_water() as usize).min(slots);
+        self.tree.work.fit_awake(awake);
+        self.layout.fit(slots, awake);
+        self.tree.paint.fit_awake(awake);
+        self.queue.fit(crate::paint::props_asks(awake));
+        reserve_to(&mut self.walk, awake);
     }
 
     /// The Place→Paint boundary's wake work, in a window with a wake
@@ -5010,6 +5027,12 @@ impl Phases {
                 if !self.layout.paint_moved.is_empty() {
                     self.paint_moves();
                 }
+            }
+            // A Build that woke or mounted past the awake high-water: the
+            // lists this Measure, Place and Paint fill get room first, one
+            // reserve each, not a doubling at a time as they list the nodes.
+            if lane == MEASURE && self.tree.work.awake_grew {
+                self.fit_awake_room();
             }
             let pass = self.pass(lane, full, delta);
             ran |= lane == PROPS && pass;
