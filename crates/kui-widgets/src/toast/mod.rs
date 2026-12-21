@@ -159,10 +159,15 @@ impl<M> Toast<M> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ToastId(u32);
 
-/// A toast and its id.
+/// A toast, its id, and its card's.
 #[derive(Debug, Clone, PartialEq)]
 struct Entry<M> {
     id: ToastId,
+    /// The card it shows on: its own id's number when it came, kept by a
+    /// toast keyed like it that takes its place ([`Toast::key`]), so the
+    /// card and its keys stay through the replacement (a press on a key
+    /// stays down) and only what changed runs again.
+    card: u32,
     toast: Toast<M>,
 }
 
@@ -249,19 +254,22 @@ impl<M> Toasts<M> {
         }
     }
 
-    /// Show `toast`: in the place of one keyed like it, else in the free
-    /// place nearest the corner, else after those waiting. Its id.
+    /// Show `toast`: in the place of one keyed like it, on its card, else
+    /// in the free place nearest the corner, else after those waiting. Its
+    /// id.
     pub fn push(&mut self, toast: Toast<M>) -> ToastId {
         let id = ToastId(self.next);
         self.next = self.next.wrapping_add(1);
-        let entry = Entry { id, toast };
+        let mut entry = Entry {
+            id,
+            card: id.0,
+            toast,
+        };
         if let Some(key) = entry.toast.key {
             let keyed = |slot: &&mut Entry<M>| slot.toast.key == Some(key);
-            if let Some(slot) = self.places.iter_mut().flatten().find(keyed) {
-                *slot = entry;
-                return id;
-            }
-            if let Some(slot) = self.waiting.iter_mut().find(keyed) {
+            let same = self.places.iter_mut().flatten().find(keyed);
+            if let Some(slot) = same.or_else(|| self.waiting.iter_mut().find(keyed)) {
+                entry.card = slot.card;
                 *slot = entry;
                 return id;
             }
@@ -783,8 +791,9 @@ where
             if old.map(|clock| clock.id) == entry.as_ref().map(|e| e.id) {
                 continue;
             }
-            // A toast replaced in its place keeps the pointer: the new card
-            // stands where the old one did, and the re-test enters it.
+            // A toast replaced in its place keeps the pointer: a keyed one
+            // shows on the same card, and any other's card stands where the
+            // old one did, so the re-test enters it.
             if entry.is_none() {
                 ask |= std::mem::take(&mut self.hovered[place]);
             }
@@ -854,6 +863,8 @@ fn show_place<S, M, A, Mo>(
         return;
     };
     let (id, toast) = (entry.id, &entry.toast);
+    // A key's release acts on the toast shown then: one keyed like the
+    // pressed one may have taken its place on its card.
     let click = |act| ToastClick {
         toasts: host.toasts,
         on_action: host.on_action,
@@ -862,9 +873,11 @@ fn show_place<S, M, A, Mo>(
     };
     let notice = Notice::new(toast.tone, toast.text.share(), host.style).bare();
     let card = ToastCard::<ToastHost<S, M, A, Mo>>::of(node, place);
-    // Keyed by id: a toast that takes a place gets a card of its own, which
-    // the pointer resting there enters afresh.
-    ui.toast_card(card).key(u64::from(id.0)).show(|ui| {
+    // Keyed by the card's number: a toast that takes a freed place gets a
+    // card of its own, which the pointer resting there enters afresh, and a
+    // press on a key of the toast that went fires nothing on it. One keyed
+    // like the toast it replaces keeps that card and its keys.
+    ui.toast_card(card).key(u64::from(entry.card)).show(|ui| {
         let close = click(false);
         match &toast.action {
             Some((label, _)) => {

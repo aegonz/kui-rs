@@ -4,7 +4,8 @@
 //! a page of 10,000 leaves none of it runs (M1). A toast's clock starts
 //! in the Build that shows it: a keyed toast replaced in every frame shows
 //! one life from the last, in four states, and toasts queued behind sticky
-//! ones each show one (design F-1098).
+//! ones each show one (design F-1098). A keyed toast replaced between the
+//! press and the release of one of its keys keeps its card and keys.
 
 use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
@@ -462,6 +463,32 @@ impl Window {
         self.run(ms);
     }
 
+    /// The primary button goes down at `at` at `ms`, and stays down.
+    fn press(&mut self, at: Point, ms: u64) {
+        let stamp = Stamp::at(self.at(ms));
+        self.pending.push(Input::Move { at, stamp });
+        self.pending.push(Input::Down {
+            button: Pointer::Primary,
+            at,
+            modifiers: Modifiers::NONE,
+            stamp,
+        });
+        self.at = at;
+        self.run(ms);
+    }
+
+    /// The primary button comes up where the pointer is, at `ms`.
+    fn release(&mut self, ms: u64) {
+        let stamp = Stamp::at(self.at(ms));
+        self.pending.push(Input::Up {
+            button: Pointer::Primary,
+            at: self.at,
+            modifiers: Modifiers::NONE,
+            stamp,
+        });
+        self.run(ms);
+    }
+
     /// Every one of the window's eight deadlines held by a node of the
     /// page other than the host, due an hour on: the host's arms are
     /// refused. The nodes.
@@ -792,6 +819,73 @@ fn the_action_fires_once_and_removes_its_own_toast() {
     assert_eq!(w.shown(), [(1, fourth)], "the clocks run once it is gone");
     w.idle(2_000 + ms(TOAST_LIFE_WITH_ACTION));
     assert!(w.shown().is_empty());
+}
+
+/// A keyed toast replaced between the press and the release of its action
+/// key ("2 of 3 copied" with a Cancel, updated in every frame) keeps its
+/// card and keys: the release acts on the toast shown then, once, and
+/// closes it. The card is the same node through the replacement.
+#[test]
+fn a_keyed_toast_replaced_mid_press_keeps_its_action_key() {
+    let mut w = Window::new();
+    let first = w.push(
+        Toast::new("1 of 3 copied").key(7).action("Cancel", Msg(1)),
+        0,
+    );
+    assert_eq!(w.shown(), [(0, first)]);
+    let (card, key) = (w.card(0), w.in_card(0, BUTTON));
+    w.press(w.middle(key), 100);
+    let second = w.push(
+        Toast::new("2 of 3 copied").key(7).action("Cancel", Msg(2)),
+        120,
+    );
+    assert_eq!(w.shown(), [(0, second)], "replaced in its place");
+    let kept = (w.card(0) == card, w.in_card(0, BUTTON) == key);
+    w.release(140);
+    assert_eq!(w.heard(), [2], "the current toast's action, once");
+    assert!(w.shown().is_empty(), "and it closes");
+    assert_eq!(kept, (true, true), "the same card and key throughout");
+}
+
+/// The same for the close key, which every toast has: the release closes
+/// the toast shown then and sends nothing.
+#[test]
+fn a_keyed_toast_replaced_mid_press_keeps_its_close_key() {
+    let mut w = Window::new();
+    w.push(Toast::new("1 of 3 copied").key(7), 0);
+    let key = w.in_card(0, GLYPH_KEY);
+    w.press(w.middle(key), 100);
+    let second = w.push(Toast::new("2 of 3 copied").key(7), 120);
+    assert_eq!(w.shown(), [(0, second)], "replaced in its place");
+    let kept = w.in_card(0, GLYPH_KEY) == key;
+    w.release(140);
+    assert!(w.shown().is_empty(), "the release closes it");
+    assert!(w.heard().is_empty(), "and sends nothing");
+    assert!(kept, "the same key throughout");
+}
+
+/// A toast that goes between the press and the release of its action key
+/// takes its card with it: the toast that takes its place gets a card of
+/// its own, and the release fires nothing on it.
+#[test]
+fn a_press_on_a_toast_that_goes_fires_nothing_on_the_next_one() {
+    let mut w = Window::new();
+    let a = w.push(Toast::new("a").action("Undo", Msg(1)).stay(), 0);
+    for n in 0..TOAST_PLACES as u32 {
+        w.push(Toast::new("b").action("Undo", Msg(2 + n)).stay(), 0);
+    }
+    assert_eq!(w.toasts().waiting(), 1, "one waits");
+    let card = w.card(0);
+    w.press(w.middle(w.in_card(0, BUTTON)), 100);
+    w.write(120, |page, marks| {
+        page.toasts.edit(marks, |toasts| toasts.remove(a));
+    });
+    let (place, next) = w.shown()[0];
+    assert!(place == 0 && next != a, "the waiting one took its place");
+    assert_ne!(w.card(0), card, "a card of its own");
+    w.release(140);
+    assert!(w.heard().is_empty(), "nothing fires");
+    assert_eq!(w.shown()[0], (0, next), "it stays");
 }
 
 /// E6-7: the stack's panel takes no press: a press between two toasts, or
