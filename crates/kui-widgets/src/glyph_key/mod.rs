@@ -9,7 +9,7 @@ use kui_core::phase::{Body, CursorCx, EventCx, MeasureCx, PAINT, PaintCx, Rd, la
 
 use crate::button::{Click, Interaction};
 use crate::control::{control_cursor, control_spec};
-use crate::feel::{Finish, Part, PartDraw, paint_part};
+use crate::feel::{Finish, Layout, Part, PartDraw, paint_part};
 use crate::icon::{Glyph, IconSize, paint_icon};
 use crate::kinds;
 use crate::look::{WidgetInput, WidgetProps};
@@ -21,6 +21,19 @@ const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
 /// The smallest side of a key, in points, whatever its recipe's room: a
 /// control's hit target is never under 20 by 20.
 const MIN_SIDE: f32 = 20.0;
+
+/// A key's side, in points: its glyph of `size` and its recipe's vertical
+/// insets, at least the recipe's least width and height and [`MIN_SIDE`],
+/// rounded to whole device pixels at `scale`. A bare notice reads it for
+/// its close key, held or not.
+pub(crate) fn side(layout: &Layout, size: IconSize, scale: f32) -> f32 {
+    let inset = layout.insets.top + layout.insets.bottom;
+    let points = (size.points() + inset)
+        .max(layout.min.width)
+        .max(layout.min.height)
+        .max(MIN_SIDE);
+    (points * scale).round() / scale
+}
 
 /// A small square key showing one of the feel's [`Glyph`]s: a close key,
 /// a clear key.
@@ -123,14 +136,7 @@ pub struct GlyphKeyBody<C> {
 impl<C: Click> Body for GlyphKeyBody<C> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let key = rd.widget::<GlyphKey<C>>();
-        let layout = key.look.layout(rd, Part::MICRO_KEY);
-        let inset = layout.insets.top + layout.insets.bottom;
-        let side = (key.size.points() + inset)
-            .max(layout.min.width)
-            .max(layout.min.height)
-            .max(MIN_SIDE);
-        let scale = cx.scale();
-        let side = (side * scale).round() / scale;
+        let side = side(key.look.layout(rd, Part::MICRO_KEY), key.size, cx.scale());
         cx.constraints().constrain(Size::new(side, side))
     }
 

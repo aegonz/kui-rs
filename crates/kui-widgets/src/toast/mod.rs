@@ -26,7 +26,7 @@ use crate::button::Click;
 use crate::feel::{Finish, Part, PartDraw, State as PartState, paint_part};
 use crate::kinds;
 use crate::look::{Themed, WidgetProps};
-use crate::notice::{NOTICE_HEIGHT, Notice};
+use crate::notice::{Notice, bare_height};
 use crate::popup::{Dismissed, Popup, PopupState};
 use crate::theme::Tone;
 use crate::{Text, Ui, Widget};
@@ -464,7 +464,10 @@ impl<S, M, A, Mo> std::fmt::Debug for ToastHost<S, M, A, Mo> {
 
 impl<S, M, A, Mo> ToastHost<S, M, A, Mo> {
     /// The host of the toasts `toasts` names, sending an action's message
-    /// to `on_action`, their text in `style`, at the bottom right.
+    /// to `on_action`, their text in `style`, at the bottom right. A card is
+    /// as high as an action key in `style`, a one-line style
+    /// ([`TextStyle::single_line`](kui_text::TextStyle::single_line)): a
+    /// text that wraps passes its card.
     #[must_use]
     pub const fn new(
         toasts: Lens<S, Local<Toasts<M>>>,
@@ -895,7 +898,7 @@ fn show_place<S, M, A, Mo>(
     Mo: Copy + PartialEq + Send + 'static,
 {
     let Some(entry) = entry else {
-        let card = ToastCard::<ToastHost<S, M, A, Mo>>::empty(place);
+        let card = ToastCard::<ToastHost<S, M, A, Mo>>::empty(place, host.style);
         // Keys past every id: an id is a `u32`.
         ui.toast_card(card)
             .key(u64::MAX - place as u64)
@@ -913,7 +916,7 @@ fn show_place<S, M, A, Mo>(
         act,
     };
     let notice = Notice::new(toast.tone, toast.text.share(), host.style).bare();
-    let card = ToastCard::<ToastHost<S, M, A, Mo>>::of(node, place);
+    let card = ToastCard::<ToastHost<S, M, A, Mo>>::of(node, place, host.style);
     // Keyed by the card's number: a toast that takes a freed place gets a
     // card of its own, which the pointer resting there enters afresh, and a
     // press on a key of the toast that went fires nothing on it. One keyed
@@ -1013,6 +1016,9 @@ where
 pub(crate) struct ToastCard<H> {
     host: Option<NodeId>,
     place: usize,
+    /// The host's text style: the card stands as high as a bare notice in
+    /// it, empty or not.
+    style: StyleId,
     kind: PhantomData<fn() -> H>,
 }
 
@@ -1026,7 +1032,7 @@ impl<H> Copy for ToastCard<H> {}
 
 impl<H> PartialEq for ToastCard<H> {
     fn eq(&self, other: &Self) -> bool {
-        self.host == other.host && self.place == other.place
+        self.host == other.host && self.place == other.place && self.style == other.style
     }
 }
 
@@ -1035,25 +1041,28 @@ impl<H> std::fmt::Debug for ToastCard<H> {
         f.debug_struct("ToastCard")
             .field("host", &self.host)
             .field("place", &self.place)
+            .field("style", &self.style)
             .finish()
     }
 }
 
 impl<H> ToastCard<H> {
-    /// The card of a toast in `place` of host `host`.
-    const fn of(host: NodeId, place: usize) -> Self {
+    /// The card of a toast in `place` of host `host`, its text in `style`.
+    const fn of(host: NodeId, place: usize, style: StyleId) -> Self {
         Self {
             host: Some(host),
             place,
+            style,
             kind: PhantomData,
         }
     }
 
-    /// An empty place.
-    const fn empty(place: usize) -> Self {
+    /// An empty place, as high as a card with text in `style`.
+    const fn empty(place: usize, style: StyleId) -> Self {
         Self {
             host: None,
             place,
+            style,
             kind: PhantomData,
         }
     }
@@ -1097,16 +1106,15 @@ where
     ToastHostBody<H>: Body,
 {
     /// [`TOAST_WIDTH`] wide within what the window leaves it, and as high
-    /// as a bare notice and its padding, empty or not, so the places never
-    /// move. Its notice fills it inside its padding.
+    /// as a bare notice in the host's style and its padding, empty or not,
+    /// so the places never move. Its notice fills it inside its padding.
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let scale = cx.scale();
         let [left, top, right, bottom] = insets::<_, H>(rd, scale);
+        let card = rd.widget::<ToastCard<H>>();
+        let notice = bare_height(card.look, rd, cx, card.widget.style);
         let c = cx.constraints();
-        let size = c.constrain(Size::new(
-            snap(TOAST_WIDTH, scale),
-            snap(NOTICE_HEIGHT, scale) + top + bottom,
-        ));
+        let size = c.constrain(Size::new(snap(TOAST_WIDTH, scale), notice + top + bottom));
         let inner = Size::new(
             (size.width - left - right).max(0.0),
             (size.height - top - bottom).max(0.0),

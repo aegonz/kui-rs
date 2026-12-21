@@ -22,8 +22,9 @@ use kui_core::phase::{
 };
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
+use kui_widgets::probe::FEEL;
 use kui_widgets::{
-    AppRoot, Component, Popup, PopupState, Spacer, TOAST_AFTER_HOVER, TOAST_LIFE,
+    AppRoot, Button, Component, Part, Popup, PopupState, Spacer, TOAST_AFTER_HOVER, TOAST_LIFE,
     TOAST_LIFE_WITH_ACTION, TOAST_PLACES, TOAST_WAITING, Text, Themed, Toast, ToastHost, ToastId,
     Toasts, Ui, Widget,
 };
@@ -37,6 +38,8 @@ const DELTA: DeltaCapacity = DeltaCapacity {
 };
 
 const STYLE: StyleId = StyleId::at(0);
+/// A large one, which [`Page::large`] puts in its place.
+const LARGE: StyleId = StyleId::at(1);
 
 /// The widgets catalog's kinds this test finds nodes by.
 const BUTTON: NodeKind = NodeKind::new(1);
@@ -58,6 +61,8 @@ kui_core::state! {
         toasts: Local<Toasts<Msg>>,
         /// A sheet over the page and its toasts.
         sheet: Local<PopupState>,
+        /// The toasts' text is in the large style.
+        large: Local<bool>,
         /// Presses that reached the page.
         presses: Local<u32>,
         /// The actions heard, in order.
@@ -166,6 +171,8 @@ struct View {
     dots: u32,
     /// The toasts' corner.
     corner: Edge,
+    /// An action key on the page, as a toast labels it.
+    key: bool,
 }
 
 impl Component for View {
@@ -173,6 +180,11 @@ impl Component for View {
         count(&VIEW_BUILDS);
         let st = self.st;
         let sheet = *ui.read(&ui.state(st).sheet);
+        let style = if *ui.read(&ui.state(st).large) {
+            LARGE
+        } else {
+            STYLE
+        };
         ui.stack().show(|ui| {
             ui.column().show(|ui| {
                 for dot in 0..self.dots {
@@ -180,10 +192,15 @@ impl Component for View {
                         ui.add(Dot);
                     });
                 }
+                if self.key {
+                    ui.row().show(|ui| {
+                        ui.add(Button::labeled("Undo", style, Action::on(st, |_, _| {})));
+                    });
+                }
             });
             ui.add(Floor(st));
             let on_msg = Action::new(st, (), on_msg);
-            ui.add(ToastHost::new(Page::toasts(st), on_msg, STYLE).corner(self.corner));
+            ui.add(ToastHost::new(Page::toasts(st), on_msg, style).corner(self.corner));
         });
         let closed = PopupState::closer(Page::sheet(st));
         ui.popup(&sheet, Popup::sheet(closed)).show(|ui| {
@@ -220,9 +237,20 @@ impl Window {
 
     /// Over a page of `dots` leaves, the toasts in `corner`.
     fn with(dots: u32, corner: Edge) -> Self {
+        Self::made(dots, corner, false)
+    }
+
+    /// With an action key on the page, as a toast labels it.
+    fn with_key() -> Self {
+        Self::made(0, Edge::BottomRight, true)
+    }
+
+    fn made(dots: u32, corner: Edge, key: bool) -> Self {
         let mut styles = DeclaredStyles::new();
-        let style = styles.declare(&TextStyle::default().font_size(12.0).max_lines(1));
-        assert_eq!(style, STYLE);
+        for (id, size) in [(STYLE, 12.0), (LARGE, 26.0)] {
+            let style = styles.declare(&TextStyle::default().font_size(size).max_lines(1));
+            assert_eq!(style, id);
+        }
         let config = Config {
             text: Some(TextConfig::new(library(), styles)),
             ..Config::default()
@@ -235,6 +263,7 @@ impl Window {
             let st = lease.insert_state(|cx| Page {
                 toasts: cx.local(Toasts::new()),
                 sheet: cx.local(PopupState::new()),
+                large: cx.local(false),
                 presses: cx.local(0),
                 heard: cx.local(Vec::new()),
             });
@@ -242,7 +271,15 @@ impl Window {
         };
         let t0 = Instant::now();
         let mut window = Self {
-            phases: unrooted.root(AppRoot::new(themes, View { st, dots, corner })),
+            phases: unrooted.root(AppRoot::new(
+                themes,
+                View {
+                    st,
+                    dots,
+                    corner,
+                    key,
+                },
+            )),
             delta: FrameDelta::with_capacity(DELTA),
             pending: Pending::new(),
             st,
@@ -410,6 +447,16 @@ impl Window {
         let at = self.phases.popup_placed(self.root_of(node));
         let (dx, dy) = at.map_or((0.0, 0.0), |placed| (placed.at.x, placed.at.y));
         [x + dx, y + dy, w, h]
+    }
+
+    /// The page's action key.
+    fn page_key(&self) -> NodeId {
+        let nodes = self.phases.nodes();
+        (0..NODES)
+            .filter_map(|index| nodes.id_at(index))
+            .filter(|&node| nodes.node(node).is_some_and(|n| n.kind() == BUTTON))
+            .find(|&node| self.root_of(node) == self.phases.root())
+            .expect("a key on the page")
     }
 
     /// The first node of `kind` in the card in `place`.
@@ -853,6 +900,46 @@ fn a_keyed_toast_replaced_mid_press_keeps_its_action_key() {
     assert_eq!(w.heard(), [2], "the current toast's action, once");
     assert!(w.shown().is_empty(), "and it closes");
     assert_eq!(kept, (true, true), "the same card and key throughout");
+}
+
+/// A card stands as high as its action key and its padding, the key as high
+/// as the same key on the page, and every place, empty or not, with an
+/// action or without, as high as the others: in a small text style, and in
+/// a large one the host changes to while toasts show.
+#[test]
+fn a_toast_card_is_as_high_as_its_action_key_in_any_style() {
+    let mut w = Window::with_key();
+    let with = w.push(Toast::new("Saved").action("Undo", Msg(1)), 0);
+    let without = w.push(Toast::new("Copied"), 0);
+    assert_eq!(w.shown(), [(0, with), (1, without)]);
+    let mut seen = Vec::new();
+    for (large, ms) in [(false, 10), (true, 20), (false, 30)] {
+        w.write(ms, |page, marks| {
+            page.large.set(marks, large);
+        });
+        let [.., page] = w.rect(w.page_key());
+        let [_, cy, _, ch] = w.rect(w.card(0));
+        let [_, ky, _, kh] = w.rect(w.in_card(0, BUTTON));
+        assert_eq!(kh, page, "large {large}: the action key keeps its height");
+        let (above, below) = (ky - cy, cy + ch - (ky + kh));
+        let padding = FEEL.layout(Part::POPOVER).insets;
+        assert_eq!(
+            (above, below),
+            (padding.top, padding.bottom),
+            "large {large}"
+        );
+        let heights: Vec<f32> = (0..TOAST_PLACES).map(|p| w.rect(w.card(p))[3]).collect();
+        assert_eq!(
+            heights, [ch; TOAST_PLACES],
+            "large {large}: every place as high"
+        );
+        seen.push(ch);
+    }
+    assert!(
+        seen[1] > seen[0] + 5.0,
+        "the large style's card is taller: {seen:?}"
+    );
+    assert_eq!(seen[2], seen[0], "and back");
 }
 
 /// The same for the close key, which every toast has: the release closes

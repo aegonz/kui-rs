@@ -21,6 +21,7 @@ use crate::focus_scope::FocusScope;
 use crate::key;
 use crate::kinds;
 use crate::look::{Look, Mute, Themed};
+use crate::notice::BareCell;
 use crate::popup::{HostBody, HostProps, PanelBody, Popover, Popup, PopupState};
 use crate::scroll::{
     Scroll, ScrollAt, ScrollAxes, ScrollBar, ScrollBarBody, ScrollFrameBody, ScrollGrip,
@@ -566,6 +567,12 @@ impl<'k> Ui<'k> {
         Node::new(self, card)
     }
 
+    /// A bare notice's cell, its row named with [`Node::show`].
+    #[inline(always)]
+    pub(crate) const fn bare_cell(&mut self, cell: BareCell) -> Node<'_, 'k, BareCell> {
+        Node::new(self, cell)
+    }
+
     /// A toast's card, its notice named with [`Node::show`].
     #[inline(always)]
     pub(crate) const fn toast_card<H>(&mut self, card: ToastCard<H>) -> Node<'_, 'k, ToastCard<H>> {
@@ -1103,6 +1110,7 @@ impl ParentNode for FocusScope {}
 impl ParentNode for Popover {}
 impl ParentNode for Tip {}
 impl ParentNode for TipCard {}
+impl ParentNode for BareCell {}
 impl<H: 'static> ParentNode for ToastCard<H> where ToastCardBody<H>: Body {}
 
 #[expect(
@@ -1123,6 +1131,7 @@ mod sealed {
     use crate::focus_scope::{FocusScope, FocusScopeBody};
     use crate::kinds;
     use crate::look::Themed;
+    use crate::notice::{BareCell, BareCellBody};
     use crate::popup::{Popover, PopoverBody};
     use crate::scroll::{Scroll, ScrollAt};
     use crate::surface::{ClippedSurface, Surface, SurfaceProps};
@@ -1314,6 +1323,25 @@ mod sealed {
             };
             let site = Site { key, at, data };
             ui.show_nested(site, Self::spec(), props, || TipCardBody, children)
+        }
+    }
+
+    impl ParentNode for BareCell {
+        #[inline(always)]
+        fn show_at(
+            self,
+            ui: &mut Ui<'_>,
+            key: u64,
+            at: &'static Location<'static>,
+            data: ParentData,
+            children: impl FnOnce(&mut Ui<'_>),
+        ) -> Option<NodeId> {
+            let props = Themed {
+                widget: self,
+                look: ui.look,
+            };
+            let site = Site { key, at, data };
+            ui.show_nested(site, Self::spec(), props, || BareCellBody, children)
         }
     }
 

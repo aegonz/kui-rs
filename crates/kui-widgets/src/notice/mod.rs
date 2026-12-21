@@ -1,18 +1,20 @@
 //! [`Notice`]: a strip in the page that says one thing, and [`EmptyView`]:
 //! what stands where there is nothing to show.
 
-use kui_core::layout::{Align2, AlignSelf, EdgeInsets, ParentData, SelfAlign, Size, SizedBox};
+use kui_core::layout::{
+    Align2, AlignSelf, Constraints, EdgeInsets, ParentData, SelfAlign, Size, snap,
+};
 use kui_core::node::{MountSpec, NodeFlags};
 use kui_core::phase::{Body, MeasureCx, PaintCx, Rd, lane};
 use kui_text::StyleId;
 
 use crate::button::{Button, Click};
 use crate::feel::{Part, PartDraw, State, paint_part};
-use crate::glyph_key::GlyphKey;
+use crate::glyph_key::{self, GlyphKey};
 use crate::icon::{Glyph, Icon, IconSize};
 use crate::kinds;
 use crate::label::Label;
-use crate::look::WidgetProps;
+use crate::look::{Look, WidgetProps};
 use crate::segmented::BoolSource;
 use crate::text::Text;
 use crate::theme::{Token, Tone};
@@ -28,17 +30,32 @@ pub const NOTICE_INSETS: EdgeInsets = EdgeInsets {
     bottom: 6.0,
     left: 12.0,
 };
-/// A bare notice's height ([`Notice::bare`]), in points.
-///
-/// It is a key's least height in both shipped themes (their [`Part::KEY`]
-/// layouts' `min`), so a bare notice with an action and one without stand
-/// equally high. It assumes that least height: under a feel whose keys are
-/// taller, the notice stays this high and its action key does not fit it;
-/// under one whose keys are shorter, a bare notice with an action stands
-/// taller than its key.
-pub const NOTICE_HEIGHT: f32 = 30.0;
 /// The space between a notice's glyph, text, action and close key.
 const GAP: f32 = 8.0;
+
+/// A bare notice's height in `style` under `look`, in points
+/// ([`Notice::bare`]): the taller of an action key labelled in `style` and
+/// a close key, held or not, on the device grid as a key's own height is.
+/// Its text and its glyph are never taller: the action key holds a line of
+/// the style, and a close key is never under 20 points. So a bare notice
+/// with an action and one without stand equally high, and a toast's card,
+/// empty or not, is as high as one and its padding, in any one-line style
+/// and any feel.
+pub(crate) fn bare_height(
+    look: Look,
+    rd: &Rd<'_, lane::Measure>,
+    cx: &mut MeasureCx<'_>,
+    style: StyleId,
+) -> f32 {
+    let scale = cx.scale();
+    // Empty text measures one line of the style.
+    let line = cx.text("", style).size.height;
+    // As a labeled button measures its key (`control::measure_labeled`).
+    let key = look.layout(rd, Part::KEY);
+    let action = (line + key.insets.top + key.insets.bottom).max(key.min.height);
+    let close = glyph_key::side(look.layout(rd, Part::MICRO_KEY), IconSize::S16, scale);
+    snap(action.max(close), scale)
+}
 
 /// The glyph a notice of `tone` shows.
 const fn glyph(tone: Tone) -> Glyph {
@@ -168,9 +185,13 @@ impl<A, X> Notice<A, X> {
     }
 
     /// Its content alone, for a card that draws its own face (a toast): no
-    /// face, no insets, and [`NOTICE_HEIGHT`] high whatever it holds. Its
-    /// glyph takes the tone's ink for a neutral face ([`Tone::ink`]) and its
-    /// text the plain one, so the tone shows in the glyph.
+    /// face, no insets, and one height whatever it holds: as high as the
+    /// taller of an action key in its style and a close key, in the feel's
+    /// keys. Its style is a one-line one
+    /// ([`TextStyle::single_line`](kui_text::TextStyle::single_line)): a
+    /// text that wraps passes that height. Its glyph takes the tone's ink
+    /// for a neutral face ([`Tone::ink`]) and its text the plain one, so the
+    /// tone shows in the glyph.
     #[must_use]
     pub fn bare(mut self) -> Self {
         self.bare = true;
@@ -181,7 +202,7 @@ impl<A, X> Notice<A, X> {
 impl<A: Click, X: Click> Component for Notice<A, X> {
     fn view(&self, ui: &mut Ui<'_>) {
         if self.bare {
-            ui.sized(SizedBox::height(NOTICE_HEIGHT))
+            ui.bare_cell(BareCell { style: self.style })
                 .show(|ui| self.content(ui));
             return;
         }
@@ -221,6 +242,47 @@ impl<A: Click, X: Click> Notice<A, X> {
                 ui.add(GlyphKey::new(Glyph::Close, on_close));
             }
         });
+    }
+}
+
+/// A bare notice's cell ([`Notice::bare`]): its content row, [`bare_height`]
+/// high in `style` whatever it holds, as wide as it is let be. No face, so
+/// no Paint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BareCell {
+    pub(crate) style: StyleId,
+}
+
+impl BareCell {
+    /// Its node: a container's, drawing nothing.
+    pub(crate) const fn spec() -> MountSpec {
+        MountSpec::new(kinds::CONTAINER)
+    }
+}
+
+/// [`BareCell`]'s body: Measure.
+pub(crate) struct BareCellBody;
+
+impl Body for BareCellBody {
+    /// [`bare_height`] high within the constraints; its row is measured to
+    /// that height, as wide as the constraints let it be.
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let cell = rd.widget::<BareCell>();
+        let c = cx.constraints();
+        let height = bare_height(cell.look, rd, cx, cell.widget.style)
+            .max(c.min.height)
+            .min(c.max.height);
+        let row = Constraints {
+            min: Size::new(c.min.width, height),
+            max: Size::new(c.max.width, height),
+        };
+        let mut width = c.min.width;
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            width = width.max(cx.measure(child, row).width);
+        }
+        c.constrain(Size::new(width, height))
     }
 }
 

@@ -9,6 +9,7 @@ use kui_core::cells::Local;
 use kui_core::input::{
     Button as Pointer, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text as InputText,
 };
+use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::NodeId;
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, Config, Lease, MEASURE, Marks, PAINT, PLACE, PROPS, Phases,
@@ -19,11 +20,11 @@ use kui_text::testing::{PLEX_SANS, PLEX_SANS_FAMILY, TEST_ICONS};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, SystemFonts, TextStyle};
 use kui_types::catalog::CatalogId;
 use kui_types::icon::{IconId, IconWeight, IconWeights};
-use kui_widgets::feel::{Fill, Layer, PartRow, Recipe};
+use kui_widgets::feel::{Fill, Layer, Layout, PartRow, Recipe};
 use kui_widgets::probe::{FEEL, PALETTE, SCHEME};
 use kui_widgets::{
-    ButtonBody, Click, Component, EmptyView, Feel, GLYPHS, Glyph, GlyphKey, GlyphKeyBody,
-    GlyphRoles, IconBody, LabelBody, NOTICE_HEIGHT, Notice, Part, Skeleton, SkeletonBody, Theme,
+    Button, ButtonBody, Click, Component, EmptyView, Feel, Finish, GLYPHS, Glyph, GlyphKey,
+    GlyphKeyBody, GlyphRoles, IconBody, LabelBody, Notice, Part, Skeleton, SkeletonBody, Theme,
     Themes, Token, Tone, Ui,
 };
 
@@ -93,6 +94,17 @@ static TESTED: Feel = FEEL
             &NOTICE_WARNING,
         ]),
     );
+/// The same, its close key taller than its action key.
+static TALL_CLOSE: Feel = TESTED
+    .derive("loading, tall close key")
+    .part(Part::MICRO_KEY, &TALL_MICRO_KEY);
+static TALL_MICRO_KEY: Recipe = Recipe {
+    layout: &Layout {
+        insets: EdgeInsets::ZERO,
+        min: Size::new(44.0, 44.0),
+    },
+    ..*FEEL.recipe(Part::MICRO_KEY, Finish::Neutral)
+};
 /// The same, with no icons.
 static BARE: Feel = FEEL
     .derive("loading, no icons")
@@ -165,6 +177,8 @@ enum Show {
     NoticeInRow,
     /// A bare positive notice with a close key, and an action or not.
     Bare(bool),
+    /// An action key alone, as a notice labels it.
+    Action,
     /// A close key, enabled or not.
     Key(bool),
     /// A close key whose action acts on where it was run.
@@ -213,6 +227,11 @@ impl Component for View {
                     ui.add(notice.bare());
                 }
             }
+            Show::Action => {
+                ui.row().show(|ui| {
+                    ui.add(Button::labeled("Undo", style, Action::on(st, act)));
+                });
+            }
             Show::Key(enabled) => {
                 ui.row().show(|ui| {
                     ui.add(GlyphKey::new(Glyph::Close, Action::on(st, close)).enabled(enabled));
@@ -245,8 +264,13 @@ struct Window {
 
 impl Window {
     fn new(feel: &'static Feel, show: Show) -> Self {
+        Self::sized(feel, show, 13.0)
+    }
+
+    /// The same, its text `font` points high.
+    fn sized(feel: &'static Feel, show: Show, font: f32) -> Self {
         let mut declared = DeclaredStyles::new();
-        let style = declared.declare(&TextStyle::default().font_size(13.0).single_line());
+        let style = declared.declare(&TextStyle::default().font_size(font).single_line());
         let config = Config {
             nodes: 256,
             rows: 64,
@@ -553,12 +577,20 @@ fn a_notice_in_a_row_hugs_what_it_holds() {
 
 /// Design 1.4 R3. A bare notice, a toast's content, draws no face and has
 /// no insets: its glyph starts at its left edge, the tone shows in the
-/// glyph alone, and it stands `NOTICE_HEIGHT` high with an action or
-/// without one.
+/// glyph alone, and it stands as high as its action key, with an action or
+/// without one: in a small text style, where the key has its feel's least
+/// height, and in larger ones, where its text sets it. Under a feel whose
+/// close key is the taller of the two, it stands as high as that one.
 #[test]
 fn a_bare_notice_has_no_face_no_insets_and_one_height() {
-    for action in [true, false] {
-        let window = Window::new(&TESTED, Show::Bare(action));
+    let fonts = [10.0, 13.0, 26.0];
+    for (font, action) in fonts.into_iter().flat_map(|f| [(f, true), (f, false)]) {
+        let page = Window::sized(&TESTED, Show::Action, font);
+        let [_, k0, _, k1] = page.bounds(page.nodes::<ButtonBody<Action<Page, ()>>>()[0]);
+        let key = k1 - k0;
+        let least = TESTED.layout(Part::KEY).min.height;
+        assert_eq!(key > least, font > 10.0, "font {font}: {key} over {least}");
+        let window = Window::sized(&TESTED, Show::Bare(action), font);
         let toned = Some(window.paint(Token::Success));
         let faces: Vec<(u32, QuadRec)> = (window.records::<QuadRec>().into_iter())
             .filter(|(_, quad)| quad.fill_paint() == toned)
@@ -570,7 +602,15 @@ fn a_bare_notice_has_no_face_no_insets_and_one_height() {
         let [i0, ..] = window.bounds(icon);
         let [_, y0, _, y1] = window.bounds(row.expect("the notice's row"));
         assert_eq!(i0, 0.0, "action {action}: no insets");
-        assert_eq!(y1 - y0, NOTICE_HEIGHT, "action {action}");
+        assert_eq!(
+            y1 - y0,
+            key,
+            "font {font}, action {action}: as high as its key"
+        );
+        if action {
+            let [_, a0, _, a1] = window.bounds(window.nodes::<ButtonBody<Action<Page, ()>>>()[0]);
+            assert_eq!(a1 - a0, key, "font {font}: its key keeps its height");
+        }
         let ink = |node: NodeId| {
             let glyphs = window.records::<GlyphRec>().into_iter();
             let mut inks = glyphs.filter(|&(at, _)| at == node.index());
@@ -579,6 +619,18 @@ fn a_bare_notice_has_no_face_no_insets_and_one_height() {
         assert_eq!(ink(icon), Some(window.paint(Token::Success).word()));
         let label = window.nodes::<LabelBody>()[0];
         assert_eq!(ink(label), Some(window.paint(Token::Text).word()));
+    }
+    for action in [true, false] {
+        let window = Window::new(&TALL_CLOSE, Show::Bare(action));
+        let close = window.nodes::<GlyphKeyBody<Action<Page, ()>>>()[0];
+        let row = window
+            .phases
+            .nodes()
+            .node(close)
+            .and_then(|key| key.parent());
+        let [_, y0, _, y1] = window.bounds(row.expect("the notice's row"));
+        let [_, c0, _, c1] = window.bounds(close);
+        assert_eq!((y1 - y0, c1 - c0), (44.0, 44.0), "action {action}");
     }
 }
 
