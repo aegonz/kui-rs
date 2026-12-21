@@ -683,6 +683,8 @@ fn a_fade_of_every_theme_block_up_to_the_last_theme_slot_allocates_nothing() {
 /// lookups are counted; still no allocation until a chart writes. Counting
 /// over-dense series (`RangeStats::dense`) adds 8 bytes to that counter table
 /// in the animations' box, still with no allocation until a chart writes. The
+/// list of ranges a new x scale leaves to check adds 24 bytes there, and
+/// allocates in the first frame that changes a plot's x scale. The
 /// three `u32` awake counters inside the boxed `Painter` add 16 bytes in the
 /// default build (8 bytes under `mutants`, filling existing padding) and 0
 /// bytes to `Phases`.
@@ -698,13 +700,13 @@ fn a_default_window_is_made_with_a_pinned_room() {
     #[cfg(all(debug_assertions, not(any(feature = "mutants", feature = "counters"))))]
     assert_eq!(
         room,
-        (93, 3_073_743, 0),
+        (93, 3_073_767, 0),
         "Phases::new(Config::default()): allocations, bytes allocated, bytes freed"
     );
     #[cfg(all(debug_assertions, feature = "mutants", not(feature = "counters")))]
     assert_eq!(
         room,
-        (93, 3_188_431, 0),
+        (93, 3_188_455, 0),
         "Phases::new(Config::default()) under mutants: allocations, bytes allocated, bytes freed"
     );
     let _ = room;
