@@ -351,10 +351,6 @@ impl Screen {
     fn charts(&self, ui: &mut Ui<'_>) {
         let pick = usize::from(*ui.read(&ui.state(self.board).pick));
         if self.shape.fill {
-            assert!(
-                self.shape.charts == 1 && !self.shape.scroll,
-                "a shape that fills the window holds one chart, with no scroll"
-            );
             self.add_chart(ui, 0, pick);
             return;
         }
@@ -431,7 +427,7 @@ impl ChartLoad {
     /// # Panics
     ///
     /// If the numeric table does not land within 10 s, or `shape` asks for
-    /// more than [`CHARTS`] charts.
+    /// more than [`CHARTS`] charts, or fills the window with other than one.
     #[must_use]
     pub fn new(
         theme: &Theme,
@@ -458,6 +454,10 @@ impl ChartLoad {
         data: &Cats,
     ) -> Self {
         assert!(shape.charts <= CHARTS, "at most {CHARTS} charts");
+        assert!(
+            !shape.fill || (shape.charts == 1 && !shape.scroll),
+            "a shape that fills the window holds one chart, with no scroll"
+        );
         let mut declared = DeclaredStyles::new();
         let (figures, text) = declare(&mut declared);
         let config = Config {
@@ -825,6 +825,15 @@ impl ChartLoad {
     /// a chart's entries in stack order, the charts in order.
     #[must_use]
     pub fn toggles(&self) -> Vec<[f32; 2]> {
+        (self.toggle_rects().into_iter())
+            .map(|[x, y, w, h]| [x + w / 2.0, y + h / 2.0])
+            .collect()
+    }
+
+    /// The legends' toggles, `[x, y, width, height]` in the window, in
+    /// [`Self::toggles`]' order.
+    #[must_use]
+    pub fn toggle_rects(&self) -> Vec<[f32; 4]> {
         let nodes = self.phases.nodes();
         // Slot order, which is mount order on a window that freed no node.
         let mut found: Vec<NodeId> = Vec::new();
@@ -842,7 +851,6 @@ impl ChartLoad {
         }
         (found.iter())
             .filter_map(|&id| self.phases.abs_rect(id))
-            .map(|[x, y, w, h]| [x + w / 2.0, y + h / 2.0])
             .collect()
     }
 

@@ -264,7 +264,8 @@ impl<S: State, P: OnPick> BarChart<S, P> {
     }
 
     /// A legend under the chart: each stack's colour and name, the first
-    /// [`MAX_ENTRIES`] of them.
+    /// [`MAX_ENTRIES`] of them, in rows as wide as the chart. The plot gives
+    /// up the height they take.
     #[must_use]
     pub const fn legend(mut self, legend: Legend) -> Self {
         self.legend = Some(legend);

@@ -837,6 +837,80 @@ fn a_narrow_plot_places_the_card_without_covering_the_bar() {
     }
 }
 
+/// On a horizontal chart a card that fits neither under nor over its
+/// category's slot, nor past its bars, lists fewer stacks and stands beside
+/// the slot: whatever the category, it is inside the plot and covers none of
+/// its bars.
+#[test]
+fn a_horizontal_chart_s_card_covers_no_bar() {
+    let shape = Shape {
+        horizontal: true,
+        ..Shape::bars(12, 8)
+    };
+    let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+    let mut shortened = 0;
+    for cat in 0..shape.cats {
+        load.hover_on(cat);
+        let (card, [w, h]) = load.card(0);
+        let [x0, y0, x1, y1] = card.unwrap_or_else(|| panic!("cat {cat}: no card"));
+        assert!(
+            x0 >= 0.0 && y0 >= 0.0 && x1 <= w + 0.01 && y1 <= h + 0.01,
+            "cat {cat}: card {card:?} outside {w}x{h}"
+        );
+        for bar in bars_in_axis(&load, cat, true) {
+            let [bx0, by0, bx1, by1] = bar.rect;
+            assert!(
+                x1 <= bx0 || x0 >= bx1 || y1 <= by0 || y0 >= by1,
+                "cat {cat}: card {card:?} covers bar {:?}",
+                bar.rect
+            );
+        }
+        let listed = (shapes_of(&load, READOUT).0.iter())
+            .filter(|q| swatch(q))
+            .count();
+        assert!(listed > 0, "cat {cat}: a card lists a stack");
+        shortened += usize::from(listed < 8);
+    }
+    assert!(shortened > 0, "the longest bars shorten their card");
+}
+
+/// A category with no bar, on a plot too narrow for the card beside a slot,
+/// keeps every line: there is no bar to clear.
+#[test]
+fn a_category_with_no_bar_keeps_every_line_of_its_card() {
+    let shape = Shape {
+        size: (260, 240),
+        ..Shape::bars(6, 8)
+    };
+    let mut data = board_cats(6, 8);
+    for k in 0..8 {
+        data.set_one(3, k, 0);
+    }
+    let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
+    load.hover_on(3);
+    let listed = (shapes_of(&load, READOUT).0.iter())
+        .filter(|q| swatch(q))
+        .count();
+    assert_eq!(listed, 8);
+}
+
+/// A plot shorter than a card of one row lights the hovered slot and draws
+/// no card.
+#[test]
+fn a_plot_shorter_than_a_row_lights_its_slot_alone() {
+    let shape = Shape {
+        size: (640, 40),
+        fill: true,
+        ..Shape::bars(12, 2)
+    };
+    let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+    load.hover_on(3);
+    let (card, [_, h]) = load.card(0);
+    assert!(h > 0.0 && h < 20.0, "a plot {h} points tall");
+    assert_eq!(card, None);
+    assert_eq!(load.band_records(0), 1, "the slot");
+}
+
 /// On a short plot where all eight stacks cannot fit, the card stays inside
 /// the plot, caps its listed stacks to the available height, shows `+n` for
 /// the omitted stacks above the rule, and keeps the total below it.
@@ -863,6 +937,10 @@ fn a_short_plot_caps_card_lines_and_counts_the_rest() {
             "cat {cat}: short plot ({h} pt) should cap below 8 stacks, got {swatches}"
         );
         assert_eq!(lines.len(), 1, "cat {cat}: total rule");
+        // As many as fit: one more line would pass the plot.
+        let mut mids = quads.iter().filter(|q| swatch(q)).map(|q| q.rect[1]);
+        let pitch = -mids.next().expect("a stack") + mids.next().expect("two stacks");
+        assert!(y1 - y0 + pitch > h, "cat {cat}: room for a line more");
         let rule = lines[0].ab[1];
         let glyphs = readout_glyphs(&load);
         let rows = |above: bool| {

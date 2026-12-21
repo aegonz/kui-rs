@@ -389,7 +389,6 @@ impl<S: State> Body for ReadoutBody<S> {
             hidden,
             horizontal: props.horizontal,
         };
-        let half = place.along / 2.0;
         let span = Map::new(&ticks, data.scale(), place.along, place.px)
             .map(|map| {
                 if props.horizontal {
@@ -398,12 +397,14 @@ impl<S: State> Body for ReadoutBody<S> {
                     map
                 }
             })
-            .and_then(|map| place.bars_span(data, how, &map, cat))
-            .unwrap_or(BarSpan {
-                lo: half,
-                hi: half,
-                far: half,
-            });
+            .and_then(|map| place.bars_span(data, how, &map, cat));
+        let lit = with_alpha(paint(look, Role::Crosshair), SLOT_ALPHA);
+        // A plot shorter than a card of one row lights the slot alone.
+        let one_row = place.snap(line + insets.top + insets.bottom);
+        if one_row > size.height {
+            cx.fill_rect(place.lit(slot), lit);
+            return;
+        }
         let plot_rows = max_rows_for(size.height, insets, line, place);
         let mut lines = Lines::of(
             data.row(cat),
@@ -438,7 +439,7 @@ impl<S: State> Body for ReadoutBody<S> {
                         .map(|v| place.snap(v))
                 })
             },
-            place.snap(line + insets.top + insets.bottom),
+            one_row,
         );
         let rect = [x, y, x + card[0], y + card[1]];
         #[cfg(any(test, feature = "testing"))]
@@ -447,7 +448,6 @@ impl<S: State> Body for ReadoutBody<S> {
         }
 
         // The lit slot and the card, then its swatches, rule and text.
-        let lit = with_alpha(paint(look, Role::Crosshair), SLOT_ALPHA);
         cx.fill_rect(place.lit(slot), lit);
         let recipe = look.recipe(rd, READOUT, Finish::Neutral);
         let part = PartDraw::new(recipe, kui_widgets::State::Idle, rect);
@@ -472,7 +472,9 @@ fn max_rows_for(avail_h: f32, insets: EdgeInsets, line: f32, place: Place) -> us
     if !avail_h.is_finite() || step <= 0.0 {
         return MAX_LINES + 3;
     }
-    let est = ((avail_h - pad + LINE_GAP) / step).floor().max(1.0) as usize;
+    // One more than the height divides into: a card's height is rounded to
+    // the device pixel, so it may take less than its rows add up to.
+    let est = ((avail_h - pad + LINE_GAP) / step).floor().max(0.0) as usize + 1;
     let mut rows = est.min(MAX_LINES + 3);
     while rows > 1 {
         let h = place.snap(rows as f32 * line + (rows - 1) as f32 * LINE_GAP + pad);
@@ -705,46 +707,66 @@ impl Place {
         (past_is_lo, room_lo, room_hi)
     }
 
-    /// Places a card of `card`'s size: beside `slot` when either side fits,
-    /// centred on `span.far` along the value axis; otherwise along the value
-    /// axis clearing `span` (past its far end, or before it where the plot
-    /// ends). On an upright narrow plot, `refit_height` may shorten the card
-    /// to fit the vertical room past or before the bars when at least
-    /// `min_card_h` is free.
+    /// `card`'s length across the categories and along the value axis, or
+    /// back from them.
+    const fn turn(self, [w, h]: [f32; 2]) -> [f32; 2] {
+        if self.horizontal { [h, w] } else { [w, h] }
+    }
+
+    /// Where a card of `card`'s size sits beside `slot`, centred on `far`
+    /// along the value axis; `None` where neither side has room for it.
+    fn card_beside(self, slot: (f32, f32), far: f32, card: [f32; 2]) -> Option<[f32; 2]> {
+        let [across, along] = self.turn(card);
+        let at = self.beside(slot, across)?;
+        Some(self.turn([at, self.keep(far - along / 2.0, along, self.along)]))
+    }
+
+    /// Places a card of `card`'s size. Beside `slot` when either side fits,
+    /// centred on the bars' far end along the value axis; otherwise along
+    /// the value axis, clearing `span` (past its far end, or before it where
+    /// the plot ends). Where neither holds it, `refit_height` shortens it,
+    /// when at least `min_card_h` is free: an upright chart's to the room
+    /// past or before the bars, a horizontal one's to the room beside the
+    /// slot. A category with no bar (`span` is `None`) has nothing to clear:
+    /// its card stands over its slot, in the middle.
     fn place_card(
         self,
         slot: (f32, f32),
-        span: BarSpan,
+        span: Option<BarSpan>,
         card: &mut [f32; 2],
         refit_height: impl FnOnce(f32) -> Option<[f32; 2]>,
         min_card_h: f32,
     ) -> [f32; 2] {
-        let [cross_long, along_long] = if self.horizontal {
-            [card[1], card[0]]
-        } else {
-            *card
-        };
-        if let Some(beside) = self.beside(slot, cross_long) {
-            let centred = self.keep(span.far - along_long / 2.0, along_long, self.along);
-            return if self.horizontal {
-                [centred, beside]
-            } else {
-                [beside, centred]
-            };
+        let far = span.map_or(self.along / 2.0, |span| span.far);
+        if let Some(beside) = self.card_beside(slot, far, *card) {
+            return beside;
         }
-        let (past_is_lo, room_lo, room_hi) = self.along_rooms(span);
-        if !self.horizontal {
-            let (pref, alt) = if past_is_lo {
-                (room_lo, room_hi)
+        let Some(span) = span else {
+            let [across, along] = self.turn(*card);
+            return self.turn([
+                self.keep(
+                    f32::midpoint(slot.0, slot.1) - across / 2.0,
+                    across,
+                    self.cross,
+                ),
+                self.keep(far - along / 2.0, along, self.along),
+            ]);
+        };
+        let (_, room_lo, room_hi) = self.along_rooms(span);
+        if self.turn(*card)[1] > room_lo.max(room_hi) {
+            let room = if self.horizontal {
+                slot.0.max(self.cross - slot.1) - CARD_GAP
             } else {
-                (room_hi, room_lo)
+                room_lo.max(room_hi)
             };
-            if card[1] > pref && card[1] > alt {
-                let best = pref.max(alt);
-                if best >= min_card_h
-                    && let Some(smaller) = refit_height(best)
+            if room >= min_card_h
+                && let Some(shorter) = refit_height(room)
+            {
+                *card = shorter;
+                if self.horizontal
+                    && let Some(beside) = self.card_beside(slot, far, *card)
                 {
-                    *card = smaller;
+                    return beside;
                 }
             }
         }
@@ -927,8 +949,10 @@ mod tests {
         assert_eq!(pieces(&total), pieces(&exact(5_200)));
     }
 
-    /// Tight row budgets from 1 to 10 never exceed `max_rows`, drop `+n` and
-    /// total gracefully below 3 rows, and keep the full total of all stacks.
+    /// Tight row budgets from 1 to 10 are never passed, and are filled: from
+    /// 3 rows, each row the label, the total and `+n` leave holds a stack.
+    /// Two rows hold the label and the total, one the label alone, and the
+    /// total is every stack's.
     #[test]
     fn lines_respect_every_row_cap_from_one_to_ten() {
         let loc = crate::ab::locale("en_US");
@@ -953,6 +977,10 @@ mod tests {
                 assert_eq!(pieces(&total), pieces(&exact(3_600)));
             }
             if (3..10).contains(&max_rows) {
+                assert_eq!(stacked.count, max_rows - 3, "each free row a stack");
+                if max_rows < 9 {
+                    assert_eq!(grouped.count, max_rows - 2, "each free row a stack");
+                }
                 assert_eq!(stacked.more, more(8 - stacked.count));
                 assert!(stacked.more_row() < stacked.total_row());
             }
@@ -1010,9 +1038,63 @@ mod tests {
         }
     }
 
+    /// As many rows as a height holds, and one more would not fit: the
+    /// height of a card of `n` rows is where `n` starts.
+    #[test]
+    fn a_height_holds_the_rows_that_fit() {
+        let insets = EdgeInsets::symmetric(8.0, 6.0);
+        let cases = [1.0, 1.5, 2.0].map(|px| [15.0, 15.3, 14.6].map(|line| (px, line)));
+        for (px, line) in cases.into_iter().flatten() {
+            let place = Place::new(Size::new(300.0, 300.0), false, px);
+            for n in 1..=MAX_LINES + 3 {
+                let gaps = (n - 1) as f32 * LINE_GAP;
+                let tall = place.snap(n as f32 * line + gaps + insets.top + insets.bottom);
+                assert_eq!(max_rows_for(tall, insets, line, place), n, "{n} at {px}x");
+                let less = max_rows_for(tall - 1.0 / px, insets, line, place);
+                assert_eq!(less, (n - 1).max(1), "a pixel under {n} at {px}x");
+            }
+        }
+    }
+
+    /// A horizontal plot where the card fits neither beside the slot nor
+    /// along the bar: it is shortened to the larger room beside the slot,
+    /// and placed there. With no bar it keeps its height, over its slot.
+    #[test]
+    fn a_long_horizontal_bar_shortens_the_card_beside_it() {
+        let place = Place::new(Size::new(360.0, 200.0), true, 1.0);
+        let (slot, tall) = ((60.0, 80.0), [160.0, 180.0]);
+        let span = BarSpan {
+            lo: 0.0,
+            hi: 340.0,
+            far: 340.0,
+        };
+        let (mut card, mut room) = (tall, 0.0);
+        let [x, y] = place.place_card(
+            slot,
+            Some(span),
+            &mut card,
+            |free| {
+                room = free;
+                Some([160.0, 90.0])
+            },
+            24.0,
+        );
+        assert_eq!(room, 200.0 - 80.0 - CARD_GAP, "under the slot");
+        assert_eq!(card, [160.0, 90.0]);
+        assert_eq!(
+            [x, y],
+            [200.0, 88.0],
+            "under the slot, kept inside the plot"
+        );
+        let mut card = tall;
+        let [_, y] = place.place_card(slot, None, &mut card, |_| unreachable!(), 24.0);
+        assert_eq!(card, tall, "no bar to clear");
+        assert!(y >= 0.0 && y + tall[1] <= 200.0);
+    }
+
     /// A horizontal short plot where the card fits neither above nor below
-    /// the slot clears the bar along the value axis (right or left) without
-    /// refitting card height.
+    /// the slot clears the bar along the value axis (right or left), at its
+    /// full height.
     #[test]
     fn horizontal_narrow_plot_places_card_along_value_axis() {
         let place = Place::new(Size::new(360.0, 110.0), true, 1.0);
@@ -1026,7 +1108,7 @@ mod tests {
         let mut refit_called = false;
         let [x, y] = place.place_card(
             slot,
-            span,
+            Some(span),
             &mut card,
             |_| {
                 refit_called = true;
@@ -1034,7 +1116,7 @@ mod tests {
             },
             24.0,
         );
-        assert!(!refit_called, "horizontal keeps full plot height");
+        assert!(!refit_called, "it fits right of the bar as it is");
         assert!(x >= span.hi + CARD_GAP - 1.0, "right of bar: x={x}");
         assert!(x + card[0] <= 360.0 && y >= 0.0 && y + card[1] <= 110.0);
     }

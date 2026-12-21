@@ -525,7 +525,14 @@ fn a_wide_legend_wraps_into_rows_inside_the_chart() {
             "{stacks}: expected at least {min_rows} rows, got {} ({rows_y:?})",
             rows_y.len()
         );
-        // Check every swatch + toggle rect stays strictly inside [0..640, 0..240].
+        // Every toggle, and every swatch, inside the chart.
+        for (k, rect) in load.toggle_rects().into_iter().enumerate() {
+            let [x, y, w, h] = rect;
+            assert!(
+                x >= 0.0 && y >= 0.0 && x + w <= 640.0 + 0.01 && y + h <= 240.0 + 0.01,
+                "{stacks} stack {k}: toggle {rect:?} outside 640x240"
+            );
+        }
         let nodes = load.phases().nodes();
         let (mut seen, mut idx) = (0, 0_u32);
         while seen < nodes.len() {
@@ -558,7 +565,7 @@ fn a_wide_legend_wraps_into_rows_inside_the_chart() {
             "{stacks}: clicking last wrapped toggle hides 12 bars ({before} -> {after})"
         );
         if stacks == 8 {
-            // Clicking the 7th toggle (index 6, previously at x=704) also works.
+            // And the first toggle of the second row.
             load.click(toggles[6]);
             load.frame();
             assert_eq!(plot(&load).0.len(), after - 12);

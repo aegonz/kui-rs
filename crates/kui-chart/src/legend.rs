@@ -26,7 +26,6 @@
 //! again only when a stack is toggled, a stack's label changes or the
 //! locale does, and then allocates only for a name whose text changed.
 
-use std::cell::Cell as StdCell;
 use std::sync::Arc;
 
 use kui_core::cells::Local;
@@ -137,9 +136,10 @@ impl Body for SwatchBody {
     }
 }
 
-/// A chart's legend bar: builds one entry per shown stack (swatch + toggle or
-/// label) and wraps them into rows within the chart's width with no
-/// allocation on wrap or resize.
+/// A chart's legend bar: one entry a stack, its swatch and its toggle or
+/// label (a hidden stack keeps its entry, its swatch soft), wrapped into
+/// rows within the chart's width. A resize wraps them again and allocates
+/// nothing.
 pub(crate) struct LegendBar<S> {
     pub(crate) st: StateId<ChartState>,
     pub(crate) app_hidden: Option<Lens<S, Local<Hidden>>>,
@@ -168,38 +168,18 @@ impl<S: State> Widget for LegendBar<S> {
     fn make() -> LegendBarBody<S> {
         LegendBarBody {
             names: Names::default(),
-            layout: StdCell::new(WrapLayout::default()),
             _state: std::marker::PhantomData,
         }
     }
 }
 
-/// Inline positions for wrapped legend entries (at most [`MAX_ENTRIES`]).
-#[derive(Clone, Copy, Debug)]
-struct WrapLayout {
-    pos: [[f32; 2]; MAX_ENTRIES],
-    count: usize,
-}
-
-impl Default for WrapLayout {
-    fn default() -> Self {
-        Self {
-            pos: [[0.0; 2]; MAX_ENTRIES],
-            count: 0,
-        }
-    }
-}
-
-/// Computes wrapped row placement for `sizes` inside `max_w`, returning the
-/// overall size `(widest_row, total_height)` and each entry's `[x, y]` origin.
-fn wrap_entries(sizes: &[Size], max_w: f32) -> (Size, WrapLayout) {
+/// Wraps entries of `sizes` into rows at most `max_w` wide, each row centred
+/// in the widest: the rows' size together, and each entry's `[x, y]`.
+fn wrap_entries(sizes: &[Size], max_w: f32) -> (Size, [[f32; 2]; MAX_ENTRIES]) {
     let count = sizes.len().min(MAX_ENTRIES);
-    let mut layout = WrapLayout {
-        pos: [[0.0; 2]; MAX_ENTRIES],
-        count,
-    };
+    let mut at = [[0.0; 2]; MAX_ENTRIES];
     if count == 0 {
-        return (Size::ZERO, layout);
+        return (Size::ZERO, at);
     }
     let mut rows = [(0_usize, 0_usize, 0.0_f32, 0.0_f32); MAX_ENTRIES];
     let mut row_count = 0_usize;
@@ -238,20 +218,19 @@ fn wrap_entries(sizes: &[Size], max_w: f32) -> (Size, WrapLayout) {
     let mut y = 0.0_f32;
     for &(start, end, rw, rh) in &rows[..row_count] {
         let mut x = ((avail - rw) / 2.0).max(0.0);
-        for (pos, size) in layout.pos[start..end].iter_mut().zip(&sizes[start..end]) {
+        for (pos, size) in at[start..end].iter_mut().zip(&sizes[start..end]) {
             let ey = y + ((rh - size.height) / 2.0).max(0.0);
             *pos = [x, ey];
             x += size.width + ENTRY_GAP;
         }
         y += rh + ROW_GAP;
     }
-    (Size::new(widest, total_h), layout)
+    (Size::new(widest, total_h), at)
 }
 
 /// The legend bar's body.
 pub(crate) struct LegendBarBody<S> {
     names: Names,
-    layout: StdCell<WrapLayout>,
     _state: std::marker::PhantomData<fn(&S)>,
 }
 
@@ -302,23 +281,31 @@ impl<S: State> Body for LegendBarBody<S> {
             }
             next = cx.next_sibling(child);
         }
-        let (raw, layout) = wrap_entries(&sizes[..count], c.max.width);
-        self.layout.set(layout);
-        c.constrain(raw)
+        c.constrain(wrap_entries(&sizes[..count], c.max.width).0)
     }
 
+    /// Wraps again, from the sizes the entries took, within the width the
+    /// bar took: that of its widest row, so the rows are Measure's. Measure
+    /// keeps nothing for it: a parent may ask the chart's size under
+    /// another width and not take it.
     fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
-        let layout = self.layout.get();
-        let limit = layout.count.min(MAX_ENTRIES);
+        let mut entries = [None; MAX_ENTRIES];
+        let mut sizes = [Size::ZERO; MAX_ENTRIES];
+        let mut count = 0_usize;
         let mut next = cx.first_child();
-        let mut i = 0_usize;
         while let Some(child) = next {
-            if i < limit {
-                let [x, y] = layout.pos[i];
-                cx.place(child, x, y);
+            if count < MAX_ENTRIES {
+                entries[count] = Some(child);
+                sizes[count] = cx.child_size(child);
+                count += 1;
             }
-            i += 1;
             next = cx.next_sibling(child);
+        }
+        // Sizes are on the device grid; the sum of a row's is so to float
+        // noise alone.
+        let (_, at) = wrap_entries(&sizes[..count], cx.size().width + 0.01);
+        for (child, [x, y]) in entries.iter().flatten().zip(at) {
+            cx.place(*child, x, y);
         }
     }
 }
@@ -359,16 +346,24 @@ mod tests {
     fn wrap_entries_keeps_order_and_clamps_overwide_entry() {
         let sizes = [Size::new(100.0, 20.0); 5];
         // 250 fits 2 per row (100 + 12 + 100 = 212 <= 250; 3 would be 324).
-        let (total, layout) = wrap_entries(&sizes, 250.0);
-        assert_eq!(layout.count, 5);
+        let (total, at) = wrap_entries(&sizes, 250.0);
         assert!((total.width - 212.0).abs() < 0.01);
         assert!((total.height - (3.0 * 20.0 + 2.0 * ROW_GAP)).abs() < 0.01);
-        assert!(layout.pos[0][0] < layout.pos[1][0]);
-        assert!(layout.pos[2][1] > layout.pos[0][1]);
-        assert!(layout.pos[4][1] > layout.pos[2][1]);
+        assert!(at[0][0] < at[1][0]);
+        assert!(at[2][1] > at[0][1]);
+        assert!(at[4][1] > at[2][1]);
+        assert_eq!(at[4][0], 56.0, "a short row is centred");
+        // The width the bar then takes, its widest row's, wraps the same.
+        assert_eq!(wrap_entries(&sizes, total.width).1, at);
+        let (one, _) = wrap_entries(&sizes, f32::INFINITY);
+        assert_eq!(
+            one,
+            Size::new(5.0 * 100.0 + 4.0 * ENTRY_GAP, 20.0),
+            "one row"
+        );
         // Overwide single entry clamps to x >= 0.
         let wide = [Size::new(300.0, 20.0)];
-        let (_, wide_layout) = wrap_entries(&wide, 200.0);
-        assert_eq!(wide_layout.pos[0][0], 0.0);
+        let (_, wide_at) = wrap_entries(&wide, 200.0);
+        assert_eq!(wide_at[0][0], 0.0);
     }
 }
