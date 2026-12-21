@@ -741,19 +741,26 @@ fn a_reduced_shown_window_saves_the_exact_frame_room() {
     );
 }
 
-/// Unmounting a whole 400-node sleeping page under `shown: Some(64)` allocates
-/// nothing once `gone` and `spare_bodies` are warmed (both start empty in a
-/// fresh window), because `removed_rows` stays sized to `config.nodes`.
-#[test]
-fn unmounting_a_whole_sleeping_page_allocates_nothing() {
-    use kui_core::layout::Size;
-    use kui_core::node::{MountSpec, NodeKind, SegmentSpec};
-    use kui_core::phase::{Body, BuildCx, MeasureCx, Rd, lane};
-    use kui_core::slots::At;
+/// The bodies [`unmounting_a_whole_sleeping_page_allocates_nothing`] mounts.
+mod sleeping_page {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    struct SleepChildren;
+    use kui_core::layout::{Constraints, Size};
+    use kui_core::phase::{Body, BuildCx, MeasureCx, PaintCx, PlaceCx, Rd, lane};
+    use kui_records::Paint;
+
+    /// The root: its children are shown until `sleep` is set, and its
+    /// next Build puts them all to sleep.
+    pub(super) struct SleepChildren {
+        pub(super) sleep: Arc<AtomicBool>,
+        pub(super) slept: bool,
+    }
     impl Body for SleepChildren {
         fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            if !self.sleep.load(Ordering::Relaxed) {
+                return;
+            }
             let children: Vec<_> = cx
                 .nodes()
                 .children(cx.node())
@@ -763,31 +770,95 @@ fn unmounting_a_whole_sleeping_page_allocates_nothing() {
             for &page in &children {
                 cx.set_child_awake(page, false);
             }
+            self.slept = true;
         }
 
         fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            if !self.slept {
+                let c = cx.constraints();
+                let mut child = cx.first_child();
+                while let Some(at) = child {
+                    cx.measure(at, c);
+                    child = cx.next_sibling(at);
+                }
+            }
             cx.constraints().max
         }
     }
 
-    struct Leaf;
+    /// A page: its rows in a column.
+    pub(super) struct Column;
+    impl Body for Column {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let c = Constraints::loose(cx.constraints().max);
+            let mut child = cx.first_child();
+            while let Some(at) = child {
+                cx.measure(at, c);
+                child = cx.next_sibling(at);
+            }
+            cx.constraints().max
+        }
+
+        fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+            let mut y = 0.0;
+            let mut child = cx.first_child();
+            while let Some(at) = child {
+                cx.place(at, 0.0, y);
+                y += cx.child_size(at).height;
+                child = cx.next_sibling(at);
+            }
+        }
+    }
+
+    /// A row: a square that paints.
+    pub(super) struct Leaf;
     impl Body for Leaf {
         fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
             Size::new(10.0, 10.0)
         }
+
+        fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            cx.fill_rect([0.0, 0.0, 10.0, 10.0], Paint::slot(1));
+        }
     }
+}
+
+/// Unmounting a whole 400-node sleeping page under `shown: Some(64)` allocates
+/// nothing once `gone` and `spare_bodies` are warmed (both start empty in a
+/// fresh window). The page's rows are segment roots, measured, placed and
+/// painted awake, then put to sleep, and the test checks that they sleep.
+/// Their segments left the painter when they slept (`removed`, in that
+/// frame); the unmount frees their 400 origin rows into `removed_rows`,
+/// which the frame that mounted them sized to the table's slots.
+#[test]
+fn unmounting_a_whole_sleeping_page_allocates_nothing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use kui_core::node::{LaneBits, MountSpec, NodeKind, SegmentSpec};
+    use kui_core::slots::At;
+    use sleeping_page::{Column, Leaf, SleepChildren};
 
     let cfg = Config {
         nodes: 512,
         ..Config::default().with_shown(64)
     };
-    let mut phases = Phases::new(cfg, || {}, SleepChildren);
+    let sleep = Arc::new(AtomicBool::new(false));
+    let mut phases = Phases::new(
+        cfg,
+        || {},
+        SleepChildren {
+            sleep: Arc::clone(&sleep),
+            slept: false,
+        },
+    );
     phases.set_viewport(800, 600, 1.0);
     let plain = MountSpec::new(NodeKind::new(1));
-    let paints = plain.segment(SegmentSpec {
+    let roots = plain.segment(SegmentSpec {
         overlay: false,
-        root: false,
+        root: true,
     });
+    let paint_lane = LaneBits::from_bits(1 << PAINT);
     let mut delta = FrameDelta::with_capacity(CAP);
     // Warm the pre-existing `Phases::gone` list and `spare_bodies` pool
     // shelf with one 400-node unmount before measuring the sleeping page.
@@ -810,18 +881,53 @@ fn unmounting_a_whole_sleeping_page_allocates_nothing() {
     let page = {
         let mut lease = phases.lease();
         let root = lease.root();
-        lease.mount(Some(root), At::End, plain, Leaf).unwrap()
+        lease.mount(Some(root), At::End, plain, Column).unwrap()
     };
     delta.reset();
     phases.frame(false, &mut delta);
+    let rows: Vec<_> = {
+        let mut lease = phases.lease();
+        (0..400)
+            .map(|_| lease.mount(Some(page), At::End, roots, Leaf).unwrap())
+            .collect()
+    };
+    let before = phases.visits();
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let [_, measures, places, paints_run, _] = lane_counts(&phases, before);
+    assert!(
+        measures >= 400 && places >= 400 && paints_run >= 400,
+        "the awake page's rows were not all laid out and painted: {measures} Measures, \
+         {places} Places, {paints_run} Paints"
+    );
+
+    // A Paint mark reaches an awake row, and none that sleeps.
+    let marked = |phases: &mut Phases, delta: &mut FrameDelta| {
+        {
+            let mut lease = phases.lease();
+            for &row in &rows {
+                lease.dirty(row, paint_lane);
+            }
+        }
+        let before = phases.visits();
+        delta.reset();
+        phases.frame(false, delta);
+        lane_counts(phases, before)[3]
+    };
+    assert_eq!(
+        marked(&mut phases, &mut delta),
+        400,
+        "the rows paint while awake"
+    );
+    sleep.store(true, Ordering::Relaxed);
     {
         let mut lease = phases.lease();
-        for _ in 0..400 {
-            lease.mount(Some(page), At::End, paints, Leaf).unwrap();
-        }
+        let root = lease.root();
+        lease.dirty(root, LaneBits::from_bits(1 << BUILD));
     }
     delta.reset();
     phases.frame(false, &mut delta);
+    assert_eq!(marked(&mut phases, &mut delta), 0, "the page sleeps");
 
     let before = Snapshot::now();
     phases.lease().unmount(page).unwrap();
