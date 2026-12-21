@@ -89,6 +89,8 @@ use crate::{
     Tone, Totals, TotalsBody,
 };
 
+use super::wait_for_numeric;
+
 /// A row's height in logical points.
 const ROW_H: f32 = 20.0;
 /// The rows a 30-row scene shows.
@@ -517,7 +519,7 @@ impl Rig {
             .extend(&rig.rows, &mut rig.keys)
             .expect("room for the rows");
         rig.phases.frame(true, &mut rig.delta);
-        super::wait_for_numeric(&mut rig.phases, figures);
+        wait_for_numeric(&mut rig.phases, figures);
         rig.publish();
         rig
     }
@@ -815,8 +817,8 @@ impl PinnedScrollLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s, or the table does
-    /// not split.
+    /// If the numeric table does not land ([`wait_for_numeric`]), or the table
+    /// does not split.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
         let mut rig = split_rig(theme, fonts);
@@ -890,8 +892,8 @@ impl PinnedDragLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s, or the table does
-    /// not split.
+    /// If the numeric table does not land ([`wait_for_numeric`]), or the table
+    /// does not split.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
         Self {
@@ -942,8 +944,8 @@ impl CrossingLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s, or the table does
-    /// not split.
+    /// If the numeric table does not land ([`wait_for_numeric`]), or the table
+    /// does not split.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
         let rig = split_rig(theme, fonts);
@@ -996,8 +998,8 @@ impl TotalsFilterLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s, or the two filters'
-    /// sums draw alike.
+    /// If the numeric table does not land ([`wait_for_numeric`]), or the two
+    /// filters' sums draw alike.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
         let size = (960, SCENE_H);
@@ -1099,8 +1101,8 @@ impl DragLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s, or `count` is not
-    /// past the pool.
+    /// If the numeric table does not land ([`wait_for_numeric`]), or `count` is
+    /// not past the pool.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>, count: u32, drag: Drag) -> Self {
         assert!(
@@ -1198,8 +1200,8 @@ impl FlingLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s, or row 1,000 is not
-    /// reached.
+    /// If the numeric table does not land ([`wait_for_numeric`]), or row 1,000
+    /// is not reached.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
         let mut rig = Rig::new(
@@ -1269,8 +1271,8 @@ impl TicksLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s, or the setup does
-    /// not land where it goes.
+    /// If the numeric table does not land ([`wait_for_numeric`]), or the setup
+    /// does not land where it goes.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
         Self::mount(theme, fonts, Mode::Plain, false)
@@ -1424,8 +1426,8 @@ impl ResortLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s, or the setup does
-    /// not land where it goes.
+    /// If the numeric table does not land ([`wait_for_numeric`]), or the setup
+    /// does not land where it goes.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
         let mut rig = Rig::new(
@@ -1487,8 +1489,8 @@ impl FedScrollLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s, or the middle row
-    /// is not reached.
+    /// If the numeric table does not land ([`wait_for_numeric`]), or the middle
+    /// row is not reached.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
         let mut rig = Rig::new(
@@ -1682,8 +1684,8 @@ impl FedResizeLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s, the head is not
-    /// mounted, or the press does not take the edge.
+    /// If the numeric table does not land ([`wait_for_numeric`]), the head is
+    /// not mounted, or the press does not take the edge.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
         Self::rows(theme, fonts, 100_000)

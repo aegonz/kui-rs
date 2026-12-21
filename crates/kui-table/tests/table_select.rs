@@ -27,9 +27,10 @@ use kui_data::ab::{BLANK, Below, Columns, Row, VALUE};
 use kui_data::testing::{Control, Pump, Turn};
 use kui_data::{PubMsg, SortSpec};
 use kui_records::{DeltaCapacity, FrameDelta, QuadRec};
+use kui_table::ab::wait_for_numeric;
 use kui_table::{
-    By, Cell, Col, FedParts, FedSource, Level, Nav, NavKeys, Picked, RowHit, RowInk, RowKey,
-    RowsBody, Selected, Selection, SelectionBody, Slot, Source, Table, TableState, Tone,
+    By, Cell, Col, FedParts, FedSource, Level, Nav, NavKeys, NavOutcome, Picked, RowHit, RowInk,
+    RowKey, RowsBody, Selected, Selection, SelectionBody, Slot, Source, Table, TableState, Tone,
 };
 use kui_text::testing::{PLEX_SANS, PLEX_SANS_FAMILY};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, SystemFonts, TextStyle};
@@ -62,22 +63,6 @@ fn rubber_fonts() -> Arc<FontLibrary> {
             .icon_sets(kui_theme_rubber::RUBBER_GLYPHS.sets())
             .build(),
     )
-}
-
-/// Wait for the figures' numeric table: counted, not timed, so a stopped
-/// run still lands it (60 s of waits).
-fn wait_for_numeric(phases: &mut Phases, figures: StyleId) {
-    let mut waits = 0_u32;
-    loop {
-        let engine = phases.text_mut().expect("text engine");
-        engine.drain_numeric();
-        if engine.numeric(figures).is_some() {
-            return;
-        }
-        waits += 1;
-        assert!(waits < 60_000, "the numeric table did not land");
-        std::thread::sleep(Duration::from_millis(1));
-    }
 }
 
 /// The text styles: figures and words, 12 points.
@@ -738,6 +723,200 @@ fn a_plain_arrow_at_the_edge_selects_the_cursors_row_alone() {
     assert_eq!(fired.len(), 3, "the edge's change fires");
     assert_eq!(fired[2].by, By::Key);
     assert_eq!(fired[2].cursor.key, Some(0));
+}
+
+/// A writer's move by rows (`Nav::By`) at the edge does what an up or
+/// down verb does there: the set becomes the cursor's row alone.
+///
+/// Breaks if a move by rows is not taken for a move up or down.
+#[test]
+fn a_writers_move_by_rows_at_the_edge_selects_the_cursors_row_alone() {
+    // An up verb first: the control.
+    for verb in [Nav::Up, Nav::By(-2)] {
+        let mut win = Win::mount(Some(ROWS));
+        win.click(3, NONE);
+        win.click(0, SHIFT);
+        assert_eq!(win.selected(), [0, 1, 2, 3]);
+        let at = win.update(|table, marks| table.nav(marks, verb));
+        win.frame();
+        assert!(
+            matches!(at, NavOutcome::Edge),
+            "control: {verb:?} at the edge"
+        );
+        assert_eq!(win.cursor(), Some(0));
+        assert_eq!(win.selected(), [0], "{verb:?} at the edge");
+        assert_eq!(win.selects().len(), 2, "a writer fires nothing");
+    }
+}
+
+/// A writer's move by no rows (`Nav::By(0)`, a computed delta) leaves the
+/// set as it is, at the edge or not: it is no move up or down.
+///
+/// Breaks if a move by no rows is taken for a move at the edge.
+#[test]
+fn a_writers_move_by_no_rows_keeps_the_set() {
+    for (from, to) in [(3, 0), (2, 5)] {
+        let mut win = Win::mount(Some(ROWS));
+        win.click(from, NONE);
+        win.click(to, SHIFT);
+        let set = win.selected();
+        assert_eq!(set.len(), 4, "control: a range");
+        let at = win.update(|table, marks| table.nav(marks, Nav::By(0)));
+        win.frame();
+        assert!(matches!(at, NavOutcome::Edge), "it moves nothing");
+        assert_eq!(win.cursor(), Some(to));
+        assert_eq!(win.selected(), set, "from row {to}");
+    }
+}
+
+/// `set_selected` takes a key given twice once: over a set with another
+/// key it drops that one and reports the change, and over that key alone
+/// it reports none.
+///
+/// Breaks if a key given twice is counted twice.
+#[test]
+fn a_key_given_twice_is_selected_once() {
+    let mut win = Win::mount(Some(ROWS));
+    assert!(win.update(|table, marks| table.set_selected(marks, [1, 2])));
+    assert!(
+        win.update(|table, marks| table.set_selected(marks, [1, 1])),
+        "{{1, 2}} to {{1}} changes the set"
+    );
+    win.frame();
+    assert_eq!(win.selected(), [1]);
+    assert_eq!(win.with(|lease, s| s.table.selected_count(lease)), 1);
+    assert!(
+        !win.update(|table, marks| table.set_selected(marks, [1, 1])),
+        "{{1}} to {{1}} changes nothing"
+    );
+    assert!(
+        !win.update(|table, marks| table.set_selected(marks, [1])),
+        "control: nor does the key once"
+    );
+    assert!(
+        win.update(|table, marks| table.set_selected(marks, [2, 2, 1])),
+        "control: {{1}} to {{1, 2}}"
+    );
+    assert_eq!(win.with(|lease, s| s.table.selected_count(lease)), 2);
+}
+
+/// The app drops the keys it took out of an app-ordered table's rows with
+/// `deselect`: the others stay selected, the count drops, a row that
+/// reuses a dropped key shows unselected, and the call allocates nothing.
+///
+/// Breaks if a removed key stays selected, or dropping it allocates.
+#[test]
+fn deselect_drops_the_keys_the_app_removed_and_allocates_nothing() {
+    let mut win = Win::mount(Some(ROWS));
+    win.click(1, NONE);
+    win.click(3, COMMAND);
+    win.click(5, COMMAND);
+    assert_eq!(win.selected(), [1, 3, 5]);
+    // The app takes the rows of keys 3 and 5 out.
+    let kept: Vec<Slot> = (0..ROWS)
+        .filter(|&k| k != 3 && k != 5)
+        .map(Slot::row)
+        .collect();
+    win.update(|table, marks| table.set_rows(marks, kept.iter().copied()));
+    win.frame();
+    assert_eq!(
+        win.with(|lease, s| s.table.selected_count(lease)),
+        3,
+        "control: the set keeps them until the app drops them"
+    );
+
+    // Positive control: the counting allocator observes a planted one.
+    let start = Snapshot::now();
+    let planted = black_box(Box::new(42_u64));
+    let control = Snapshot::now().since(start).region(0);
+    drop(planted);
+    assert_eq!(control.allocs, 1, "the control counts its allocation");
+
+    let gone: [RowKey; 2] = [3, 5];
+    let start = Snapshot::now();
+    let dropped = win.update(|table, marks| table.deselect(marks, &gone));
+    let cost = Snapshot::now().since(start).region(0);
+    assert!(dropped, "the set changed");
+    assert_eq!(cost.allocs, 0, "deselect allocates nothing");
+    assert!(
+        !win.update(|table, marks| table.deselect(marks, &gone)),
+        "again: nothing to drop"
+    );
+    win.frame();
+    assert_eq!(win.with(|lease, s| s.table.selected_count(lease)), 1);
+    assert_eq!(win.selected(), [1]);
+    // A new row takes key 3.
+    win.update(|table, marks| {
+        table.set_rows(marks, (0..ROWS).filter(|&k| k != 5).map(Slot::row));
+    });
+    win.frame();
+    assert!(
+        !win.with(|lease, s| s.table.is_selected(lease, 3)),
+        "the row that reuses a dropped key is not selected"
+    );
+    assert_eq!(win.selected(), [1]);
+    assert_eq!(win.selects().len(), 3, "deselect fires nothing");
+}
+
+/// `deselect` drops the range's anchor too when it is one of the keys: a
+/// Shift-click then runs from the cursor's row, not from a new row that
+/// took the anchor's key.
+///
+/// Breaks if a dropped key stays the anchor.
+#[test]
+fn deselect_drops_an_anchor_among_its_keys() {
+    let mut win = Win::mount(Some(ROWS));
+    win.click(5, NONE);
+    win.click(2, SHIFT);
+    assert_eq!(win.selected(), [2, 3, 4, 5]);
+    assert_eq!(win.cursor(), Some(2), "control: the anchor is row 5");
+    assert!(win.update(|table, marks| {
+        table.set_rows(marks, (0..ROWS).filter(|&k| k != 5).map(Slot::row));
+        table.deselect(marks, &[5])
+    }));
+    win.frame();
+    // A new row takes key 5, in the old one's place.
+    win.update(|table, marks| table.set_rows(marks, (0..ROWS).map(Slot::row)));
+    win.frame();
+    assert_eq!(win.selected(), [2, 3, 4]);
+    win.click(7, SHIFT);
+    assert_eq!(
+        win.selected(),
+        [2, 3, 4, 5, 6, 7],
+        "the range runs from the cursor's row"
+    );
+}
+
+/// A single-select table's `selected` is the cursor's row while the table
+/// shows it, in either band of a ladder, as `selected_all` and
+/// `selected_count` have it.
+///
+/// Breaks if `selected` reads band 0's keys alone.
+#[test]
+fn a_single_select_tables_selected_is_the_cursors_row() {
+    let mut win = Win::mount(None);
+    assert!(win.selected().is_empty(), "no cursor, nothing");
+    win.click(3, NONE);
+    assert_eq!(win.selected(), [3]);
+    win.update(|table, marks| {
+        table.set_rows(
+            marks,
+            (0..ROWS / 2).map(|k| Slot::rung(k, k + ROWS / 2, Cell::Empty)),
+        );
+    });
+    win.frame();
+    let _ = win.update(|table, marks| table.select(marks, Some(25), 1));
+    win.frame();
+    assert_eq!(
+        win.with(|lease, s| s.table.selected_all(lease).collect::<Vec<_>>()),
+        [25],
+        "control: selected_all has it"
+    );
+    assert_eq!(win.with(|lease, s| s.table.selected_count(lease)), 1);
+    assert_eq!(win.selected(), [25], "band 1's cursor");
+    let _ = win.update(|table, marks| table.select(marks, Some(7), 0));
+    win.frame();
+    assert_eq!(win.selected(), [7], "control: band 0's");
 }
 
 /// `cursor_row` on an app-ordered table's source panics: its rows have a

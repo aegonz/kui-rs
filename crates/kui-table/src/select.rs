@@ -163,32 +163,31 @@ impl KeySet {
         self.remove(key) || self.insert(key)
     }
 
-    /// The keys `range` yields (each once) join the set, which first drops
-    /// every key unless `add`; the anchor stays. Whether the set changed.
-    /// Nothing allocates: a replacing range reads the keys twice, once to
-    /// tell whether they are the set already.
+    /// The keys `range` yields join the set (a key yielded twice, once),
+    /// which first drops every key unless `add`; the anchor stays. Whether
+    /// the set changed. Nothing allocates: a replacing range reads the
+    /// keys twice, once to tell whether every one is selected already.
     pub(crate) fn range(&mut self, range: impl Iterator<Item = RowKey> + Clone, add: bool) -> bool {
-        if !add {
-            // The same rows again change nothing: every key the range
-            // takes is selected, and nothing else is.
-            let (mut taken, mut held) = (0_u32, 0_u32);
-            for key in range.clone() {
-                if self.takes(key) {
-                    taken += 1;
-                    held += u32::from(self.contains(key));
-                }
+        if add {
+            let mut changed = false;
+            for key in range {
+                changed |= self.insert(key);
             }
-            if taken == held && held == self.count {
-                return false;
-            }
-            self.bits.fill(0);
-            self.count = 0;
+            return changed;
         }
-        let mut changed = !add;
+        // The same set again: every key the range takes was selected, and
+        // as many keys are (a key yielded twice counts once in the set,
+        // so a count of the range's keys would not tell).
+        let held = range
+            .clone()
+            .all(|key| !self.takes(key) || self.contains(key));
+        let was = self.count;
+        self.bits.fill(0);
+        self.count = 0;
         for key in range {
-            changed |= self.insert(key);
+            self.insert(key);
         }
-        changed
+        !(held && self.count == was)
     }
 
     /// Every key `keys` yields, and no other; the anchor is dropped.

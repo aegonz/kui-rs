@@ -159,10 +159,10 @@ impl<S, R> Table<S, R> {
     ///
     /// # Panics
     ///
-    /// If `cols` holds more than 32 columns, or a column's
-    /// [`Col::chars`] is over 48 (at compile time when the table is built in
-    /// a constant). A debug build also stops if two columns share an id
-    /// ([`Col::id`]).
+    /// If `cols` holds more than 32 columns, if a column's
+    /// [`Col::chars`] is over 48, or if two columns share an id
+    /// ([`Col::id`], which their widths are kept by), in every build (at
+    /// compile time when the table is built in a constant).
     #[must_use]
     pub const fn new(
         cols: &'static [Col],
@@ -174,7 +174,7 @@ impl<S, R> Table<S, R> {
             cols.len() <= MAX_COLS,
             "kui-table supports at most 32 columns"
         );
-        // The ids seen so far, a bit each: checked in debug builds only.
+        // The ids seen so far, a bit each.
         let mut ids = [0_u64; 4];
         let mut idx = 0;
         while idx < cols.len() {
@@ -182,15 +182,13 @@ impl<S, R> Table<S, R> {
                 cols[idx].chars <= MAX_CHARS,
                 "kui-table supports at most 48 characters a column (Col::chars)"
             );
-            if cfg!(debug_assertions) {
-                let id = cols[idx].id;
-                let (word, bit) = ((id >> 6) as usize, 1_u64 << (id & 63));
-                assert!(
-                    ids[word] & bit == 0,
-                    "two of a table's columns share an id (Col::id)"
-                );
-                ids[word] |= bit;
-            }
+            let id = cols[idx].id;
+            let (word, bit) = ((id >> 6) as usize, 1_u64 << (id & 63));
+            assert!(
+                ids[word] & bit == 0,
+                "two of a table's columns share an id (Col::id)"
+            );
+            ids[word] |= bit;
             idx += 1;
         }
         Self {

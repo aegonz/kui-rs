@@ -25,11 +25,11 @@
 //! - The fed table's (design 1.5 §6.1): `table/thumb_drag_100k_30x20`,
 //!   `table/thumb_drag_cold_100k` and `_1m`, `table/thumb_drag_text_100k`,
 //!   `table/fling_100k_8col`, `table/sorted_ticks_300`,
-//!   `table/sorted_ticks_300_cursor` (advisory: the ticks on a source that
-//!   keeps the cursor's row in a cell of its own, which costs the
-//!   difference while no drained row is the cursor's),
-//!   `table/sorted_ticks_300_cursor_ticking` (advisory: the same with the
-//!   cursor on a ticking row, whose slot changes every frame),
+//!   `table/sorted_ticks_300_cursor` (the ticks on a source that keeps the
+//!   cursor's row in a cell of its own, which costs the difference while
+//!   no drained row is the cursor's),
+//!   `table/sorted_ticks_300_cursor_ticking` (the same with the cursor on a
+//!   ticking row, whose slot changes every frame),
 //!   `table/resort_apply_100k` and `table/scroll_in_window_1m`, each a frame
 //!   of a table whose rows a data worker orders (`kui_table::ab`'s module
 //!   doc says what each does).

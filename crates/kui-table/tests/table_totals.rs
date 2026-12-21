@@ -7,7 +7,6 @@
 use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use kui_core::cells::{Capacity, Local, RowSlots, RowTable, RowTableTx};
 use kui_core::inbox::{Inbox, Never};
@@ -23,6 +22,7 @@ use kui_data::SortSpec;
 use kui_data::ab::{AMOUNT, BLANK, Below, Columns, GROUP, Row, VALUE};
 use kui_data::testing::{Control, Pump, Turn};
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec};
+use kui_table::ab::wait_for_numeric;
 use kui_table::{
     Cell, Col, FedParts, FedSource, Level, MAX_TOTALS, PubMsg, RowInk, RowKey, Slot, SlotRowBody,
     Source, Table, TableHeadBody, TableState, Tone, Totals, TotalsBody,
@@ -47,22 +47,6 @@ fn rubber_fonts() -> Arc<FontLibrary> {
             .icon_sets(kui_theme_rubber::RUBBER_GLYPHS.sets())
             .build(),
     )
-}
-
-/// Wait for the figures' numeric table: counted, not timed, so a stopped
-/// run still lands it (60 s of waits).
-fn wait_for_numeric(phases: &mut Phases, figures: StyleId) {
-    let mut waits = 0_u32;
-    loop {
-        let engine = phases.text_mut().expect("text engine");
-        engine.drain_numeric();
-        if engine.numeric(figures).is_some() {
-            return;
-        }
-        waits += 1;
-        assert!(waits < 60_000, "the numeric table did not land");
-        std::thread::sleep(Duration::from_millis(1));
-    }
 }
 
 /// The text styles: figures and words, 12 points.

@@ -229,12 +229,8 @@ table/thumb_drag_text_100k (advisory: its text columns shape names never shown o
 frames, which allocates until kui-text's shape cache follows (design 1.5 §10); \
 table/thumb_drag_100k_30x20 gates the table's share)\n\
 table/fling_100k_8col\ntable/sorted_ticks_300\n\
-table/sorted_ticks_300_cursor (advisory: table/sorted_ticks_300 on a source that keeps \
-the cursor's row in a cell of its own; the difference between the two is that cell's \
-standing cost, while no drained row is the cursor's)\n\
-table/sorted_ticks_300_cursor_ticking (advisory: table/sorted_ticks_300_cursor with the \
-cursor on a ticking row, whose slot changes and whose row is copied into its cell every \
-frame)\ntable/resort_apply_100k\n\
+table/sorted_ticks_300_cursor\ntable/sorted_ticks_300_cursor_ticking\n\
+table/resort_apply_100k\n\
 table/scroll_in_window_1m\ntable/arrow_fed_100k\ntable/resize_drag_100k\n\
 table/resize_drag_text_100k (advisory: each frame cuts the names in view at a width \
 never seen and shapes each cut, which allocates (a name that fits keeps its shape); \
@@ -490,9 +486,8 @@ fn the_table_workload_allocates_nothing_once_warm() {
         assert_eq!((run.frames, run.published), (frames, frames), "{run:?}");
         assert!(run.thread_instructions > 0, "{run:?}");
         let text = run.workload == "table/thumb_drag_text_100k" || fresh;
-        let cell = run.workload.starts_with("table/sorted_ticks_300_cursor");
         let crossing = run.workload == "table/pinned_crossing_pair";
-        assert_eq!(run.advisory, text || cell || crossing, "{run:?}");
+        assert_eq!(run.advisory, text || crossing, "{run:?}");
         if !text {
             assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
         }

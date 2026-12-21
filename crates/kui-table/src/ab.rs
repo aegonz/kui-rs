@@ -291,7 +291,7 @@ impl Component for TickScreen {
 
 /// Mount a `slot_count`-slot table over the 256 rows, built for `arm`,
 /// under `theme` with `fonts` in a `viewport`, showing `slots`; run its first
-/// frame and wait (up to 10 s) for its figures' numeric table to land, so no
+/// frame and wait for its figures' numeric table to land, so no
 /// step measures that wait.
 fn mount(
     theme: &Theme,
@@ -400,12 +400,12 @@ impl TickLoad {
     }
 
     /// Mount the table for `arm` under `theme` with `fonts`, run its first
-    /// frame, and wait (up to 10 s) for its figures' numeric table to land,
+    /// frame, and wait for its figures' numeric table to land,
     /// so no step measures that wait.
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s.
+    /// If the numeric table does not land ([`wait_for_numeric`]).
     #[must_use]
     pub fn with_arm(theme: &Theme, fonts: Arc<FontLibrary>, arm: Arm) -> Self {
         // 50 shown slots spread across the 256 keys (0, 5, 10, ..., 245).
@@ -560,7 +560,7 @@ impl ArrowLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s.
+    /// If the numeric table does not land ([`wait_for_numeric`]).
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
         let slots = (0..u32::from(ARROW_KEYS)).map(Slot::row);
@@ -677,8 +677,8 @@ impl ScrollLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s, or the middle row
-    /// is not reached.
+    /// If the numeric table does not land ([`wait_for_numeric`]), or the middle
+    /// row is not reached.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>, count: u32) -> Self {
         let slots = (0..count).map(Slot::row);
@@ -776,7 +776,7 @@ impl ShiftLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s.
+    /// If the numeric table does not land ([`wait_for_numeric`]).
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
         Self::at(theme, fonts, 0)
@@ -786,8 +786,8 @@ impl ShiftLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s, or row 500 is not
-    /// reached.
+    /// If the numeric table does not land ([`wait_for_numeric`]), or row 500 is
+    /// not reached.
     #[must_use]
     pub fn anchored(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
         Self::at(theme, fonts, SHIFT_ROWS / 2)
@@ -914,8 +914,8 @@ impl StepLoad {
     ///
     /// # Panics
     ///
-    /// If the numeric table does not land within 10 s, or row 300 is not
-    /// reached.
+    /// If the numeric table does not land ([`wait_for_numeric`]), or row 300 is
+    /// not reached.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
         let (mut phases, mut delta, state) = mount(

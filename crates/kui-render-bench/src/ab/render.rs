@@ -387,17 +387,6 @@ pub const TOOL: Tool = Tool {
              table/resize_drag_100k gates the table's share",
         ),
         (
-            "table/sorted_ticks_300_cursor",
-            "table/sorted_ticks_300 on a source that keeps the cursor's row in a \
-             cell of its own; the difference between the two is that cell's \
-             standing cost, while no drained row is the cursor's",
-        ),
-        (
-            "table/sorted_ticks_300_cursor_ticking",
-            "table/sorted_ticks_300_cursor with the cursor on a ticking row, whose \
-             slot changes and whose row is copied into its cell every frame",
-        ),
-        (
             "table/pinned_crossing_pair",
             "priced, not gated: each step rebuilds the table twice, mounting and \
              unmounting the panes' nodes; table/hscroll_pinned and \
@@ -1052,10 +1041,10 @@ mod tests {
     }
 
     /// The shaping resizes, the busy band tick (F-867), the table's text
-    /// drags, the cursor's cell ticks and the pinned table's crossing alone
-    /// are advisory, and they are workloads.
+    /// drags and the pinned table's crossing alone are advisory, and they
+    /// are workloads: the cursor's cell ticks gate, as the ticks do.
     #[test]
-    fn the_shaping_resizes_and_the_busy_band_tick_alone_are_advisory() {
+    fn the_advisory_rows_are_these_alone() {
         let advisory = [
             "core/layout_text_resize_1k",
             "core/layout_text_resize_cut_1k",
@@ -1066,8 +1055,6 @@ mod tests {
             "render/band_tick_busy",
             "table/thumb_drag_text_100k",
             "table/resize_drag_text_100k",
-            "table/sorted_ticks_300_cursor",
-            "table/sorted_ticks_300_cursor_ticking",
             "table/pinned_crossing_pair",
         ];
         assert_eq!(

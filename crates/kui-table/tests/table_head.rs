@@ -265,18 +265,7 @@ impl Win {
             cols,
         };
         win.frame();
-        // Counted, not timed: a stopped run still lands it (60 s of waits).
-        let mut waits = 0_u32;
-        loop {
-            let engine = win.phases.text_mut().expect("text engine");
-            engine.drain_numeric();
-            if engine.numeric(figures).is_some() {
-                break;
-            }
-            waits += 1;
-            assert!(waits < 60_000, "the numeric table did not land");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        kui_table::ab::wait_for_numeric(&mut win.phases, figures);
         win.frame();
         win
     }

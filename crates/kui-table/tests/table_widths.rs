@@ -220,18 +220,7 @@ impl Win {
             pending: Pending::new(),
         };
         win.frame();
-        // Counted, not timed: a stopped run still lands it (60 s of waits).
-        let mut waits = 0_u32;
-        loop {
-            let engine = win.phases.text_mut().expect("text engine");
-            engine.drain_numeric();
-            if engine.numeric(figures).is_some() {
-                break;
-            }
-            waits += 1;
-            assert!(waits < 60_000, "the numeric table did not land");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        kui_table::ab::wait_for_numeric(&mut win.phases, figures);
         win.frame();
         win
     }
@@ -876,4 +865,23 @@ fn a_drag_and_its_on_resize_allocate_nothing_once_warm() {
         "a drag allocates nothing: {} bytes",
         counted.alloc_bytes
     );
+}
+
+/// Two columns that share an id would share one width and one
+/// `on_resize` word, so `Table::new` stops in every build: a release build
+/// too, not only one with `debug_assertions`.
+///
+/// Breaks if a build takes columns that share an id.
+#[test]
+#[should_panic(expected = "share an id")]
+fn columns_that_share_an_id_stop_every_build() {
+    static SHARED: [Col; 2] = [LOW, col(10, "TWIN", 8, 0)];
+    let w = Win::new(600);
+    let source = Source::keyed(Shelf::table(w.st), shelf_row);
+    let _ = black_box(Table::new(
+        black_box(&SHARED),
+        source,
+        shelf_cell,
+        shelf_ink,
+    ));
 }

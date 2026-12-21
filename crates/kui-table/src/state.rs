@@ -449,7 +449,9 @@ pub enum Nav {
     Up,
     /// Next row with a key in the cursor's band.
     Down,
-    /// Move by `delta` rows in the cursor's band (negative up, positive down).
+    /// Move by `delta` rows in the cursor's band (negative up, positive
+    /// down). `0` moves nothing and leaves a multi-select table's set as it
+    /// is.
     By(i16),
     /// Move up by `max(1, viewport_rows - 1)` rows in the cursor's band.
     PageUp,
@@ -468,12 +470,13 @@ pub enum Nav {
 impl Nav {
     /// Whether it moves the cursor up or down the rows (not across a
     /// ladder's bands): the moves Shift extends a multi-select table's
-    /// range with.
+    /// range with. A move by no rows is none.
     pub(crate) const fn is_vertical(self) -> bool {
-        matches!(
-            self,
-            Self::Up | Self::Down | Self::PageUp | Self::PageDown | Self::Home | Self::End
-        )
+        match self {
+            Self::By(delta) => delta != 0,
+            Self::Up | Self::Down | Self::PageUp | Self::PageDown | Self::Home | Self::End => true,
+            Self::Left | Self::Right => false,
+        }
     }
 }
 
@@ -1321,7 +1324,7 @@ impl TableState {
     /// top with the pointer elsewhere, new rows above show.
     ///
     /// A multi-select table keeps a key these rows leave out in its set
-    /// ([`Self::multi_select`]): drop it ([`Self::set_selected`]) before
+    /// ([`Self::multi_select`]): drop it ([`Self::deselect`]) before
     /// another row takes it.
     ///
     /// # Panics
@@ -2579,7 +2582,7 @@ impl TableState {
     /// A fed table drops a key from the set when its worker releases it
     /// (its rows are gone for good). An app-ordered table keeps a key the
     /// app took out of its rows: it is the app's to drop
-    /// ([`Self::set_selected`]) before it gives the key to another row.
+    /// ([`Self::deselect`]) before it gives the key to another row.
     ///
     /// # Panics
     ///
@@ -2613,9 +2616,27 @@ impl TableState {
     /// The selected rows the table shows, in its order: what the user sees
     /// selected, and what an app's "delete selected" takes. A selected row
     /// a filter hides is not among them ([`Self::selected_all`] gives it).
-    /// One pass over the order.
+    /// On a multi-select table, one pass over the order; on a single-select
+    /// one, the cursor's key when the order shows it, in the cursor's band
+    /// (a find of it in the order: a scan of an app-ordered one, a lookup
+    /// in a fed one).
     pub fn selected<'a>(&'a self, lease: &'a Lease<'_>) -> impl Iterator<Item = RowKey> + 'a {
-        order_keys(&self.book.get(lease).order).filter(move |&key| self.is_selected(lease, key))
+        let order = &self.book.get(lease).order;
+        let picks = self.picks.get(lease);
+        let (walk, single) = match picks.mode() {
+            Selection::Multi => (order.len(), None),
+            Selection::Single => {
+                let cursor = self.cursor_cell.get(lease);
+                let shown = cursor
+                    .key
+                    .filter(|&key| key != NO_KEY && order.find(key, Some(cursor.band)).is_some());
+                (0, shown)
+            }
+        };
+        order_keys(order)
+            .take(walk)
+            .filter(move |&key| picks.contains(key))
+            .chain(single)
     }
 
     /// Every selected row, those a filter hides included, in key order
@@ -2629,7 +2650,9 @@ impl TableState {
         picks.iter().chain(single)
     }
 
-    /// How many rows are selected, those a filter hides included.
+    /// How many rows are selected, those a filter hides included, and on
+    /// an app-ordered table the keys the app took out of its rows and has
+    /// not dropped ([`Self::deselect`]).
     #[must_use]
     pub fn selected_count(&self, lease: &Lease<'_>) -> u32 {
         let picks = self.picks.get(lease);
@@ -2643,9 +2666,8 @@ impl TableState {
     /// single-select one, whose selection is the cursor: [`Self::select`]).
     /// The anchor is dropped (the next Shift gesture runs from the
     /// cursor's row) and the cursor stays. Fires no
-    /// [`crate::Table::on_select`]. Returns whether the set changed (keys
-    /// given twice may report a change that is none, which repaints the
-    /// rows once).
+    /// [`crate::Table::on_select`]. Returns whether the set changed; a key
+    /// given twice is selected once.
     pub fn set_selected(
         &mut self,
         marks: &mut Marks,
@@ -2654,6 +2676,21 @@ impl TableState {
         let keys = keys.into_iter();
         self.picks.edit_if(marks, |set| {
             let changed = set.mode() == Selection::Multi && set.every(keys);
+            (changed, changed)
+        })
+    }
+
+    /// Drop `keys` from a multi-select table's set (nothing on a
+    /// single-select one): the keys of rows the app took out of an
+    /// app-ordered table, before it gives one to another row
+    /// ([`Self::multi_select`]). The others stay selected; the anchor is
+    /// dropped if it is one of them (the next Shift gesture runs from the
+    /// cursor's row), and the cursor stays. A key not selected is passed
+    /// over. Fires no [`crate::Table::on_select`] and allocates nothing.
+    /// Returns whether the set changed.
+    pub fn deselect(&mut self, marks: &mut Marks, keys: &[RowKey]) -> bool {
+        self.picks.edit_if(marks, |set| {
+            let changed = set.release(keys);
             (changed, changed)
         })
     }
