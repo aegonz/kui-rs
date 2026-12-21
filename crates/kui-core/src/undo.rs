@@ -187,6 +187,13 @@ pub struct TextUndo {
     /// A composition is open in the field: Undo and Redo change nothing
     /// there, so the Edit menu greys both titles.
     pub composing: bool,
+    /// Which of the field's values the report is for: a number the field
+    /// picks (a text field gives its value's own), or 0 for none: an empty
+    /// report, or one no write voids (a password field's). A write voids
+    /// the report only for the value it wrote, so a write to a value the
+    /// field showed before it was bound to another leaves the report of the
+    /// one it shows.
+    pub value: u32,
 }
 
 /// Which tier answers an Undo or a Redo ([`EventCx::undo_tier`](crate::phase::EventCx::undo_tier)).
@@ -230,6 +237,17 @@ pub struct UndoState {
     /// by every run of a hub group, which no group holds. A text field
     /// extends its open group only while that group's stamp is still this
     /// one, so after a hub Undo or Redo its typing opens a new group.
+    pub newest: u64,
+}
+
+/// The two words of [`UndoState`] a text field reads around each edit
+/// ([`Lease::undo_mark`](crate::phase::Lease::undo_mark)), copied without
+/// the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UndoMark {
+    /// [`UndoState::epoch`].
+    pub epoch: u32,
+    /// [`UndoState::newest`].
     pub newest: u64,
 }
 

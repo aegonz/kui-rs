@@ -130,8 +130,8 @@ fn undo_mark_allocates_nothing() {
     let mut sum = 0_u64;
     let allocs = allocations(|| {
         for i in 0..SAMPLE {
-            let (epoch, newest) = phases.lease().undo_mark();
-            sum = sum.wrapping_add(u64::from(epoch) ^ newest);
+            let mark = phases.lease().undo_mark();
+            sum = sum.wrapping_add(u64::from(mark.epoch) ^ mark.newest);
             if i % 10 == 0 {
                 change::<0>(&mut phases, doc, i32::try_from(i).unwrap_or(0));
             }

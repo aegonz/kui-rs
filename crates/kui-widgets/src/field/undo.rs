@@ -14,13 +14,26 @@
 //! and its count of edits, which every write moves): a mark other than the
 //! one the history last saw means the text changed behind it, or another
 //! value is under the field (a swap, a row moved under an index lens, a
-//! value replaced whole), and the history is dropped before it records,
-//! undoes or redoes, so it never splices at stale offsets. A program's
-//! write through the field's state also empties the field's report at once
-//! (`Marks::text_undo_void`), so the Edit menu stops naming its typing with
-//! no key; where nothing told the menu (a value moved under the field), the
-//! key the menu named refuses with a beep rather than reach the app's edit
-//! behind it.
+//! value replaced whole or by a clone), and the history is dropped before
+//! it records, undoes or redoes, so it never splices at stale offsets.
+//! The Edit menu stops naming the typing with no key:
+//! - a program's write through the field's state empties the field's
+//!   report at once (`Marks::text_undo_void`, for the value it wrote: a
+//!   write to a value the field showed before a rebind leaves it);
+//! - any other change that marks the value's readers (a write to its cell,
+//!   two states swapped and both marked) reaches the field's Paint, which
+//!   reads the value, finds the mark moved, drops the history and replaces
+//!   the report ([`History::behind`]).
+//!
+//! The next key in the field ends the history too, whichever comes first,
+//! and reports it: an arrow key or Select All as an edit does
+//! ([`History::dropped`]). Undo or Redo, while the menu still names the
+//! typing, refuses with a beep rather than reach the app's edit behind it
+//! ([`History::command`]). So it does after a bare `mem::swap` of two
+//! states, which marks nothing: the screen still shows the typing then, as
+//! the menu still names it. The window's report stands for the menu here:
+//! each of several keys in one batch is answered by the report the one
+//! before it left, as if the menu were composed between them.
 
 use kui_core::input::{Command, Handled};
 use kui_core::phase::{EventCx, Lease};
@@ -58,7 +71,7 @@ impl Typing {
     /// (and, as any new change, voids what the hub could redo, unless the
     /// field is in a modal pop-up open over the app).
     pub(crate) fn edited(&mut self, cx: &mut EventCx<'_>) {
-        if self.stamp != Some(cx.undo_mark().1) {
+        if self.stamp != Some(cx.undo_mark().newest) {
             self.stamp = Some(cx.undo_stamp());
             cx.set_text_undo(self.report());
         }
@@ -75,9 +88,9 @@ impl Typing {
         typed: bool,
         fire: impl FnOnce(&mut Lease<'_>),
     ) {
-        let (epoch, _) = cx.undo_mark();
+        let epoch = cx.undo_mark().epoch;
         fire(cx.lease());
-        self.recorded = cx.undo_mark().0 != epoch;
+        self.recorded = cx.undo_mark().epoch != epoch;
         if self.recorded {
             self.settled(cx);
         } else if typed {
@@ -177,12 +190,16 @@ impl Typing {
         Handled::Yes
     }
 
+    /// Its report: for no value (0, which no [`FieldValue`] is), as no
+    /// program's write voids a password or number field's (design 2.1
+    /// D21).
     const fn report(&self) -> TextUndo {
         TextUndo {
             undo_top: self.stamp,
             redo_top: None,
             redo_epoch: 0,
             composing: self.composing,
+            value: 0,
         }
     }
 }
@@ -230,8 +247,10 @@ impl History {
     }
 
     /// Drop the history if the value changed behind it: `mark`, its mark
-    /// now, is not the one the history saw. Whether it dropped any.
-    fn check(&mut self, mark: Mark) -> bool {
+    /// now, is not the one the history saw. Whether it dropped any: the
+    /// caller then reports it, as nothing else tells the window.
+    #[must_use = "a dropped history must be reported, or the Edit menu keeps naming it"]
+    pub(crate) fn check(&mut self, mark: Mark) -> bool {
         if mark == self.expects {
             return false;
         }
@@ -247,16 +266,33 @@ impl History {
         self.carried = None;
     }
 
-    /// Where the value, its mark `mark` now, records the user's edit of
-    /// `kind`, with the window's `newest` stamp read before it: checked
-    /// against the mark first.
-    pub(crate) fn recording(&mut self, mark: Mark, kind: UndoKind, newest: u64) -> Recording<'_> {
-        self.check(mark);
+    /// Where the value records the user's edit of `kind`, with the window's
+    /// `newest` stamp read before it, once [`Self::check`] has seen the
+    /// value's mark.
+    pub(crate) const fn recording(&mut self, kind: UndoKind, newest: u64) -> Recording<'_> {
         Recording {
             history: &mut self.history,
             kind,
             newest,
         }
+    }
+
+    /// The field's Paint read its value at `now`: where the value changed
+    /// behind the history (a write to its cell, a marked swap: nothing told
+    /// the field of it), the history is dropped, and its report, which the
+    /// field gives the window from Paint (`Marks::text_undo_replace`), so
+    /// the Edit menu stops naming the typing with no key. `None` when the
+    /// history saw the value, or held nothing.
+    pub(crate) fn behind(&mut self, now: Now) -> Option<TextUndo> {
+        self.check(now.mark).then(|| self.text_undo(now.composing))
+    }
+
+    /// The user's edit found the value changed behind the history
+    /// ([`Self::check`] dropped it), its value at `now`: the field reports
+    /// it here, as an edit that changes no text (an arrow key, Select All)
+    /// is told to no one.
+    pub(crate) fn dropped(&self, cx: &mut EventCx<'_>, now: Option<Now>) {
+        cx.set_text_undo(self.text_undo(now.is_some_and(|now| now.composing)));
     }
 
     /// The value's mark after a change the history saw.
@@ -285,13 +321,13 @@ impl History {
         fire: Option<impl FnOnce(&mut Lease<'_>)>,
         now: impl Fn(&Lease<'_>) -> Option<Now>,
     ) {
-        let (epoch, _) = cx.undo_mark();
+        let epoch = cx.undo_mark().epoch;
         if let Some(fire) = fire {
             fire(cx.lease());
         }
         let now = now(cx.lease());
         let wrote = now.is_some_and(|now| now.mark != self.expects);
-        if cx.undo_mark().0 != epoch || wrote {
+        if cx.undo_mark().epoch != epoch || wrote {
             self.drop_all();
         } else if stamp && self.history.wants_stamp() {
             self.history.set_stamp(cx.undo_stamp());
@@ -302,19 +338,31 @@ impl History {
         }
     }
 
-    /// Whether the field answers Undo or Redo (`command`) itself, its value
-    /// at `now`: what changed behind the history is dropped first, and so
-    /// is a redo list the window moved past (a newer change since the
-    /// field's undo), then the window says which tier answers
-    /// (`EventCx::undo_tier`), with the report it holds now.
-    pub(crate) fn answers(&mut self, cx: &mut EventCx<'_>, command: Command, now: Now) -> bool {
-        self.check(now.mark);
-        if self.redo_epoch != cx.undo_mark().0 {
+    /// Who answers Undo or Redo (`command`) at the field, its value at
+    /// `now`: what changed behind the history is dropped first, and so is
+    /// a redo list the window moved past (a newer change since the field's
+    /// undo), then the window says which tier answers
+    /// (`EventCx::undo_tier`), with the report it holds now. Where the menu
+    /// named the field's typing ([`EventCx::text_undo_held`]) and the field
+    /// can no longer answer (its value changed behind it, and neither its
+    /// Paint nor a key saw it before this one), the field refuses: the key
+    /// does nothing the menu did not name.
+    pub(crate) fn answers(&mut self, cx: &mut EventCx<'_>, command: Command, now: Now) -> Who {
+        let held = cx.text_undo_held();
+        let named = cx.undo_tier(&held, command) == Tier::Field;
+        let _ = self.check(now.mark); // reported below, dropped or not
+        if self.redo_epoch != cx.undo_mark().epoch {
             self.history.forget_redo();
         }
         let report = self.text_undo(now.composing);
         cx.set_text_undo(report);
-        cx.undo_tier(&report, command) == Tier::Field
+        if cx.undo_tier(&report, command) == Tier::Field {
+            Who::Field
+        } else if named {
+            Who::Refused
+        } else {
+            Who::Other
+        }
     }
 
     /// Undo or Redo (`command`) at the focused field, its value at `now`.
@@ -335,8 +383,10 @@ impl History {
         if now.composing {
             return Answer::Kept;
         }
-        if !self.answers(cx, command, now) {
-            return Answer::Passed;
+        match self.answers(cx, command, now) {
+            Who::Field => {}
+            Who::Refused => return Answer::Refused,
+            Who::Other => return Answer::Passed,
         }
         let tops = self.history.tops();
         let own = if command == Command::Undo {
@@ -348,7 +398,7 @@ impl History {
             // The carried typing: the field keeps Undo for it.
             return Answer::Refused;
         }
-        let (epoch, _) = cx.undo_mark();
+        let epoch = cx.undo_mark().epoch;
         let Some((applied, mark)) = apply(cx, &mut self.history) else {
             // The text no longer held what the group did: the history
             // cleared itself.
@@ -370,13 +420,16 @@ impl History {
     /// Undo for that typing ([`Self::command`]).
     pub(crate) fn carry(&mut self, cx: &mut EventCx<'_>, stamp: Option<u64>, now: Now) {
         self.drop_all();
+        // Room for the first run of typing, as a field that takes the focus
+        // has (a password field held none).
+        self.history.reserve_first();
         self.expects = now.mark;
         self.carried = stamp;
         cx.set_text_undo(self.text_undo(now.composing));
     }
 
     /// The field turned into a password field: its newest group's stamp,
-    /// for [`Typing::carry`], and a fresh history in place of this one,
+    /// for [`Typing::hidden`], and a fresh history in place of this one,
     /// whose storage held what was typed.
     pub(crate) fn hide(&mut self) -> Option<u64> {
         let tops = self.history.tops();
@@ -408,13 +461,23 @@ impl History {
         self.history.is_empty() && self.carried.is_none()
     }
 
+    /// Its report, for the value it last saw. With nothing to answer for,
+    /// the empty one, whatever the value or the last redo's epoch: the
+    /// window compares reports whole, and one empty report over another
+    /// must not compose the menu again.
     fn text_undo(&self, composing: bool) -> TextUndo {
         let tops = self.history.tops();
+        let undo_top = tops.undo.and_then(|top| top.stamp).or(self.carried);
+        let redo_top = tops.redo.and_then(|top| top.stamp);
+        if undo_top.is_none() && redo_top.is_none() && !composing {
+            return TextUndo::default();
+        }
         TextUndo {
-            undo_top: tops.undo.and_then(|top| top.stamp).or(self.carried),
-            redo_top: tops.redo.and_then(|top| top.stamp),
+            undo_top,
+            redo_top,
             redo_epoch: self.redo_epoch,
             composing,
+            value: self.expects.instance,
         }
     }
 }
@@ -436,6 +499,18 @@ impl Now {
     }
 }
 
+/// Who answers Undo or Redo at a plain field ([`History::answers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Who {
+    /// The field: it undoes or redoes one of its groups, or refuses.
+    Field,
+    /// The app's edit, or none (a beep): the command passes on.
+    Other,
+    /// The Edit menu named the field's typing, which the field no longer
+    /// holds: the command is taken, with a beep.
+    Refused,
+}
+
 /// How the field answered Undo or Redo ([`History::command`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Answer {
@@ -448,4 +523,27 @@ pub(crate) enum Answer {
     /// The Edit menu named the field's typing, but the field cannot undo
     /// it: the command is taken, with a beep, and changes nothing.
     Refused,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{History, Mark, TextUndo};
+
+    /// With nothing to answer for, a field's report is the empty one,
+    /// whatever value it saw and whenever it last undid, so it composes no
+    /// menu again over another empty report. An open composition still
+    /// greys the menu, for the value it is in.
+    #[test]
+    fn a_history_that_holds_nothing_gives_the_empty_report() {
+        let mut history = History::default();
+        history.saw(Mark {
+            instance: 7,
+            edits: 3,
+        });
+        history.redo_epoch = 5;
+        assert_eq!(history.text_undo(false), TextUndo::default());
+        let composing = history.text_undo(true);
+        assert!(composing.composing);
+        assert_eq!(composing.value, 7);
+    }
 }

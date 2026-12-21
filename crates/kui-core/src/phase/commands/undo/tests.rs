@@ -18,7 +18,7 @@ use crate::inbox::{Inbox, Never};
 use crate::node::{MountSpec, NodeId, NodeKind};
 use crate::phase::{Config, Lease, Marks, Phases, StateId};
 use crate::slots::At;
-use crate::undo::{DynEdit, GroupId, Outcome, TextUndo, Tier, UndoEdit, UndoLimits};
+use crate::undo::{DynEdit, GroupId, Outcome, TextUndo, Tier, UndoEdit, UndoLimits, UndoMark};
 
 /// The app's data: four values, and a log of each edit's undo (`-tag`)
 /// and redo (`+tag`).
@@ -414,6 +414,7 @@ fn push_drops_redo() {
         redo_top: Some(1),
         redo_epoch: epoch,
         composing: false,
+        value: 0,
     };
     assert_eq!(phases.lease().undo_tier(&field, Command::Redo), Tier::Field);
     let second = nudge(&mut phases, doc, 8);
@@ -692,6 +693,7 @@ fn redo_order_across_tiers() {
         redo_top: None,
         redo_epoch: 0,
         composing: false,
+        value: 0,
     };
     let tier =
         |phases: &mut Phases, field: &TextUndo, command| phases.lease().undo_tier(field, command);
@@ -706,6 +708,7 @@ fn redo_order_across_tiers() {
         redo_top: Some(typed),
         redo_epoch: phases.lease().undo_state().epoch,
         composing: false,
+        value: 0,
     };
     assert_eq!(tier(&mut phases, &field, Command::Undo), Tier::App);
     assert!(undo(&mut phases));
@@ -1151,6 +1154,7 @@ fn field_report_marks_on_change() {
         redo_top: None,
         redo_epoch: 0,
         composing: false,
+        value: 0,
     };
     let bits = &mut phases.marks.commands;
     bits.set_text_undo(node, report, None);
@@ -1173,40 +1177,75 @@ fn field_report_marks_on_change() {
     assert_ne!(phases.marks.commands.flags & UNDO, 0, "a push");
 }
 
-/// A program's write voids the window's report from the field it wrote
-/// (the Edit menu stops naming its typing), marking the menu once; a void
-/// of an empty report, or of another node's, marks nothing.
+/// A program's write voids the window's report from the field it wrote,
+/// for the value it wrote (the Edit menu stops naming its typing), marking
+/// the menu once; a void of an empty report, of another node's, or of the
+/// field's report for another value (one it showed before a rebind) marks
+/// nothing.
 #[test]
 fn a_program_write_voids_the_fields_report() {
     let (mut phases, _doc) = window();
     let node = NodeId::for_test(1);
     let report = TextUndo {
         undo_top: Some(1),
+        value: 7,
         ..TextUndo::default()
     };
+    let emptied = TextUndo::default();
     let bits = &mut phases.marks.commands;
     assert!(bits.app.is_none(), "the no-box arm");
-    bits.text_undo_void(node);
+    bits.text_undo_void(node, 7);
     assert_eq!(bits.flags & UNDO, 0, "no window box: nothing to void");
     assert!(bits.app.is_none(), "and none made");
     bits.set_text_undo(node, report, None);
     bits.flags &= !UNDO;
-    bits.text_undo_void(NodeId::for_test(2));
+    bits.text_undo_void(NodeId::for_test(2), 7);
     assert_eq!(bits.flags & UNDO, 0, "another node's write");
     assert_eq!(app(&phases).undo.text, Some((node, report)), "kept");
     let bits = &mut phases.marks.commands;
-    bits.text_undo_void(node);
+    bits.text_undo_void(node, 6);
+    assert_eq!(bits.flags & UNDO, 0, "a write to another value");
+    assert_eq!(app(&phases).undo.text, Some((node, report)), "kept");
+    let bits = &mut phases.marks.commands;
+    bits.text_undo_void(node, 7);
     assert_ne!(bits.flags & UNDO, 0, "the field's write");
     assert_eq!(
         app(&phases).undo.text,
-        Some((node, TextUndo::default())),
+        Some((node, emptied)),
         "emptied, still the field's"
     );
     let bits = &mut phases.marks.commands;
     bits.flags &= !UNDO;
-    bits.text_undo_void(node);
+    bits.text_undo_void(node, 7);
     assert_eq!(bits.flags & UNDO, 0, "an empty report marks nothing");
-    assert_eq!(app(&phases).undo.text, Some((node, TextUndo::default())));
+    assert_eq!(app(&phases).undo.text, Some((node, emptied)));
+}
+
+/// What the window holds from a node is what that node reads back
+/// (`EventCx::text_undo_held`): its own report, or an empty one while the
+/// window holds another node's report, or none.
+#[test]
+fn a_node_reads_back_only_its_own_report() {
+    let (mut phases, _doc) = window();
+    let node = NodeId::for_test(1);
+    let report = TextUndo {
+        undo_top: Some(1),
+        value: 3,
+        ..TextUndo::default()
+    };
+    let bits = &mut phases.marks.commands;
+    assert_eq!(
+        bits.text_undo_held(node),
+        TextUndo::default(),
+        "no window box"
+    );
+    bits.set_text_undo(node, report, None);
+    assert_eq!(bits.text_undo_held(node), report, "its own");
+    assert_eq!(
+        bits.text_undo_held(NodeId::for_test(2)),
+        TextUndo::default(),
+        "another node's"
+    );
 }
 
 /// A field's report given outside an event replaces the report the window
@@ -1222,6 +1261,7 @@ fn a_fields_report_outside_an_event_replaces_only_its_own() {
         redo_top: Some(2),
         redo_epoch: 3,
         composing: false,
+        value: 4,
     };
     let undo_only = TextUndo {
         undo_top: Some(1),
@@ -1253,9 +1293,14 @@ fn undo_mark_is_the_states_epoch_and_newest() {
     let (mut phases, doc) = window();
     let mark = |phases: &mut Phases| {
         let state = phases.lease().undo_state();
-        assert_eq!(phases.lease().undo_mark(), (state.epoch, state.newest));
+        let mark = phases.lease().undo_mark();
+        assert_eq!((mark.epoch, mark.newest), (state.epoch, state.newest));
     };
-    assert_eq!(phases.lease().undo_mark(), (0, 0), "no window box yet");
+    assert_eq!(
+        phases.lease().undo_mark(),
+        UndoMark::default(),
+        "no window box yet"
+    );
     mark(&mut phases);
     let edit = change(&mut phases, doc, "a", 0, 1);
     input(&mut phases, |phases| phases.lease().undo_push(edit));
@@ -1266,7 +1311,7 @@ fn undo_mark_is_the_states_epoch_and_newest() {
     mark(&mut phases);
     phases.lease().undo_clear();
     mark(&mut phases);
-    assert_ne!(phases.lease().undo_mark(), (0, 0));
+    assert_ne!(phases.lease().undo_mark(), UndoMark::default());
 }
 
 /// A hub run takes a stamp no group holds: a field's group is not the
@@ -1478,6 +1523,7 @@ fn edit_titles_name_redo_and_named_groups() {
         redo_top: Some(typed),
         redo_epoch: app(&phases).undo.epoch,
         composing: false,
+        value: 0,
     };
     let cat = Some(MenuText::new("cat"));
     assert_eq!(
@@ -1587,6 +1633,7 @@ fn unfocused_report_keeps_the_focused() {
         redo_top: None,
         redo_epoch: 0,
         composing: false,
+        value: 0,
     };
     let bits = &mut phases.marks.commands;
     bits.set_text_undo(a, report(1), Some(a));

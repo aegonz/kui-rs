@@ -67,7 +67,9 @@ use kui_types::{Command, MenuText};
 use super::{CommandBits, DROPS, RUNNING, SAW_MODAL, UNDO, WARNED};
 use crate::node::NodeId;
 use crate::phase::{EventCx, Lease, Marks, Phases};
-use crate::undo::{DynEdit, GroupId, Outcome, TextUndo, Tier, UndoEdit, UndoLimits, UndoState};
+use crate::undo::{
+    DynEdit, GroupId, Outcome, TextUndo, Tier, UndoEdit, UndoLimits, UndoMark, UndoState,
+};
 
 #[cfg(test)]
 mod tests;
@@ -910,8 +912,11 @@ impl AppUndo {
 
     /// The epoch and the newest stamp, as [`Self::state`] gives them. A
     /// `const fn`, so it can neither allocate nor read the clock.
-    const fn mark(&self) -> (u32, u64) {
-        (self.epoch, self.stamp)
+    const fn mark(&self) -> UndoMark {
+        UndoMark {
+            epoch: self.epoch,
+            newest: self.stamp,
+        }
     }
 
     fn state(&self) -> UndoState {
@@ -1112,13 +1117,26 @@ impl CommandBits {
             .map_or_else(UndoState::default, |app| app.undo.state())
     }
 
-    fn undo_mark(&self) -> (u32, u64) {
-        self.app.as_deref().map_or((0, 0), |app| app.undo.mark())
+    fn undo_mark(&self) -> UndoMark {
+        self.app
+            .as_deref()
+            .map_or_else(UndoMark::default, |app| app.undo.mark())
     }
 
     /// [`Marks::text_undo_void`].
-    fn text_undo_void(&mut self, node: NodeId) {
-        self.text_undo_replace(node, TextUndo::default());
+    fn text_undo_void(&mut self, node: NodeId, value: u32) {
+        if self.text_undo_held(node).value == value {
+            self.text_undo_replace(node, TextUndo::default());
+        }
+    }
+
+    /// [`EventCx::text_undo_held`]: the report held from `node`, or an
+    /// empty one.
+    fn text_undo_held(&self, node: NodeId) -> TextUndo {
+        match self.app.as_deref().and_then(|app| app.undo.text) {
+            Some((held, text)) if held == node => text,
+            _ => TextUndo::default(),
+        }
     }
 
     /// [`Marks::text_undo_replace`].
@@ -1280,7 +1298,7 @@ impl Lease<'_> {
     /// edit, without the rest of [`Self::undo_state`]. Two words copied: it
     /// allocates nothing and reads no clock.
     #[must_use]
-    pub fn undo_mark(&self) -> (u32, u64) {
+    pub fn undo_mark(&self) -> UndoMark {
         self.phases.marks.commands.undo_mark()
     }
 
@@ -1335,8 +1353,22 @@ impl EventCx<'_> {
 
     /// [`Lease::undo_mark`].
     #[must_use]
-    pub fn undo_mark(&mut self) -> (u32, u64) {
+    pub fn undo_mark(&mut self) -> UndoMark {
         self.lease().undo_mark()
+    }
+
+    /// The report the window holds from this node
+    /// ([`Self::set_text_undo`]): what the Edit menu names while it has the
+    /// focus, and what the key it names was meant for. An empty one when
+    /// the window holds another node's report, or none. A field reads it as
+    /// it takes Undo or Redo, before it reports again: where the menu named
+    /// its typing and the field finds it can no longer answer (the program
+    /// changed its value behind it since the menu was composed), it refuses
+    /// with a beep rather than let the key reach the app's edit behind it.
+    #[must_use]
+    pub fn text_undo_held(&mut self) -> TextUndo {
+        let node = self.node();
+        self.lease().phases.marks.commands.text_undo_held(node)
     }
 
     /// The next stamp of the window's one sequence, for a text field's new
@@ -1393,22 +1425,29 @@ impl Marks {
         self.commands.undo_clear();
     }
 
-    /// The program changed `node`'s text behind its history (an app set a
-    /// text field's state, an app undo wrote it back, an ingest did): a
-    /// text report the window holds from `node` is emptied, so the Edit
-    /// menu stops naming the field's typing at once. The field drops its
-    /// history itself at its next edit, Undo or Redo. It takes no stamp, and
-    /// an empty report (or none from `node`) marks nothing.
-    pub fn text_undo_void(&mut self, node: NodeId) {
-        self.commands.text_undo_void(node);
+    /// For a text widget's state, not an app: the program changed the text
+    /// of `node`'s value `value` ([`TextUndo::value`]) behind its history
+    /// (an app set a text field's state, an app undo wrote it back, an
+    /// ingest did): a text report the window holds from `node` for that
+    /// value is emptied, so the Edit menu stops naming the field's typing
+    /// at once. The field drops its history itself when it next reads the
+    /// value. A report for another value stays: the field shows another
+    /// value now. It takes no stamp, and an empty report (or none from
+    /// `node`) marks nothing.
+    #[doc(hidden)]
+    pub fn text_undo_void(&mut self, node: NodeId, value: u32) {
+        self.commands.text_undo_void(node, value);
     }
 
-    /// `node`'s own report, given outside an event (a text field's Place
-    /// that finds it turned into a password field, or bound to another
-    /// state): it replaces a report the window holds from `node`, so the
-    /// Edit menu names what the node's key now does with no event reaching
-    /// it. A report the window holds from another node, or none, stays, as
-    /// `node` holds none there; an equal report marks nothing.
+    /// For a text widget, not an app: `node`'s own report, given outside an
+    /// event (a text field's Place that finds it turned into a password
+    /// field, or bound to another state; its Paint that finds the value
+    /// changed behind its history): it replaces a report the window holds
+    /// from `node`, so the Edit menu names what the node's key now does
+    /// with no event reaching it. A report the window holds from another
+    /// node, or none, stays, as `node` holds none there; an equal report
+    /// marks nothing.
+    #[doc(hidden)]
     pub fn text_undo_replace(&mut self, node: NodeId, text: TextUndo) {
         self.commands.text_undo_replace(node, text);
     }

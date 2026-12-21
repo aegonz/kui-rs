@@ -133,6 +133,7 @@ impl Notes {
             redo_top: self.redo.last().map(|group| group.0),
             redo_epoch: self.epoch,
             composing: false,
+            value: 0,
         }
     }
 

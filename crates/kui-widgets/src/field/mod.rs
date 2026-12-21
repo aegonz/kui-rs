@@ -96,7 +96,7 @@ use crate::theme::Token;
 use crate::widget::Widget;
 
 pub(crate) use undo::Typing;
-use undo::{Answer, History, Now};
+use undo::{Answer, History, Now, Who};
 
 /// Paint's lane bit, to mark on transient hover/focus changes.
 const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
@@ -206,7 +206,9 @@ impl<A: FieldAction> FieldAction for Option<A> {
 /// A password field's value is secure ([`Self::is_secure`]): it hands out no
 /// selected text and its `Debug` hides the text, while [`Self::text`] still
 /// reads the real text, which is what the app signs in with.
-#[derive(Clone)]
+///
+/// A clone is another value: put under a field, it ends the field's undo
+/// history as any other value does.
 pub struct FieldValue {
     buffer: EditBuffer,
     scroll_x: f32,
@@ -215,8 +217,8 @@ pub struct FieldValue {
     /// Edits that changed the text, wrapping: the count a password field's
     /// answer to the host's text system starts its revision from.
     edits: u32,
-    /// Which value this is: each new value takes the next number, and a
-    /// clone keeps its source's ([`Self::mark`]).
+    /// Which value this is: each new value takes the next number, a clone
+    /// too ([`Self::mark`]).
     instance: u32,
 }
 
@@ -224,8 +226,8 @@ pub struct FieldValue {
 /// field's undo history keeps the mark of the last change it saw, and
 /// another mark means the text changed behind it, or another value is
 /// under the field (a swap, a row moved under an index lens, a value
-/// replaced whole), so it drops its groups rather than splice at stale
-/// offsets.
+/// replaced whole or by a clone), so it drops its groups rather than
+/// splice at stale offsets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Mark {
     instance: u32,
@@ -237,6 +239,22 @@ pub(crate) struct Mark {
 fn next_instance() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Clone for FieldValue {
+    /// The text, selection and scroll, as another value: a clone takes the
+    /// next instance, so a field whose history saw the source drops it
+    /// when the clone is put under it, though the text and the count of
+    /// edits are the same.
+    fn clone(&self) -> Self {
+        Self {
+            buffer: self.buffer.clone(),
+            scroll_x: self.scroll_x,
+            secure: self.secure,
+            edits: self.edits,
+            instance: next_instance(),
+        }
+    }
 }
 
 impl fmt::Debug for FieldValue {
@@ -511,8 +529,9 @@ kui_core::state! {
     pub struct FieldState {
         /// Text, selection, and requested horizontal scroll offset.
         pub value: Local<FieldValue>,
-        /// Committed box size and device scale written by `Place` and read
-        /// solely by `Props`.
+        /// What `Place` last laid out: the committed box size and device
+        /// scale, which `Props` reads, and the field's node, which a
+        /// program's write reads to void the field's undo report.
         placement: Local<FieldPlacement>,
         /// Effective clamped horizontal scroll offset written by `Paint` and
         /// read solely by `Props`.
@@ -602,42 +621,53 @@ impl FieldState {
     /// reaches a group typed before it. So do [`Self::clear`] and an
     /// [`Self::edit`] that changes the text.
     pub fn set_text(&mut self, marks: &mut Marks, text: &str) -> Applied {
+        let before = self.value.current().mark();
         let applied = self
             .value
             .edit_if(marks, |v| tracked(v, |v| v.set_text(text)));
-        self.wrote(marks, applied.text);
+        self.wrote(marks, before);
         applied
     }
 
     /// Programmatically clear the field's text, selection, and scroll offset,
     /// marking readers only if anything changed.
     pub fn clear(&mut self, marks: &mut Marks) -> Applied {
+        let before = self.value.current().mark();
         let applied = self.value.edit_if(marks, |v| tracked(v, FieldValue::clear));
-        self.wrote(marks, applied.text);
+        self.wrote(marks, before);
         applied
     }
 
     /// Mutate the underlying [`FieldValue`] in place and mark readers.
     pub fn edit<R>(&mut self, marks: &mut Marks, f: impl FnOnce(&mut FieldValue) -> R) -> R {
         let before = self.value.current().mark();
-        let out = self.value.edit(marks, f);
-        let changed = self.value.current().mark() != before;
-        self.wrote(marks, changed);
+        let out = self.value.edit(marks, |value| {
+            let out = f(value);
+            if value.instance != before.instance {
+                // Another value, maybe one the field's history saw before
+                // (taken out and put back): the write counts as an edit, so
+                // its mark is new to that history.
+                value.edits = value.edits.wrapping_add(1);
+            }
+            out
+        });
+        self.wrote(marks, before);
         out
     }
 
-    /// The program changed the text (`changed`): the window's undo report
-    /// from the field it was last placed in is voided
-    /// (`Marks::text_undo_void`), and the field drops its history at its
-    /// next edit, Undo or Redo, as its value's mark moved. A password
-    /// field's report stays: it keeps no history, and keeps Undo for its
-    /// typing until its editing ends, as its key does.
-    fn wrote(&mut self, marks: &mut Marks, changed: bool) {
-        if changed
-            && !self.value.current().is_secure()
+    /// The program wrote the value, whose mark was `before`: if the text
+    /// changed, or another value took its place, the window's undo report
+    /// from the field this state was last placed in is voided, if it is for
+    /// the value written over (`Marks::text_undo_void`: a field bound to
+    /// another state since reports for that one's). The field drops its
+    /// history when it next reads the value, as its mark moved. A password
+    /// field's report is for no value, so it stays: the field keeps Undo
+    /// for its typing until its editing ends, as its key does.
+    fn wrote(&mut self, marks: &mut Marks, before: Mark) {
+        if self.value.current().mark() != before
             && let Some(node) = self.placement.current().node
         {
-            marks.text_undo_void(node);
+            marks.text_undo_void(node, before.instance);
         }
     }
 }
@@ -734,12 +764,13 @@ mod sealed {
             secure: bool,
             report: Option<TextUndo>,
         );
-        /// The field was bound to another state (a rebind): this one, if
-        /// its placement still names the field's node, forgets it, so the
-        /// program's write to it no longer voids the report of the state
-        /// the field shows. Marks nothing.
-        fn unplace(&self, cx: &mut PlaceCx<'_>);
         fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32);
+        /// The field's report, given from its Paint (`node`), which found
+        /// the value changed behind its history: it replaces the window's
+        /// report from `node` (`Marks::text_undo_replace`). Writes no
+        /// state: the source names the state the write is queued against,
+        /// and an index lens is never followed.
+        fn report(&self, cx: &mut PaintCx<'_>, node: NodeId, report: TextUndo);
         #[cfg(debug_assertions)]
         fn claim_mount(&self, cx: &mut PlaceCx<'_>, live: Arc<AtomicBool>);
     }
@@ -774,17 +805,6 @@ mod sealed {
         }
     }
 
-    /// [`FieldSourceSealed::unplace`]'s write: the placement forgets
-    /// `node` if it still names it. Marks nothing: no lane reads the node.
-    fn unplaced(field: &mut FieldState, marks: &mut Marks, node: NodeId) {
-        field.placement.edit_if(marks, |placement| {
-            if placement.node == Some(node) {
-                placement.node = None;
-            }
-            ((), false)
-        });
-    }
-
     impl FieldSourceSealed for StateId<FieldState> {
         fn set_placement(
             &self,
@@ -805,15 +825,14 @@ mod sealed {
             });
         }
 
-        fn unplace(&self, cx: &mut PlaceCx<'_>) {
-            let node = cx.node();
-            cx.update(*self, move |field, marks| unplaced(field, marks, node));
-        }
-
         fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32) {
             cx.update(*self, move |field, marks| {
                 field.shown_scroll_x.set(marks, scroll_x);
             });
+        }
+
+        fn report(&self, cx: &mut PaintCx<'_>, node: NodeId, report: TextUndo) {
+            cx.update(*self, move |_, marks| marks.text_undo_replace(node, report));
         }
 
         #[cfg(debug_assertions)]
@@ -845,17 +864,16 @@ mod sealed {
             });
         }
 
-        fn unplace(&self, cx: &mut PlaceCx<'_>) {
-            let (node, lens) = (cx.node(), *self);
-            cx.update(lens.state(), move |state, marks| {
-                unplaced(lens.get_mut(state), marks, node);
-            });
-        }
-
         fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32) {
             let lens = *self;
             cx.update(lens.state(), move |state, marks| {
                 lens.get_mut(state).shown_scroll_x.set(marks, scroll_x);
+            });
+        }
+
+        fn report(&self, cx: &mut PaintCx<'_>, node: NodeId, report: TextUndo) {
+            cx.update(self.state(), move |_, marks| {
+                marks.text_undo_replace(node, report)
             });
         }
 
@@ -915,17 +933,16 @@ mod sealed {
             });
         }
 
-        fn unplace(&self, cx: &mut PlaceCx<'_>) {
-            let (node, lens) = (cx.node(), *self);
-            cx.update(lens.state(), move |state, marks| {
-                unplaced(lens.get_mut(state), marks, node);
-            });
-        }
-
         fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32) {
             let lens = *self;
             cx.update(lens.state(), move |state, marks| {
                 lens.get_mut(state).shown_scroll_x.set(marks, scroll_x);
+            });
+        }
+
+        fn report(&self, cx: &mut PaintCx<'_>, node: NodeId, report: TextUndo) {
+            cx.update(self.state(), move |_, marks| {
+                marks.text_undo_replace(node, report)
             });
         }
 
@@ -1995,14 +2012,39 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
     }
 
     /// The field turned into a password field: a fresh history takes the
-    /// place of the one whose storage held what was typed, and a focused
-    /// field keeps Undo for the typing it held (D21). The report a focused
-    /// field gives the window then; `None` for a field without the focus,
-    /// whose history held nothing.
+    /// place of the one whose storage held what was typed, the last Cut or
+    /// Copy's buffer goes too, and a focused field keeps Undo for the
+    /// typing it held (D21). The report a focused field gives the window
+    /// then; `None` for a field without the focus, whose history held
+    /// nothing.
     fn hide(&mut self) -> Option<TextUndo> {
         let stamp = self.history.hide();
+        let_go(&mut self.scratch_text);
         self.secure = true;
         self.focused.then(|| self.typing.hidden(stamp))
+    }
+
+    /// Paint's part in a change nothing told the field of, as Paint reads
+    /// the value and Place does not (none in a re-test's run, which changes
+    /// nothing).
+    fn follow_value(
+        &mut self,
+        cx: &mut PaintCx<'_>,
+        node: NodeId,
+        source: Src,
+        value: &FieldValue,
+    ) where
+        Src: FieldSource,
+    {
+        if cx.is_recheck() {
+            return;
+        }
+        // A value that changed behind the history (a write to its cell, a
+        // marked swap) ends it, so the Edit menu stops naming the typing
+        // with no key (design 2.1 §3.3).
+        if let Some(report) = self.history.behind(Now::of(value)) {
+            source.report(cx, node, report);
+        }
     }
 
     /// Paint the bay and, while `focused`, its ring; the insets the text
@@ -2059,8 +2101,9 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         let edit = if secure { one_word(edit) } else { edit };
         // The window's newest stamp before the edit: the history's open
         // group takes it only while its own stamp is still this one.
-        let newest = if secure { 0 } else { cx.undo_mark().1 };
+        let newest = if secure { 0 } else { cx.undo_mark().newest };
         let history = &mut self.history;
+        let mut dropped = false;
 
         let (applied, typed) = source
             .update(cx.lease(), |field, marks| {
@@ -2069,9 +2112,9 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
                     let (applied, changed) = if secure {
                         tracked(v, |v| v.apply(edit))
                     } else {
-                        let mark = v.mark();
+                        dropped = history.check(v.mark());
                         let (applied, changed) = tracked(v, |v| {
-                            v.apply_recorded(edit, history.recording(mark, kind, newest))
+                            v.apply_recorded(edit, history.recording(kind, newest))
                         });
                         history.saw(v.mark());
                         (applied, changed)
@@ -2082,6 +2125,10 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
                 })
             })
             .unwrap_or_default();
+        if dropped {
+            let now = now(cx.lease(), source);
+            self.history.dropped(cx, now);
+        }
         if host && !applied.text {
             self.host_noops = self.host_noops.wrapping_add(1);
         }
@@ -2165,7 +2212,7 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
             return Handled::No;
         };
         if !enabled {
-            if !value.composing && !self.history.answers(cx, command, value) {
+            if !value.composing && self.history.answers(cx, command, value) == Who::Other {
                 return Handled::No;
             }
             if !repeat && !value.composing {
@@ -2389,10 +2436,11 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         }
         let new_caret_x = self.stops_cache.stop_px_for_byte(head) / scale;
         let new_scroll = keep_caret_visible(eff_scroll, new_caret_x, text_w, inner_w);
-        // Only a password field composes (it alone takes text from the
-        // host's text system): a click ends its composition even on the
-        // caret's own place, where it moves nothing.
-        let marked = self.secure && {
+        // A password field composes (it alone takes text from the host's
+        // text system), and so may one that has just shown its text: a
+        // click ends the composition even on the caret's own place, where
+        // it moves nothing.
+        let marked = {
             let lease: &Lease<'_> = lease;
             source
                 .get(lease)
@@ -2420,11 +2468,15 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         }
         if marked {
             // The composition the click ended stays in the text, as typed,
-            // and the Edit menu's titles come back. Only a password field
-            // composes today; a plain field that takes host text must end
-            // its composition through the history here.
-            self.typing.kept(cx);
-            self.typing.compose(cx, false);
+            // and the Edit menu's titles come back.
+            if self.secure {
+                self.typing.kept(cx);
+                self.typing.compose(cx, false);
+            } else {
+                let untold = None::<fn(&mut Lease<'_>)>;
+                self.history
+                    .told(cx, false, untold, |lease| now(lease, source));
+            }
         }
     }
 
@@ -2462,7 +2514,8 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         self.has_entry_snapshot = false;
         let mut snap = std::mem::take(&mut self.entry_snapshot);
         // The user's change, one of its own (design 2.1 §3.3's table). The
-        // blur that follows clears it (amended 2026-12-18 by manager ruling).
+        // blur that follows clears it, as a Mac text field's undo ends with
+        // its editing.
         self.history.seal();
         let restore = Edit::SetText(&snap);
         let applied =
@@ -2593,12 +2646,13 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
     /// Handle a menu's command while the field is enabled: Select All as
     /// its Command-A key, and Cut, Copy and Paste on the pasteboard
     /// ([`Self::handle_clipboard`]); Undo and Redo are the field's history's
-    /// (a password field's [`Typing`]'s), as the field's `event` takes them. A plain field has no `TEXT_INPUT`, so
-    /// Select All comes as this command; a password field has it and gets
-    /// the text command instead ([`Self::handle_text`]), and one it does not
-    /// handle goes on to its ancestors as this command, as its Command-A key
-    /// would. `repeat`: a held chord's repeat raised it; `max_bytes`: the
-    /// field's paste bound ([`TextField::max_bytes`]).
+    /// (a password field's [`Typing`]'s), as the field's `event` takes
+    /// them. A plain field has no `TEXT_INPUT`, so Select All comes as this
+    /// command; a password field has it and gets the text command instead
+    /// ([`Self::handle_text`]), and one it does not handle goes on to its
+    /// ancestors as this command, as its Command-A key would. `repeat`: a
+    /// held chord's repeat raised it; `max_bytes`: the field's paste bound
+    /// ([`TextField::max_bytes`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "the command arm passes the widget's own fields, as the key-down arm does"
@@ -2622,7 +2676,7 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         match command {
             Command::SelectAll => {
                 if let Some(edit) = Edit::from_command(TextCommand::SelectAll) {
-                    let _ = self.apply_edit_and_scroll(
+                    let edited = self.apply_edit_and_scroll(
                         cx,
                         source,
                         style,
@@ -2631,6 +2685,9 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
                         UndoKind::Typing,
                         false,
                     );
+                    // It ends a composition the field held as it showed its
+                    // text, which the Edit menu then no longer greys for.
+                    self.tell(cx, source, on_change, edited);
                 }
                 Handled::Yes
             }
@@ -2989,16 +3046,17 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
                 self.mount_guard = Some(MountGuard { key, live });
             }
         }
-        // Another state is a rebind: the history held the other text's,
-        // and the other state's writes are no longer this field's.
+        // Another state is a rebind: the history held the other text's.
+        // The other state's placement still names this node, but a write
+        // to it voids only a report for its value (`FieldState::wrote`),
+        // and this field reports for the value it shows: nothing is
+        // written through the source it left, which an index lens may no
+        // longer reach.
         let rebound = self.bound.is_some_and(|bound| bound != field.source);
         let mut report = None;
         if rebound {
             self.history.rebound();
             self.typing.rebound();
-            if let Some(old) = self.bound {
-                old.unplace(cx);
-            }
             report = Some(TextUndo::default());
         }
         // A field that turns into a password field drops its history here,
@@ -3019,6 +3077,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
         let field = rd.widget::<TextField<Src, OnChg, OnSub, OnBlur>>();
         let look = field.look;
         let value = field.source.read(rd).read(rd);
+        self.follow_value(cx, rd.node(), field.source, value);
 
         if !field.enabled && !cx.is_recheck() {
             self.dragging = false;
@@ -3192,10 +3251,12 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
         let (bare, on_blur, secure) = (field.bare, field.on_blur, field.secure);
         self.align = field.align;
         if secure != self.secure {
-            // A field that turns into a password field keeps no history
-            // (Place has usually seen it first: `Self::hide`). Either way
-            // the typing the field held stays its to keep Undo for (D21),
-            // carried by the other rule.
+            // A field that turns into a password field keeps no history.
+            // Place, which reads the props, drops it first in the frame
+            // that brings them (`Self::hide`), so this arm is a backstop
+            // for an event that reads props Place has not laid out. Either
+            // way the typing the field held stays its to keep Undo for
+            // (D21), carried by the other rule.
             if secure {
                 if let Some(report) = self.hide() {
                     cx.set_text_undo(report);

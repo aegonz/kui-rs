@@ -6,6 +6,7 @@
 //! change. During a composition a field keeps both and changes nothing, and
 //! the menu greys them. Otherwise the app's edits answer through it.
 
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -16,13 +17,17 @@ use kui_core::input::{
 };
 use kui_core::node::{NodeFlags, NodeId};
 use kui_core::numeric::Fixed;
-use kui_core::phase::{Action, ActionCx, Config, Lease, Marks, Phases, StateId, TextConfig};
+use kui_core::phase::{
+    Action, ActionCx, Config, Lease, LensAtMut, Marks, Phases, StateId, TextConfig,
+};
 use kui_core::undo::{Outcome, UndoEdit};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::edit::Edit;
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_types::{CommandIndex, MenuText};
-use kui_widgets::{Component, FieldState, NumField, NumFieldState, TextField, Theme, Ui};
+use kui_widgets::{
+    Component, FieldSource, FieldState, FieldValue, NumField, NumFieldState, TextField, Theme, Ui,
+};
 
 const THEME: Theme = kui_widgets::probe::THEME;
 
@@ -233,6 +238,9 @@ const TITLE: usize = FIELDS;
 /// The search field's other state ([`Form::alias`]), in [`Rig::texts`].
 const ALIAS: usize = FIELDS + 1;
 
+/// The password field's other state ([`Form::secret_alias`]), after it.
+const SECRET_ALIAS: usize = FIELDS + 2;
+
 /// The fields that keep an edit history: the plain text fields.
 const PLAIN: [usize; 4] = [NOTE, SEARCH, NAME, TITLE];
 
@@ -272,6 +280,25 @@ struct Rig {
 
 fn now() -> Stamp {
     Stamp::at(Instant::now())
+}
+
+/// The window's end-of-iteration compose of the Edit menu into `menu`: the
+/// name Undo and Redo each offer, or `None` while greyed.
+fn compose(phases: &mut Phases, menu: &mut [Option<String>; 2]) {
+    phases.compose_edit_menu();
+    if let Some((enabled, changed)) = phases.take_menu_titles() {
+        let mut names = [None, None];
+        for (entry, text, _) in changed {
+            names[usize::from(entry == CommandIndex::REDO_TITLE)] = Some(text);
+        }
+        for (at, name) in names.into_iter().enumerate() {
+            if enabled & (1 << at) == 0 {
+                menu[at] = None;
+            } else if let Some(name) = name {
+                menu[at] = Some(name.as_str().to_owned());
+            }
+        }
+    }
 }
 
 impl Rig {
@@ -334,20 +361,7 @@ impl Rig {
     fn frame(&mut self, full: bool) {
         self.delta.reset();
         let _ = self.phases.frame(full, &mut self.delta);
-        self.phases.compose_edit_menu();
-        if let Some((enabled, changed)) = self.phases.take_menu_titles() {
-            let mut names = [None, None];
-            for (entry, text, _) in changed {
-                names[usize::from(entry == CommandIndex::REDO_TITLE)] = Some(text);
-            }
-            for (at, name) in names.into_iter().enumerate() {
-                if enabled & (1 << at) == 0 {
-                    self.menu[at] = None;
-                } else if let Some(name) = name {
-                    self.menu[at] = Some(name.as_str().to_owned());
-                }
-            }
-        }
+        compose(&mut self.phases, &mut self.menu);
     }
 
     fn send(&mut self, inputs: &[Input]) {
@@ -375,9 +389,16 @@ impl Rig {
 
     /// Change the app's own state, with `f`.
     fn app(&mut self, f: impl FnOnce(&mut Form, &mut Marks)) {
+        self.change(f);
+        self.frame(false);
+    }
+
+    /// Change the app's own state with `f`, and end the window's iteration
+    /// before a frame runs: the menu is composed, nothing painted.
+    fn change(&mut self, f: impl FnOnce(&mut Form, &mut Marks)) {
         let form = self.form;
         self.phases.lease().update(form, f).expect("the form");
-        self.frame(false);
+        compose(&mut self.phases, &mut self.menu);
     }
 
     fn push(&mut self, name: &'static str) {
@@ -474,7 +495,11 @@ impl Rig {
     }
 
     /// Every field's text, the composition's range in the password's with
-    /// it.
+    /// it, and the other state of each field the form rebinds: a state left
+    /// out would read as [`Did::Nothing`] when its field undoes typing in
+    /// it. The password field's other state is easy to miss, as only a
+    /// rebound field that shows its text undoes there: one that hides it
+    /// keeps no history.
     fn texts(&mut self) -> (Vec<String>, Option<std::ops::Range<usize>>) {
         let lease = self.phases.lease();
         let form = lease.state(self.form).expect("the form");
@@ -490,6 +515,7 @@ impl Rig {
                 number(&form.entry),
                 text(&form.title),
                 text(&form.alias),
+                text(&form.secret_alias),
             ],
             form.password.get(&lease).buffer().marked(),
         )
@@ -980,6 +1006,21 @@ fn a_disabled_field_answers_as_the_menu_says() {
         assert_eq!(rig.phases.focused(), Some(rig.fields[field]));
         rig.keeps("disabled");
     }
+    // Its value changed with nothing told to it, and no Paint since: the
+    // menu still names the typing, so the key beeps, then names the app's.
+    let mut rig = Rig::at(NOTE);
+    rig.type_char('7');
+    rig.app(|form, marks| {
+        form.enabled.set(marks, false);
+    });
+    rig.change(|form, marks| {
+        form.note.value.edit(marks, |value| {
+            let _ = value.set_text("zz");
+        });
+    });
+    assert_eq!(rig.names(), [Some("Typing"), None], "unseen");
+    assert_eq!(rig.undo(), Did::Beeped, "the menu named the typing");
+    rig.passes("Old", "after the beep");
 }
 
 /// An app's edit that writes the search field's text, as an app's undo of
@@ -1056,7 +1097,7 @@ fn typing_an_apps_edit_and_more_typing_undo_in_turn() {
 #[test]
 fn a_program_write_ends_the_fields_history() {
     type Write = fn(&mut Form, &mut Marks);
-    let writes: [(&str, Write, &str); 3] = [
+    let writes: [(&str, Write, &str); 4] = [
         (
             "set_text",
             |form, marks| {
@@ -1080,13 +1121,23 @@ fn a_program_write_ends_the_fields_history() {
             },
             "edited",
         ),
+        (
+            "another value",
+            |form, marks| {
+                form.search
+                    .edit(marks, |value| *value = FieldValue::with_text("new"));
+            },
+            "new",
+        ),
     ];
     for (name, write, text) in writes {
         let mut rig = Rig::at(SEARCH);
         rig.type_char('a');
         rig.type_char('b');
         assert_eq!(rig.names(), [Some("Typing"), None], "{name}");
-        rig.app(write);
+        rig.change(write);
+        assert_eq!(rig.names(), [Some("Old"), None], "{name}: before a frame");
+        rig.frame(false);
         assert_eq!(rig.texts().0[SEARCH], text, "{name}");
         assert_eq!(rig.names(), [Some("Old"), None], "{name}: with no key");
         rig.passes("Old", name);
@@ -1114,22 +1165,200 @@ fn a_program_write_ends_the_fields_history() {
     rig.answers(SEARCH, "a selection is no write");
 }
 
+/// Swap the search field's state with its alias as an app does: a swap
+/// marks nothing by itself (kui-core's states say so), so it marks both
+/// values, and the next frame paints what each field shows now.
+fn swap_search(form: &mut Form, marks: &mut Marks) {
+    std::mem::swap(&mut form.search, &mut form.alias);
+    form.search.value.edit(marks, |_| ());
+    form.alias.value.edit(marks, |_| ());
+}
+
 /// Another value under the focused field, with a count of edits equal to
 /// the one its history saw (two states swapped, as a row moves under an
 /// index lens): the history is dropped, not spliced into the other text.
+/// A swap that marks both values paints the field, which reads the other
+/// value, so the Edit menu stops naming the typing with no key. A bare
+/// swap marks nothing: the menu still names the typing, as the screen
+/// still shows it, so the key beeps, and the app's edit answers the next.
 #[test]
 fn another_value_under_the_field_ends_its_history() {
+    for marked in [true, false] {
+        let mut rig = Rig::at(SEARCH);
+        rig.app(|form, marks| {
+            let _ = form.alias.set_text(marks, "q");
+            let _ = form.alias.set_text(marks, "abzz");
+        });
+        rig.type_char('a');
+        rig.type_char('b');
+        assert_eq!(rig.names(), [Some("Typing"), None]);
+        if marked {
+            rig.app(swap_search);
+        } else {
+            rig.app(|form, _| std::mem::swap(&mut form.search, &mut form.alias));
+            assert_eq!(rig.names(), [Some("Typing"), None], "nothing marked");
+            assert_eq!(rig.undo(), Did::Beeped, "the menu named the typing");
+        }
+        assert_eq!(rig.texts().0[SEARCH], "abzz");
+        assert_eq!(rig.names(), [Some("Old"), None], "marked: {marked}");
+        assert_eq!(rig.undo(), ran(&["-Old"]), "the app's, not the field's");
+        assert_eq!(rig.texts().0[SEARCH], "abzz", "never spliced");
+    }
+}
+
+/// The app writes the focused field's value cell itself
+/// (`FieldState::value`, not `set_text`), so nothing tells the field: its
+/// Paint, which reads the value, finds the value's mark moved, drops the
+/// history, and the Edit menu names the app's edit with no key. A key that
+/// lands before that Paint, while the menu still names the typing, beeps
+/// rather than run the app's edit the menu did not name.
+#[test]
+fn a_write_nothing_tells_the_field_of_ends_its_history() {
+    let write = |form: &mut Form, marks: &mut Marks| {
+        form.search.value.edit(marks, |value| {
+            let _ = value.set_text("zz");
+        });
+    };
+    let mut rig = Rig::at(SEARCH);
+    rig.type_char('a');
+    assert_eq!(rig.names(), [Some("Typing"), None]);
+    rig.app(write);
+    assert_eq!(rig.names(), [Some("Old"), None], "with no key");
+    rig.passes("Old", "written through the cell");
+    assert_eq!(rig.texts().0[SEARCH], "zz");
+
+    for command in [Command::Undo, Command::Redo] {
+        let mut rig = Rig::at(SEARCH);
+        rig.type_char('a');
+        if command == Command::Redo {
+            assert!(matches!(rig.undo(), Did::Edited(_)));
+            assert_eq!(rig.names(), [Some("Old"), Some("Typing")]);
+        }
+        rig.change(write);
+        assert_eq!(
+            rig.press(command, false),
+            Did::Beeped,
+            "{command:?}: the menu named the typing"
+        );
+        assert_eq!(
+            rig.names(),
+            [Some("Old"), None],
+            "{command:?}: then the app's"
+        );
+        assert_eq!(rig.texts().0[SEARCH], "zz", "{command:?}: never spliced");
+        rig.passes("Old", "after the beep");
+    }
+}
+
+/// A clone of a field's value is another value: put under the field (a
+/// draft written back, a duplicated row), it ends the field's history,
+/// though its count of edits and its text are those the history saw,
+/// rather than undo typing it never held.
+#[test]
+fn a_cloned_value_is_another_value() {
     let mut rig = Rig::at(SEARCH);
     rig.app(|form, marks| {
-        let _ = form.alias.set_text(marks, "q");
-        let _ = form.alias.set_text(marks, "abzz");
+        let copy = form.search.value.current().clone();
+        form.alias.value.set(marks, copy);
     });
-    rig.type_char('a');
-    rig.type_char('b');
-    rig.app(|form, _| std::mem::swap(&mut form.search, &mut form.alias));
-    assert_eq!(rig.texts().0[SEARCH], "abzz");
+    rig.type_char('x');
+    rig.app(|form, marks| {
+        form.alias.value.edit(marks, |value| {
+            let _ = value.set_text("x");
+        });
+    });
+    rig.app(swap_search);
+    assert_eq!(rig.texts().0[SEARCH], "x");
+    assert_eq!(rig.names(), [Some("Old"), None], "another value");
     assert_eq!(rig.undo(), ran(&["-Old"]), "the app's, not the field's");
-    assert_eq!(rig.texts().0[SEARCH], "abzz", "never spliced");
+    assert_eq!(rig.texts().0[SEARCH], "x", "the typing is not this value's");
+}
+
+/// A program that takes the value out and puts the same one back wrote the
+/// field all the same: the history ends, as the Edit menu says, though the
+/// text and the value are the ones it saw.
+#[test]
+fn a_value_taken_and_put_back_ends_the_history() {
+    let mut rig = Rig::at(SEARCH);
+    rig.type_char('a');
+    assert_eq!(rig.names(), [Some("Typing"), None]);
+    rig.app(|form, marks| {
+        let taken = form.search.edit(marks, std::mem::take);
+        form.search.edit(marks, |value| *value = taken);
+    });
+    assert_eq!(rig.names(), [Some("Old"), None]);
+    rig.passes("Old", "put back");
+    assert_eq!(rig.texts().0[SEARCH], "a");
+    rig.type_char('b');
+    rig.answers(SEARCH, "typed after it");
+}
+
+/// A password shown while a composition is open in it: the click or the
+/// Select All that ends the composition gives the Edit menu its titles
+/// back.
+#[test]
+fn a_composition_open_as_the_password_is_shown_ends_with_the_menu() {
+    for select_all in [false, true] {
+        let mut rig = Rig::at(PASSWORD);
+        rig.tap(NamedKey::End);
+        rig.mark("\u{b4}");
+        assert_eq!(rig.names(), [None, None], "composing");
+        rig.app(|form, marks| {
+            form.shown.set(marks, true);
+        });
+        if select_all {
+            rig.command(Command::SelectAll, "", false);
+        } else {
+            let [x, y, _, h] = rig.phases.rect(rig.fields[PASSWORD]).expect("laid out");
+            rig.click(Point::new(x + 4.0, y + 0.5 * h));
+        }
+        assert_eq!(rig.texts().1, None, "ended: select all {select_all}");
+        assert_eq!(
+            rig.names(),
+            [Some("Old"), None],
+            "no longer greyed: select all {select_all}"
+        );
+        rig.passes("Old", "after the composition");
+    }
+}
+
+/// A key that changes no text (an arrow key, Select All) lands in the field
+/// after a change nothing told it of, before its Paint, or after a bare
+/// swap, which no Paint follows: the field finds the value changed there,
+/// so the Edit menu stops naming the typing at that key, and the next Undo
+/// is the app's edit it names.
+#[test]
+fn a_caret_key_reports_a_change_nothing_told_the_field_of() {
+    type Change = fn(&mut Form, &mut Marks);
+    let changes: [(&str, Change); 3] = [
+        ("a write to the cell", |form, marks| {
+            form.search.value.edit(marks, |value| {
+                let _ = value.set_text("other");
+            });
+        }),
+        ("a marked swap", swap_search),
+        ("a bare swap", |form, _| {
+            std::mem::swap(&mut form.search, &mut form.alias);
+        }),
+    ];
+    for (name, change) in changes {
+        for select_all in [false, true] {
+            let mut rig = Rig::at(SEARCH);
+            rig.type_char('a');
+            rig.type_char('b');
+            rig.change(change);
+            assert_eq!(rig.names(), [Some("Typing"), None], "{name}: unseen");
+            if select_all {
+                rig.command(Command::SelectAll, "", false);
+            } else {
+                rig.tap(NamedKey::ArrowLeft);
+            }
+            let why = format!("{name}, select all: {select_all}");
+            assert_eq!(rig.names(), [Some("Old"), None], "{why}");
+            rig.passes("Old", &why);
+            assert_eq!(rig.texts().0[SEARCH], "other", "{why}: never spliced");
+        }
+    }
 }
 
 /// The app writes the text as the field tells it, and records nothing
@@ -1492,64 +1721,579 @@ impl Dice {
     }
 }
 
-/// After any sequence of keys in a field, focus moves, submits the app
-/// records or forgets, and edits of the app's own, Undo and Redo do what
-/// the menu's titles name: the app's edit of that name; for "Typing", the
-/// plain field's own undo or redo, or nothing but a beep at a field that
-/// keeps no history; and a beep for a greyed item.
-#[test]
-fn the_key_does_what_the_menu_names() {
-    let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
-    let mut rig = Rig::new();
-    // The control: how often the menu named the typing, an app's edit and
-    // nothing.
-    let mut named = [0_u32; 3];
-    for step in 0..4000 {
-        match dice.roll(17) {
-            0..=3 => rig.type_char(char::from(b'0' + dice.roll(10) as u8)),
+/// What the property test knows besides the menu: when a beep is right for
+/// typing the menu names, and which texts an Undo may bring back.
+#[derive(Default)]
+struct Known {
+    /// A change of the program's may be unseen: the focused field has
+    /// painted nothing since. The key may beep, once.
+    unseen: bool,
+    /// The search states were swapped bare: until the field paints for
+    /// another reason, a write to its value paints nothing either.
+    blind: bool,
+    /// The password field had the focus while it hid its text, so once it
+    /// shows it, it may hold typing it keeps Undo for and cannot undo.
+    carried: bool,
+    /// The texts each state has shown since its field's history began, in
+    /// [`Rig::texts`]' order: an Undo or a Redo brings back one of them, so
+    /// a group spliced into another text reads as wrong.
+    shown: Vec<HashSet<String>>,
+}
+
+impl Known {
+    /// Every state's text now, among those it has shown.
+    fn note(&mut self, rig: &mut Rig) {
+        let texts = rig.texts().0;
+        self.shown.resize_with(texts.len(), HashSet::new);
+        for (shown, text) in self.shown.iter_mut().zip(texts) {
+            shown.insert(text);
+        }
+    }
+
+    /// The histories over `states` end: only their texts now count.
+    fn end(&mut self, rig: &mut Rig, states: &[usize]) {
+        for &state in states {
+            if let Some(shown) = self.shown.get_mut(state) {
+                shown.clear();
+            }
+        }
+        self.note(rig);
+    }
+}
+
+/// The property test's walk: a window, the dice, what is known of it, and
+/// its controls.
+struct Walk {
+    dice: Dice,
+    rig: Rig,
+    known: Known,
+    /// The form's two flags: the search and password fields are bound to
+    /// their other states, and the password field shows its text.
+    rebound: bool,
+    shown: bool,
+    /// How often the menu named the typing, an app's edit, and nothing.
+    named: [u32; 3],
+    /// How often a field undid or redid its typing, and how often the
+    /// password field did, showing its text.
+    edited: u32,
+    edited_password: u32,
+    /// How often a field may have refused for a change it had not seen.
+    refused: u32,
+    /// How often a program's change landed on the focused search field
+    /// while the menu named its typing.
+    landed: u32,
+}
+
+impl Walk {
+    fn new() -> Self {
+        let mut walk = Self {
+            dice: Dice(0x9e37_79b9_7f4a_7c15),
+            rig: Rig::new(),
+            known: Known::default(),
+            rebound: false,
+            shown: false,
+            named: [0; 3],
+            edited: 0,
+            edited_password: 0,
+            refused: 0,
+            landed: 0,
+        };
+        walk.known.note(&mut walk.rig);
+        walk
+    }
+
+    fn at(&self, field: usize) -> bool {
+        self.rig.phases.focused() == Some(self.rig.fields[field])
+    }
+
+    /// One roll of the dice: what the user, the app or the program does.
+    fn step(&mut self, step: u32) {
+        let focus = self.rig.phases.focused();
+        let at_search = self.at(SEARCH);
+        // Right after a write no frame has painted, half the time a caret
+        // key or an Undo: what the field must answer before its Paint.
+        let kind = if self.known.unseen && self.dice.roll(2) == 0 {
+            [7, 9, 23, 24][self.dice.roll(4) as usize]
+        } else {
+            self.dice.roll(28)
+        };
+        // Whether a frame follows a program's change, or the next step.
+        let mut framed = true;
+        let rig = &mut self.rig;
+        match kind {
+            0..=3 => rig.type_char(char::from(b'0' + self.dice.roll(10) as u8)),
             4 => rig.tap(NamedKey::Backspace),
             5 => rig.tap(NamedKey::Enter),
             6 => rig.tap(NamedKey::Escape),
             7 => rig.tap(NamedKey::ArrowUp),
             8 => rig.command(Command::Cut, "", false),
             9 => rig.command(Command::SelectAll, "", false),
-            10 => rig.push(["Move", "Sort", "Merge"][dice.roll(3) as usize]),
+            10 => rig.push(["Move", "Sort", "Merge"][self.dice.roll(3) as usize]),
             11 => rig.focus(None),
             12 => {
-                let forgets = dice.roll(2) == 0;
+                let forgets = self.dice.roll(2) == 0;
                 rig.app(|form, marks| {
                     form.forgets.set(marks, forgets);
                 });
             }
-            13 | 14 => rig.focus(Some(dice.roll(FIELDS as u64 + 1) as usize)),
+            13 => rig.focus(Some(self.dice.roll(FIELDS as u64 + 1) as usize)),
+            // The fields that rebind, and that the program writes, more often.
+            14 => rig.focus(Some([SEARCH, PASSWORD][self.dice.roll(2) as usize])),
+            kind @ (15..=17 | 21 | 22) => {
+                self.write(kind);
+                framed = self.dice.roll(3) != 0;
+            }
+            18 => {
+                self.rebound = !self.rebound;
+                let rebound = self.rebound;
+                rig.app(|form, marks| {
+                    form.rebound.set(marks, rebound);
+                });
+                let states = [SEARCH, ALIAS, PASSWORD, SECRET_ALIAS];
+                self.known.end(rig, &states);
+                (self.known.blind, self.known.carried) = (false, false);
+            }
+            19 => {
+                self.shown = !self.shown;
+                let shown = self.shown;
+                rig.app(|form, marks| {
+                    form.shown.set(marks, shown);
+                });
+                self.known.end(rig, &[PASSWORD, SECRET_ALIAS]);
+            }
+            20 => {
+                if let Some(focus) = focus {
+                    let [x, y, w, h] = rig.phases.rect(focus).expect("laid out");
+                    let along = self.dice.roll(5) as f32 / 4.0;
+                    rig.click(Point::new(x + 4.0 + (w - 8.0) * along, y + 0.5 * h));
+                }
+            }
+            23 => rig.tap(NamedKey::ArrowLeft),
             _ => {
-                for _ in 0..dice.roll(4) {
-                    let redo = dice.roll(3) == 0;
-                    let (command, sign) = if redo {
-                        (Command::Redo, '+')
-                    } else {
-                        (Command::Undo, '-')
-                    };
-                    let name = rig.menu[usize::from(redo)].clone();
-                    let plain = rig
-                        .phases
-                        .focused()
-                        .is_some_and(|focus| PLAIN.iter().any(|&field| rig.fields[field] == focus));
-                    let did = rig.press(command, false);
-                    let (kind, did_it) = match name.as_deref() {
-                        Some("Typing") if plain => (0, matches!(did, Did::Edited(_))),
-                        Some("Typing") => (0, did == Did::Beeped),
-                        Some(name) => (1, did == Did::Ran(vec![format!("{sign}{name}")])),
-                        None => (2, did == Did::Beeped),
-                    };
-                    assert!(
-                        did_it,
-                        "step {step}: {command:?} named {name:?} did {did:?}"
-                    );
-                    named[kind] += 1;
+                for _ in 0..self.dice.roll(4) {
+                    self.press(step);
                 }
             }
         }
+        if self.rig.phases.focused() != focus {
+            // A blur ends a field's history, and a field that takes the
+            // focus paints.
+            self.known.blind &= !(at_search || self.at(SEARCH));
+            (self.known.unseen, self.known.carried) = (false, false);
+            self.known.shown.clear();
+        }
+        if framed {
+            self.rig.frame(false);
+        }
+        self.known.unseen = !framed || self.known.blind;
+        self.known.carried |= !self.shown && self.at(PASSWORD);
+        self.known.note(&mut self.rig);
     }
-    assert!(named.iter().all(|&n| n >= 50), "{named:?}");
+
+    /// A program's change of `kind` under the search field (or, for 15,
+    /// the note or the title), with no frame yet.
+    fn write(&mut self, kind: u64) {
+        let (mut state, mut swapped) = (SEARCH, false);
+        let rig = &mut self.rig;
+        let typing = rig.names()[0] == Some("Typing");
+        match kind {
+            15 => {
+                state = [NOTE, SEARCH, TITLE][self.dice.roll(3) as usize];
+                rig.change(|form, marks| {
+                    let field = match state {
+                        NOTE => &mut form.note,
+                        SEARCH => &mut form.search,
+                        _ => &mut form.title,
+                    };
+                    let _ = field.set_text(marks, "w");
+                });
+            }
+            16 => rig.change(|form, marks| {
+                form.search.value.edit(marks, |value| {
+                    let _ = value.set_text("r");
+                });
+            }),
+            17 => {
+                rig.change(swap_search);
+                (swapped, self.known.blind) = (true, false);
+            }
+            21 => {
+                rig.change(|form, _| std::mem::swap(&mut form.search, &mut form.alias));
+                (swapped, self.known.blind) = (true, true);
+            }
+            _ => rig.change(|form, marks| {
+                form.search
+                    .edit(marks, |value| *value = FieldValue::with_text("n"));
+            }),
+        }
+        // A write reaches the state it names, whether or not the field is
+        // bound to it now: the other state's history goes on.
+        let states: &[usize] = if swapped { &[SEARCH, ALIAS] } else { &[state] };
+        self.known.end(rig, states);
+        let under = state == SEARCH && (swapped || !self.rebound);
+        self.landed += u32::from(typing && under && self.at(SEARCH));
+    }
+
+    /// One press of Undo or Redo does what the menu's title names.
+    fn press(&mut self, step: u32) {
+        let redo = self.dice.roll(3) == 0;
+        let (command, sign) = if redo {
+            (Command::Redo, '+')
+        } else {
+            (Command::Undo, '-')
+        };
+        let name = self.rig.menu[usize::from(redo)].clone();
+        // The state of the focused field, where it keeps a history.
+        let state = PLAIN
+            .into_iter()
+            .chain(self.shown.then_some(PASSWORD))
+            .find(|&field| self.at(field))
+            .map(|field| match field {
+                SEARCH if self.rebound => ALIAS,
+                PASSWORD if self.rebound => SECRET_ALIAS,
+                field => field,
+            });
+        let before = self.rig.texts().0;
+        let did = self.rig.press(command, false);
+        let undid = |state: usize| match &did {
+            Did::Edited(after) => after.iter().enumerate().all(|(at, text)| {
+                if at == state {
+                    self.known.shown[state].contains(text)
+                } else {
+                    *text == before[at]
+                }
+            }),
+            _ => false,
+        };
+        let (kind, did_it) = match (name.as_deref(), state) {
+            (Some("Typing"), Some(state)) if undid(state) => {
+                self.edited += 1;
+                self.edited_password += u32::from(self.at(PASSWORD));
+                (0, true)
+            }
+            (Some("Typing"), Some(_)) => {
+                self.refused += u32::from(self.known.unseen);
+                let beeps = self.known.unseen || self.known.carried;
+                (0, beeps && did == Did::Beeped)
+            }
+            (Some("Typing"), None) => (0, did == Did::Beeped),
+            (Some(name), _) => (1, did == Did::Ran(vec![format!("{sign}{name}")])),
+            (None, _) => (2, did == Did::Beeped),
+        };
+        assert!(
+            did_it,
+            "step {step}: {command:?} named {name:?} did {did:?} (from {before:?})"
+        );
+        self.named[kind] += 1;
+        self.known.unseen = false;
+    }
+}
+
+/// After any sequence of keys and clicks in a field, focus moves, submits
+/// the app records or forgets, edits of the app's own, the program's
+/// writes (told to the field, written to its value cell behind it, or
+/// another value in its place), two states swapped under a field, marked
+/// or bare, rebinds, and a password field shown and hidden, each program's
+/// write followed by a frame or by the next key at once, Undo and Redo do
+/// what the menu's titles name. For the app's edit, that edit. For
+/// "Typing", the field's own undo or redo, which changes its state alone,
+/// to a text it has shown since its history began. A beep, for a greyed
+/// item; for typing a field that keeps no history holds; and at a plain
+/// field only where a change may be unseen, or for typing it holds from
+/// while it was hidden.
+#[test]
+fn the_key_does_what_the_menu_names() {
+    let mut walk = Walk::new();
+    for step in 0..30_000 {
+        walk.step(step);
+    }
+    // The controls: the walk met each case it is for.
+    let Walk { named, edited, .. } = walk;
+    let (password, refused, landed) = (walk.edited_password, walk.refused, walk.landed);
+    let met = format!(
+        "named {named:?}, {edited} undone or redone, {password} at a shown password, \
+         {refused} refused, {landed} changes under a field's typing"
+    );
+    assert!(named.iter().all(|&n| n >= 500), "{met}");
+    assert!(edited >= 500 && password >= 20, "{met}");
+    assert!(refused >= 10 && landed >= 100, "{met}");
+}
+
+kui_core::state! {
+    struct Rows {
+        /// One field's state a row, in the rows' order.
+        rows: Box<[FieldState]>,
+        /// The rows' ids, in the same order: a row's field is keyed by it.
+        ids: Local<Vec<u64>>,
+    }
+}
+
+#[inline(never)]
+fn row(rows: &Rows, at: u32) -> &FieldState {
+    &rows.rows[at as usize]
+}
+
+#[inline(never)]
+fn row_mut(rows: &mut Rows, at: u32) -> &mut FieldState {
+    &mut rows.rows[at as usize]
+}
+
+/// A field a row, keyed by the row's id, each bound to its row through an
+/// index lens.
+#[derive(PartialEq)]
+struct RowsScreen {
+    rows: StateId<Rows>,
+    style: StyleId,
+}
+
+impl Component for RowsScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let (rows, style) = (self.rows, self.style);
+        let ids = ui.read(&ui.state(rows).ids).clone();
+        ui.column().gap(8.0).show(|ui| {
+            for (at, id) in (0..).zip(ids) {
+                ui.keyed(id, |ui| {
+                    ui.add(TextField::of(LensAtMut::new(rows, row, row_mut, at), style));
+                });
+            }
+        });
+    }
+}
+
+/// A row deleted above another moves the other's field, kept by its key,
+/// to a new index: a rebind. The field writes nothing through the index it
+/// left, which no longer holds a row once the last row moved up (an index
+/// lens on a store that shrinks): the frame lays the field out over the
+/// row it shows now.
+#[test]
+fn a_field_over_an_index_lens_writes_nothing_through_the_index_it_left() {
+    let mut declared = DeclaredStyles::new();
+    let line = TextStyle::default().font_size(14.0).max_lines(1);
+    let style = declared.declare(&line.overflow(TextOverflow::Visible));
+    let cfg = Config::default().with_text(TextConfig::new(library(), declared));
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(400, 400, 1.0);
+    let (themes, rows) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let rows = lease.insert_state(|cx| Rows {
+            rows: Box::new([
+                FieldState::with_text(cx, "first"),
+                FieldState::with_text(cx, "second"),
+            ]),
+            ids: cx.local(vec![1, 2]),
+        });
+        (themes, rows)
+    };
+    let mut phases = unrooted.root(themes.root(RowsScreen { rows, style }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    delta.reset();
+    let _ = phases.frame(true, &mut delta);
+    phases
+        .lease()
+        .update(rows, |rows, marks| {
+            let mut kept = std::mem::take(&mut rows.rows).into_vec();
+            kept.remove(0);
+            rows.rows = kept.into_boxed_slice();
+            rows.ids.edit(marks, |ids| {
+                ids.remove(0);
+            });
+        })
+        .expect("the rows");
+    delta.reset();
+    let _ = phases.frame(false, &mut delta);
+    let lease = phases.lease();
+    let state = lease.state(rows).expect("the rows");
+    assert_eq!(state.rows.len(), 1);
+    assert_eq!(state.rows[0].text(&lease), "second");
+}
+
+/// A window of one field, with its Edit menu.
+struct Window {
+    phases: Phases,
+    delta: FrameDelta,
+    pending: Pending,
+    menu: [Option<String>; 2],
+    field: NodeId,
+}
+
+impl Window {
+    /// The window of what `make` makes, its one field focused.
+    fn new<C: Component>(make: impl FnOnce(&mut Lease<'_>, StyleId) -> C) -> Self {
+        let mut declared = DeclaredStyles::new();
+        let line = TextStyle::default().font_size(14.0).max_lines(1);
+        let style = declared.declare(&line.overflow(TextOverflow::Visible));
+        let cfg = Config::default().with_text(TextConfig::new(library(), declared));
+        let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+        unrooted.set_viewport(400, 400, 1.0);
+        let (themes, screen) = {
+            let mut lease = unrooted.lease();
+            (THEME.install(&mut lease), make(&mut lease, style))
+        };
+        let mut phases = unrooted.root(themes.root(screen));
+        let mut delta = FrameDelta::with_capacity(CAP);
+        let _ = phases.frame(true, &mut delta);
+        let mut nodes = vec![phases.root()];
+        let field = loop {
+            let node = nodes.pop().expect("a field that takes the focus");
+            let table = phases.nodes();
+            let flags = table.node(node).expect("mounted").flags();
+            if flags.contains(NodeFlags::FOCUSABLE) {
+                break node;
+            }
+            nodes.extend(table.children(node).expect("mounted").iter());
+        };
+        let mut window = Self {
+            phases,
+            delta,
+            pending: Pending::new(),
+            menu: [None, None],
+            field,
+        };
+        window.focus(Some(field));
+        window
+    }
+
+    /// The inputs waiting, a frame, and the menu's compose.
+    fn turn(&mut self) {
+        self.phases.dispatch(&mut self.pending, Instant::now());
+        self.delta.reset();
+        let _ = self.phases.frame(false, &mut self.delta);
+        compose(&mut self.phases, &mut self.menu);
+    }
+
+    fn focus(&mut self, to: Option<NodeId>) {
+        self.phases.lease().focus(to);
+        self.turn();
+        assert_eq!(self.phases.focused(), to);
+    }
+
+    fn key(&mut self, key: Key, text: &str) {
+        let input = Input::Key {
+            key,
+            code: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+            text: self.pending.text(text),
+            command: None,
+            stamp: now(),
+        };
+        self.pending.push(input);
+        self.turn();
+    }
+
+    fn undo(&mut self) {
+        let input = Input::Command {
+            command: Command::Undo,
+            text: self.pending.text(""),
+            seen: self.phases.clipboard_writes(),
+            repeat: false,
+            stamp: now(),
+        };
+        self.pending.push(input);
+        self.turn();
+    }
+}
+
+/// One text field, bound through `source`.
+#[derive(PartialEq)]
+struct One<S: FieldSource> {
+    source: S,
+    style: StyleId,
+}
+
+impl<S: FieldSource> Component for One<S> {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.add(TextField::of(self.source, self.style));
+    }
+}
+
+/// Type "a" into the one field of a window, bound through the source that
+/// `source` makes, change the program's state with `change`, which tells
+/// the field nothing, and run a frame: the menu's names before and after
+/// the change, then the field's text once Undo was pressed.
+fn typed_then<S: FieldSource>(
+    source: impl FnOnce(&mut Lease<'_>) -> S,
+    change: impl FnOnce(&mut Lease<'_>, S),
+) -> ([[Option<String>; 2]; 2], String) {
+    let mut bound = None;
+    let mut window = Window::new(|lease, style| {
+        let source = source(lease);
+        bound = Some(source);
+        One { source, style }
+    });
+    let source = bound.expect("made with the window");
+    window.key(Key::Character('a'), "a");
+    let typed = window.menu.clone();
+    change(&mut window.phases.lease(), source);
+    window.turn();
+    let changed = window.menu.clone();
+    window.undo();
+    let lease = window.phases.lease();
+    let text = source
+        .get(&lease)
+        .expect("the field")
+        .text(&lease)
+        .to_owned();
+    ([typed, changed], text)
+}
+
+/// Two rows.
+fn two_rows(lease: &mut Lease<'_>) -> StateId<Rows> {
+    lease.insert_state(|cx| Rows {
+        rows: Box::new([
+            FieldState::with_text(cx, "first"),
+            FieldState::with_text(cx, "second"),
+        ]),
+        ids: cx.local(vec![0]),
+    })
+}
+
+/// A field bound through its own state, or through an index lens, reports
+/// from its Paint as one bound through a form's lens does: a write to its
+/// value's cell, and two rows swapped under an index lens (both marked),
+/// end the history and the menu's "Undo Typing" with no key, and Undo then
+/// changes no text.
+#[test]
+fn every_source_reports_a_change_nothing_told_the_field_of() {
+    fn write<S: FieldSource>(lease: &mut Lease<'_>, source: S) {
+        source
+            .update(lease, |field, marks| {
+                field.value.edit(marks, |value| {
+                    let _ = value.set_text("zz");
+                });
+            })
+            .expect("the field");
+    }
+    fn rows(lease: &mut Lease<'_>) -> LensAtMut<Rows, FieldState> {
+        LensAtMut::new(two_rows(lease), row, row_mut, 1)
+    }
+    let cases = [
+        (
+            "its own state",
+            typed_then(|lease| lease.insert_state(FieldState::new), write),
+            "zz",
+        ),
+        ("an index lens", typed_then(rows, write), "zz"),
+        (
+            "rows swapped",
+            typed_then(rows, |lease, at| {
+                lease
+                    .update(at.state(), |rows, marks| {
+                        rows.rows.swap(0, 1);
+                        for row in &mut rows.rows {
+                            row.value.edit(marks, |_| ());
+                        }
+                    })
+                    .expect("the rows");
+            }),
+            "first",
+        ),
+    ];
+    for (name, ([typed, changed], text), want) in cases {
+        assert_eq!(typed, [Some("Typing".to_owned()), None], "{name}: typed");
+        assert_eq!(changed, [None, None], "{name}: with no key");
+        assert_eq!(text, want, "{name}: never spliced");
+    }
 }
