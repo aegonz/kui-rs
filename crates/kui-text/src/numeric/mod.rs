@@ -41,10 +41,11 @@
 //! past 127). A face proves its alphabet when a style first asks for its
 //! table (stage one) and each mark the first time a figure holds it (stage
 //! two, [`probe::accept_mark`]: the mark beside the accepted characters,
-//! 1,181 strings, then beside the marks accepted before it), so a mark
-//! never costs the alphabet a character; the mark's table then replaces
-//! the face's, accepted or refused. A face with no glyph for a no-break
-//! space draws its space glyph, as harfrust does ([`walk`]).
+//! 1,181 strings, then beside each mark accepted before it, 122 each, and
+//! each two of those, 6 each), so a mark never costs the alphabet a
+//! character; the mark's table then replaces the face's, accepted or
+//! refused. A face with no glyph for a no-break space draws its space
+//! glyph, as harfrust does ([`walk`]).
 //!
 //! **The digit pitch.** At 1x and 1.25x, up to 24 device pixels, a
 //! figure's advances are whole device pixels on both paths, the table's
@@ -199,8 +200,10 @@ pub struct ProofDigest {
     /// mark's failures count too (stage 2).
     pub walker_misses: u32,
     /// Strings stage 2 shaped, over every mark proved so far
-    /// ([`NumericFace::mark`]): 1,181 for a first mark beside the whole
-    /// alphabet, and 122 more for each mark accepted before.
+    /// ([`NumericFace::mark`]). A mark shapes 1,181 beside the whole
+    /// alphabet, 122 more for each mark accepted before it, and 6 for each
+    /// two of those (the three marks in each order); fewer when the
+    /// alphabet lost characters.
     pub mark_strings: u32,
     /// Why the whole face failed closed, if it did.
     pub fail_closed: Option<FailClosed>,
