@@ -247,8 +247,8 @@ fn unregistered(part: Part) {
 }
 
 /// Note a colour read of catalog `catalog`, which the window did not
-/// register, in an ambient scope: stop in a debug build, else count it and
-/// log the first, as for a part of an unregistered catalog.
+/// register, in a scope with the ambient chrome: stop in a debug build, else
+/// count it and log the first, as for a part of an unregistered catalog.
 #[cold]
 #[inline(never)]
 fn unregistered_colours(catalog: CatalogId) {
@@ -1022,15 +1022,22 @@ impl Look {
     /// slots, so nothing re-runs.
     ///
     /// A scope look with the ambient blocks draws the window's extension
-    /// slots. A look with a fixed block, a sealed look, or a bare one draws
-    /// each colour's fallback: its token in the look's own blocks, at its
-    /// alpha. An ambient scope reading a catalog the window did not register
+    /// slots. A scope look with the ambient chrome and a fixed accent block
+    /// draws them too for each colour the palette does not reach (a chrome
+    /// root, a mix of chrome roots), since those slots hold the window's
+    /// scheme alone; a colour that reaches an accent token draws its
+    /// fallback there, even where the scheme gives it its own value. So in
+    /// such a scope a mix over an accent is its token at the mix's alpha,
+    /// see-through, beside the opaque mixes of chrome. A look with a fixed
+    /// chrome block, a sealed look, or a bare one draws each colour's
+    /// fallback: its token in the look's own blocks, at its alpha. A scope
+    /// with the ambient chrome reading a catalog the window did not register
     /// stops a debug build; a release build counts it
     /// ([`unregistered_reads`]), logs the first, and draws the fallback.
     #[inline]
     #[must_use]
     pub fn colours<L: Lane>(self, rd: &Rd<'_, L>, catalog: CatalogId) -> ColourBase {
-        let base = match self.source {
+        let (base, beside) = match self.source {
             Source::Scope {
                 id,
                 chrome: ChromeBlock::AMBIENT,
@@ -1039,14 +1046,20 @@ impl Look {
             } => match rd.state(id).colour_base.get()[usize::from(catalog.get())] {
                 NO_COLOURS => {
                     unregistered_colours(catalog);
-                    Base::Unregistered
+                    (Base::Unregistered, NO_COLOURS)
                 }
-                slot => Base::Slot(slot),
+                slot => (Base::Slot(slot), NO_COLOURS),
             },
-            _ => Base::NoExtension,
+            Source::Scope {
+                id,
+                chrome: ChromeBlock::AMBIENT,
+                ..
+            } => beside_an_accent(rd, id, catalog),
+            _ => (Base::Fallback, NO_COLOURS),
         };
         ColourBase {
             base,
+            beside,
             catalog,
             chrome: self.chrome(),
             accent: self.accent(),
@@ -1062,27 +1075,54 @@ impl Look {
 }
 
 /// Where one look draws one catalog's colours ([`Look::colours`]): the
-/// window's extension slots, or each colour's fallback.
+/// window's extension slots, each colour's fallback, or, under a fixed
+/// accent, one or the other by colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColourBase {
     base: Base,
+    /// A scope with the ambient chrome and a fixed accent block, of a window
+    /// that registered the catalog: its first extension slot, for a colour
+    /// the palette does not reach. [`NO_COLOURS`] for any other look. Apart
+    /// from [`Base`], and read in its fallback alone: a window's own colours
+    /// make no test for it.
+    beside: u16,
     catalog: CatalogId,
     chrome: ChromeBlock,
     accent: AccentBlock,
 }
 
-/// A [`ColourBase`]'s three states.
+/// A [`ColourBase`]'s states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Base {
     /// An ambient scope of a window that registered the catalog: its first
     /// extension slot.
     Slot(u16),
-    /// A look with a fixed block, a sealed look or a bare one: no extension
-    /// of its own, so the fallback.
-    NoExtension,
-    /// An ambient scope of a window that did not register the catalog: the
-    /// fallback, after the unregistered read is noted.
+    /// A look with a fixed block, a sealed look or a bare one: the
+    /// fallback, but for the chrome colours of a scope that fixes only its
+    /// accent ([`ColourBase::beside`]).
+    Fallback,
+    /// A scope with the ambient chrome, of a window that did not register
+    /// the catalog: the fallback, after the unregistered read is noted.
     Unregistered,
+}
+
+/// The base of `catalog`'s colours in scope `id`, which has the ambient
+/// chrome and a fixed accent block, and [`ColourBase::beside`] with it. It
+/// notes the read of a catalog the window did not register, as an ambient
+/// scope's does. Out of line, since no other look runs it.
+#[inline(never)]
+fn beside_an_accent<L: Lane>(
+    rd: &Rd<'_, L>,
+    id: StateId<Scope>,
+    catalog: CatalogId,
+) -> (Base, u16) {
+    match rd.state(id).colour_base.get()[usize::from(catalog.get())] {
+        NO_COLOURS => {
+            unregistered_colours(catalog);
+            (Base::Unregistered, NO_COLOURS)
+        }
+        slot => (Base::Fallback, slot),
+    }
 }
 
 impl ColourBase {
@@ -1114,7 +1154,13 @@ impl ColourBase {
                 slot: base + colour.local() as u16,
                 alpha,
             },
-            Base::NoExtension | Base::Unregistered => {
+            Base::Fallback | Base::Unregistered => {
+                if self.beside != NO_COLOURS && !colour.reaches_accent() {
+                    return Paint::Palette {
+                        slot: self.beside + colour.local() as u16,
+                        alpha,
+                    };
+                }
                 let slot = match theme::paint(colour.token(), self.chrome, self.accent) {
                     Paint::Palette { slot, .. } => slot,
                     Paint::Literal(_) => unreachable!(),

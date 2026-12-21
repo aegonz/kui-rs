@@ -89,6 +89,22 @@ static TINT_COLOURS: [ColourSpec; 2] = [
 static TINT: Catalog =
     Catalog::new(CatalogId::app(42), "tint", &[], &[]).with_colours(&TINT_COLOURS);
 
+/// Mixes that reach the accent the ways the others do not: over a local
+/// root that is an accent token, and of an accent token itself.
+static OVER_COLOURS: [ColourSpec; 4] = [
+    ColourSpec::token("key", Token::Accent),
+    ColourSpec::token("ink", Token::Text),
+    ColourSpec::mixed("ink over key", Ref::Local(1), 40, Ref::Local(0)),
+    ColourSpec::mixed(
+        "key over ground",
+        Ref::Token(Token::Accent),
+        40,
+        Ref::Token(Token::Bg),
+    ),
+];
+static OVER: Catalog =
+    Catalog::new(CatalogId::app(43), "over", &[], &[]).with_colours(&OVER_COLOURS);
+
 /// The probe's scheme with values for two chart colours: series 3 and
 /// the first soft series.
 static GIVEN: [Option<Srgb>; 21] = {
@@ -743,8 +759,9 @@ fn mix_operand_order_free() {
     );
 }
 
-/// An ambient scope draws a colour from its extension slot; a fixed
-/// scope draws its fallback: the token in its own blocks, at full alpha for
+/// An ambient scope draws a colour from its extension slot; a scope that
+/// fixes its accent draws a colour that reaches the accent, as these all
+/// do, as its fallback: the token in its own blocks, at full alpha for
 /// a root and at `alpha8(P)` for a mix; `paint_at` multiplies the alphas.
 #[test]
 fn falls_back_in_fixed_scope() {
@@ -805,6 +822,155 @@ fn falls_back_in_fixed_scope() {
             },
         ]
     );
+}
+
+/// A scope that fixes only its accent block keeps the window's chrome, so
+/// it draws a colour the palette does not reach (a chrome root, a mix of
+/// chrome roots) from the window's extension slot; a colour that reaches an
+/// accent token, by either operand, named or local, draws its fallback in
+/// the scope's blocks.
+/// A scope that fixes its chrome draws every colour's fallback.
+#[test]
+fn fixed_accent_scope_draws_chrome_colours_from_the_extension() {
+    let ink = CHROME_ONLY.colour(0);
+    let soft = CHROME_ONLY.colour(2);
+    let tint_ink = TINT.colour(0);
+    let tint = TINT.colour(1);
+    let dots = [
+        Dot::of(ink),
+        Dot::of(soft),
+        Dot::of(tint_ink),
+        Dot::of(tint),
+        Dot::dim(soft, 128),
+        Dot::of(SOFT0),
+        Dot::of(PLOT_BG),
+        Dot::of(OVER.colour(2)),
+        Dot::of(OVER.colour(3)),
+    ];
+    let catalogs: [&'static Catalog; 4] = [&CHROME_ONLY, &TINT, &CHART_SHAPE, &OVER];
+    let mut fixed_look = None;
+    drop(Win::new(&catalogs, &dots, |lease, themes| {
+        let slate = themes.add_scheme(lease, SLATE);
+        let block = themes.fixed_accent(lease, None, Some(slate)).expect("room");
+        let look = themes.look().with_accent(block);
+        fixed_look = Some(look);
+        Some(look)
+    }));
+    let look = fixed_look.expect("set");
+    let slot = |token| match look.paint(token) {
+        Paint::Palette { slot, .. } => slot,
+        Paint::Literal(_) => unreachable!(),
+    };
+    assert_ne!(slot(Token::Accent), AccentBlock::AMBIENT.base());
+    // CHROME_ONLY's three colours, then TINT's two, then the chart's 21.
+    assert_eq!(
+        painted(),
+        [
+            Paint::slot(EXT),
+            Paint::slot(EXT + 2),
+            Paint::slot(EXT + 3),
+            Paint::Palette {
+                slot: slot(Token::Text),
+                alpha: TINT.colour(1).alpha()
+            },
+            Paint::Palette {
+                slot: EXT + 2,
+                alpha: 128
+            },
+            Paint::Palette {
+                slot: slot(Token::Accent),
+                alpha: SOFT0.alpha()
+            },
+            Paint::slot(EXT + 5 + 20),
+            Paint::Palette {
+                slot: slot(Token::Text),
+                alpha: OVER.colour(2).alpha()
+            },
+            Paint::Palette {
+                slot: slot(Token::Accent),
+                alpha: OVER.colour(3).alpha()
+            },
+        ]
+    );
+    let mut fixed_look = None;
+    drop(Win::new(&catalogs, &dots, |lease, themes| {
+        let slate = themes.add_scheme(lease, SLATE);
+        let block = themes.fixed_chrome(lease, slate).expect("room");
+        let look = themes.look().with_chrome(block);
+        fixed_look = Some(look);
+        Some(look)
+    }));
+    let look = fixed_look.expect("set");
+    let slot = |token| match look.paint(token) {
+        Paint::Palette { slot, .. } => slot,
+        Paint::Literal(_) => unreachable!(),
+    };
+    assert_ne!(slot(Token::Text), ChromeBlock::AMBIENT.base());
+    let soft_alpha = soft.alpha();
+    assert_eq!(
+        painted(),
+        [
+            Paint::slot(slot(Token::Text)),
+            Paint::Palette {
+                slot: slot(Token::Text),
+                alpha: soft_alpha
+            },
+            Paint::slot(slot(Token::Text)),
+            Paint::Palette {
+                slot: slot(Token::Text),
+                alpha: TINT.colour(1).alpha()
+            },
+            Paint::Palette {
+                slot: slot(Token::Text),
+                alpha: ((u32::from(soft_alpha) * 128 + 127) / 255) as u8
+            },
+            Paint::Palette {
+                slot: slot(Token::Accent),
+                alpha: SOFT0.alpha()
+            },
+            Paint::slot(slot(Token::Bg)),
+            Paint::Palette {
+                slot: slot(Token::Text),
+                alpha: OVER.colour(2).alpha()
+            },
+            Paint::Palette {
+                slot: slot(Token::Accent),
+                alpha: OVER.colour(3).alpha()
+            },
+        ]
+    );
+}
+
+/// The value a scheme gives a chrome colour shows in a scope that fixes its
+/// accent, as in the rest of the window, and a palette switch that rewrites
+/// the extension leaves it; the accent colour beside it draws its token in
+/// the scope's block, whatever value the scheme gives it.
+#[test]
+fn a_schemes_own_chrome_value_shows_under_a_fixed_accent() {
+    let dots = [Dot::of(RIMS.colour(0)), Dot::of(RIMS.colour(1))];
+    let mut look = None;
+    let mut w = Win::new(&[&RIMS], &dots, |lease, themes| {
+        let rims = themes.add_scheme(lease, RIMS_SCHEME);
+        assert!(themes.set_scheme(lease, rims));
+        let block = themes.fixed_accent(lease, None, Some(rims)).expect("room");
+        look = Some(themes.look().with_accent(block));
+        look
+    });
+    let rim = look.expect("set").paint(Token::PrimaryRim);
+    assert_ne!(rim, w.themes.look().paint(Token::PrimaryRim), "the control");
+    assert_eq!(painted(), [Paint::slot(EXT), rim]);
+    let grid = RIM_VALUES[0].expect("given");
+    let given = RIMS_SCHEME.with(Token::ChartGrid, grid).entries()[Token::ChartGrid as usize];
+    let themes = w.themes;
+    let teal = themes.add_palette(&mut w.lease(), TEAL);
+    let _ = w.frame();
+    assert!(themes.set_palette(&mut w.lease(), teal));
+    let (_, writes) = w.frame();
+    let written = |write: &&(u32, Vec<PaletteEntry>)| {
+        (write.0..write.0 + write.1.len() as u32).contains(&u32::from(EXT))
+    };
+    let ext = (writes.iter().find(written)).expect("the rim follows, so it is written");
+    assert_eq!(slots(ext, EXT, 1)[0], given, "the scheme's value, kept");
 }
 
 /// A sealed look has no scope, so no extension: it draws the fallback in

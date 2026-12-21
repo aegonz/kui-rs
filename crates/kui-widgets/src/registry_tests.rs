@@ -28,7 +28,8 @@ use crate::look::{
 };
 use crate::panels;
 use crate::probe;
-use crate::themes::Themes;
+use crate::theme::AccentBlock;
+use crate::themes::{SchemeId, Themes};
 use crate::{Component, Lay, Ui, Widget};
 
 mod generic;
@@ -1120,28 +1121,42 @@ impl Widget for ColourReader {
     }
 }
 
-/// One colour reader, of the chart shape's first series.
+/// One colour reader, of the chart shape's first series, under `look`.
 #[derive(PartialEq)]
-struct ColourBoard;
+struct ColourBoard {
+    look: Look,
+}
 
 impl Component for ColourBoard {
     fn view(&self, ui: &mut Ui<'_>) {
-        ui.add(ColourReader {
-            colour: crate::ab::CHART_SHAPE.colour(0),
+        ui.look(self.look, |ui| {
+            ui.add(ColourReader {
+                colour: crate::ab::CHART_SHAPE.colour(0),
+            });
         });
     }
 }
 
 /// A window of the colour reader with `catalogs` registered, past its
-/// first frame.
-fn colour_window(catalogs: &[&'static Catalog]) -> Phases {
+/// first frame, and the accent block its look has: the window's, or with
+/// `fixed` one of its own.
+fn colour_window(catalogs: &[&'static Catalog], fixed: bool) -> (Phases, AccentBlock) {
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(64, 64, 1.0);
-    let themes = probe::THEME.install_with(&mut unrooted.lease(), catalogs);
-    let mut phases = unrooted.root(themes.root(ColourBoard));
+    let (themes, look) = {
+        let mut lease = unrooted.lease();
+        let themes = probe::THEME.install_with(&mut lease, catalogs);
+        let block = if fixed {
+            (themes.fixed_accent(&mut lease, None, Some(SchemeId::INSTALLED))).expect("room")
+        } else {
+            AccentBlock::AMBIENT
+        };
+        (themes, themes.look().with_accent(block))
+    };
+    let mut phases = unrooted.root(themes.root(ColourBoard { look }));
     let mut delta = FrameDelta::new();
     phases.frame(true, &mut delta);
-    phases
+    (phases, look.accent())
 }
 
 /// A colour of a catalog the window did not register, read in an ambient
@@ -1150,34 +1165,52 @@ fn colour_window(catalogs: &[&'static Catalog]) -> Phases {
 #[test]
 #[should_panic(expected = "its catalog is not registered")]
 fn unregistered_colour_debug_panics() {
-    let _phases = colour_window(&[]);
+    let _window = colour_window(&[], false);
+}
+
+/// So does one read in a scope that fixes its accent alone: it draws its
+/// chrome colours from the window's extension too.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "its catalog is not registered")]
+fn unregistered_colour_under_a_fixed_accent_debug_panics() {
+    let _window = colour_window(&[], true);
 }
 
 /// A release build draws the colour's fallback (its token in the look's
-/// blocks) and counts the read; a registered catalog's colour draws its
-/// extension slot and counts nothing.
+/// blocks) and counts the read, in an ambient scope and in one that fixes
+/// its accent alone; a registered catalog's colour counts nothing, and
+/// draws its extension slot, or in the second scope, as it reaches the
+/// accent, the same fallback.
 #[test]
 fn unregistered_colour_release_counts_and_falls_back() {
-    RELEASE_UNREGISTERED.set(true);
-    let here = UNREGISTERED_HERE.get();
-    let _phases = colour_window(&[]);
-    RELEASE_UNREGISTERED.set(false);
-    assert_eq!(UNREGISTERED_HERE.get() - here, 1, "the read counts");
-    let accent = crate::theme::AccentBlock::AMBIENT.base();
-    assert_eq!(
-        COLOURED.with_borrow_mut(std::mem::take),
-        [kui_records::Paint::slot(accent)],
-        "series 0 falls back to Accent"
-    );
-    let _phases = colour_window(&[&crate::ab::CHART_SHAPE]);
-    assert_eq!(
-        UNREGISTERED_HERE.get() - here,
-        1,
-        "a registered read counts nothing"
-    );
-    assert_eq!(
-        COLOURED.with_borrow_mut(std::mem::take),
-        [kui_records::Paint::slot(crate::theme::FIXED_SLOTS)],
-        "the extension's first slot"
-    );
+    for fixed in [false, true] {
+        RELEASE_UNREGISTERED.set(true);
+        let here = UNREGISTERED_HERE.get();
+        let (_phases, accent) = colour_window(&[], fixed);
+        RELEASE_UNREGISTERED.set(false);
+        assert_eq!(UNREGISTERED_HERE.get() - here, 1, "the read counts");
+        assert_eq!(accent == AccentBlock::AMBIENT, !fixed, "the control");
+        assert_eq!(
+            COLOURED.with_borrow_mut(std::mem::take),
+            [kui_records::Paint::slot(accent.base())],
+            "series 0 falls back to Accent"
+        );
+        let (_phases, accent) = colour_window(&[&crate::ab::CHART_SHAPE], fixed);
+        assert_eq!(
+            UNREGISTERED_HERE.get() - here,
+            1,
+            "a registered read counts nothing"
+        );
+        let slot = if fixed {
+            accent.base()
+        } else {
+            crate::theme::FIXED_SLOTS
+        };
+        assert_eq!(
+            COLOURED.with_borrow_mut(std::mem::take),
+            [kui_records::Paint::slot(slot)],
+            "the extension's first slot, or the scope's own accent"
+        );
+    }
 }

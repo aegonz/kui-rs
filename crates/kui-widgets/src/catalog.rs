@@ -68,7 +68,7 @@ use kui_core::node::CatalogId;
 use kui_types::icon::IconSet;
 
 use crate::feel::{FINISHES, Finish, Layout, PARTS, Part};
-use crate::theme::{Colour, ColourSpec, Ref, Rule, alpha8};
+use crate::theme::{Colour, ColourSpec, Ref, Rule, Token, alpha8};
 
 /// A part's id: its catalog and its index in the catalog (its local
 /// index). It packs as catalog `<< 8 |` local ([`Self::get`]).
@@ -978,8 +978,9 @@ impl Catalog {
     }
 
     /// Its colour at local index `local`, with the token and alpha it draws
-    /// where no extension holds it (a fixed scope, a sealed look): a root's
-    /// token at full alpha, or a mix's `of` root's token at its percent.
+    /// where a look does not draw it from the window's extension (a fixed
+    /// chrome, a sealed look, or a fixed accent for a colour that reaches
+    /// an accent token): a root's token at full alpha, or a mix's `of` root's token at its percent.
     ///
     /// # Panics
     ///
@@ -991,20 +992,27 @@ impl Catalog {
             (local as usize) < self.colours.len(),
             "the catalog has no colour at that local index"
         );
-        let (token, alpha) = match self.colours[local as usize].rule() {
-            Rule::Root(token) => (token, u8::MAX),
-            Rule::Mix { of, percent, .. } => {
-                let token = match of {
-                    Ref::Token(token) => token,
-                    Ref::Local(j) => match self.colours[j as usize].rule() {
-                        Rule::Root(token) => token,
-                        Rule::Mix { .. } => panic!("a mix's operand is a root"),
-                    },
-                };
-                (token, alpha8(percent))
+        let (token, alpha, reaches_accent) = match self.colours[local as usize].rule() {
+            Rule::Root(token) => (token, u8::MAX, token.is_accent()),
+            Rule::Mix { of, with, percent } => {
+                let reaches_accent =
+                    self.root_token(of).is_accent() || self.root_token(with).is_accent();
+                (self.root_token(of), alpha8(percent), reaches_accent)
             }
         };
-        Colour::new(self.id, local, token, alpha)
+        Colour::new(self.id, local, token, alpha, reaches_accent)
+    }
+
+    /// A mix's operand's token: its own, or the token of the local root it
+    /// names.
+    const fn root_token(&self, operand: Ref) -> Token {
+        match operand {
+            Ref::Token(token) => token,
+            Ref::Local(j) => match self.colours[j as usize].rule() {
+                Rule::Root(token) => token,
+                Rule::Mix { .. } => panic!("a mix's operand is a root"),
+            },
+        }
     }
 
     /// Its icon sets ([`Self::with_icons`]).

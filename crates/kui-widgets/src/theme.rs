@@ -1219,8 +1219,11 @@ impl ColourSpec {
         self.rule
     }
 
-    /// Whether it falls back to an accent token (a root's, or a mix's
-    /// token operand): a palette switch then changes it.
+    /// Whether it falls back to an accent token of its own (a root's, or a
+    /// mix's token operand): a palette switch then changes it. A mix's
+    /// local operand is not followed, as its root is in the same catalog
+    /// and answers for itself: ask this of a whole catalog.
+    /// [`Colour::reaches_accent`] answers for one colour.
     pub(crate) const fn reaches_accent(&self) -> bool {
         match self.rule {
             Rule::Root(token) => token.is_accent(),
@@ -1261,24 +1264,44 @@ pub(crate) const fn alpha8(percent: u8) -> u8 {
 /// One catalog colour, its fallback resolved when the handle is made
 /// ([`crate::catalog::Catalog::colour`]).
 ///
-/// Where no extension holds it (a fixed scope, a sealed look), it draws
-/// `token` at `alpha`. 6 bytes, no pointer.
+/// Where a look does not draw it from the window's extension (a fixed
+/// chrome, a sealed look, or a fixed accent for a colour that reaches an
+/// accent token), it draws `token` at `alpha`. 6 bytes, no pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Colour {
     catalog: CatalogId,
     local: u8,
     alpha: u8,
+    /// Whether the window's palette reaches it: its root's token, or a
+    /// mix's operand (a token, or the local root it names), is an accent
+    /// token. In the byte `token`'s alignment leaves.
+    reaches_accent: bool,
     token: Token,
 }
 
 impl Colour {
-    pub(crate) const fn new(catalog: CatalogId, local: u8, token: Token, alpha: u8) -> Self {
+    pub(crate) const fn new(
+        catalog: CatalogId,
+        local: u8,
+        token: Token,
+        alpha: u8,
+        reaches_accent: bool,
+    ) -> Self {
         Self {
             catalog,
             local,
             alpha,
+            reaches_accent,
             token,
         }
+    }
+
+    /// Whether the window's palette reaches it, a mix's local operand
+    /// followed to its root ([`ColourSpec::reaches_accent`] does not follow
+    /// it): a look with a fixed
+    /// accent block cannot draw it from the window's extension slot.
+    pub(crate) const fn reaches_accent(self) -> bool {
+        self.reaches_accent
     }
 
     /// Its catalog.
@@ -1293,7 +1316,8 @@ impl Colour {
         self.local
     }
 
-    /// The token it draws where no extension holds it: a root's own, a
+    /// The token it draws where a look takes its fallback (no extension
+    /// holds it, or it reaches the accent under a fixed one): a root's own, a
     /// mix's `of` operand's root token.
     #[must_use]
     pub const fn token(self) -> Token {
