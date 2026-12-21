@@ -46,6 +46,7 @@ use std::time::{Duration, Instant};
 
 use kui_core::cells::Local;
 use kui_core::input::{Button, Input, Modifiers, Pending, Point, Stamp, WheelPhase};
+use kui_core::layout::ParentData;
 use kui_core::node::{NodeId, NodeKind};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Config, Lens, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, StateId,
@@ -257,6 +258,11 @@ pub struct Shape {
     /// column, where a lone chart takes its default height; the `chart/`
     /// workloads keep that tree.
     pub fill: bool,
+    /// The charts' column gives way in a row, which asks it, and so each
+    /// chart, its size in dry runs before it lays it out.
+    pub asked: bool,
+    /// The screen's view reads the board's hover, as an app's may.
+    pub reads_hover: bool,
 }
 
 impl Shape {
@@ -279,6 +285,8 @@ impl Shape {
             shared: false,
             scroll: false,
             fill: false,
+            asked: false,
+            reads_hover: false,
         }
     }
 
@@ -306,6 +314,9 @@ struct Screen {
 
 impl Component for Screen {
     fn view(&self, ui: &mut Ui<'_>) {
+        if self.shape.reads_hover {
+            let _ = ui.read(&ui.state(self.board).hover);
+        }
         if self.shape.scroll {
             ui.scroll(self.scroll).show(|ui| self.charts(ui));
         } else {
@@ -354,12 +365,19 @@ impl Screen {
             self.add_chart(ui, 0, pick);
             return;
         }
-        ui.column().show(|ui| {
+        let charts = |ui: &mut Ui<'_>| {
             for i in 0..self.shape.charts {
                 let cell = if i == 0 { pick } else { i };
                 self.add_chart(ui, i, cell);
             }
-        });
+        };
+        if self.shape.asked {
+            ui.row().show(|ui| {
+                ui.column().data(ParentData::shrink(1)).show(charts);
+            });
+        } else {
+            ui.column().show(charts);
+        }
     }
 }
 

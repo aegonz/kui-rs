@@ -792,6 +792,53 @@ fn a_reader_left_on_a_removed_state_is_not_woken_by_its_reused_id() {
     w.phases.check_edges().unwrap();
 }
 
+/// A Paint that reads a state it does not own through [`Rd::try_state`],
+/// and keeps what it saw.
+struct Tries {
+    of: StateId<Cells>,
+    mine: StateId<Cells>,
+    saw: Vec<Option<u64>>,
+}
+
+impl Body for Tries {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
+        let _ = rd.local(&rd.state(self.mine).locals[0]);
+        let seen = rd.try_state(self.of).map(|s| *rd.local(&s.locals[0]));
+        self.saw.push(seen);
+    }
+}
+
+/// [`Rd::try_state`] gives a live state, whose cells then wake the reader as
+/// any read's do; a removed one is `None`, with no panic, and so is one
+/// whose slot another state of the type has taken. The removal itself runs
+/// no reader.
+#[test]
+fn a_removed_state_tries_as_none() {
+    let mut w = Window::new(config(), 1, 0);
+    let (of, _) = one_local(&mut w, 7);
+    let (mine, saw) = (w.st, Vec::new());
+    let reader = w.mount(painting(1), Tries { of, mine, saw });
+    let saw = |w: &Window| w.phases.tree.body::<Tries>(reader).unwrap().saw.clone();
+    assert_eq!(saw(&w), [Some(7)]);
+    w.phases
+        .lease()
+        .update(of, |cells, marks| cells.locals[0].set(marks, 8));
+    w.frame();
+    assert_eq!(saw(&w), [Some(7), Some(8)], "its cell wakes the reader");
+    assert!(w.phases.lease().remove_state(of));
+    w.frame();
+    assert_eq!(saw(&w).len(), 2, "its removal does not");
+    w.set(0, 1);
+    w.frame();
+    assert_eq!(saw(&w)[2], None, "removed");
+    let (next, _) = one_local(&mut w, 9);
+    assert_eq!(next.key().index(), of.key().index(), "the slot is reused");
+    w.set(0, 2);
+    w.frame();
+    assert_eq!(saw(&w)[3], None, "and does not name the next state");
+    w.phases.check_edges().unwrap();
+}
+
 /// A state put in a removed one's slot, its local taking the removed
 /// local's source id, has an erased id of its own: an id kept past the
 /// removal does not name the state that took its place.

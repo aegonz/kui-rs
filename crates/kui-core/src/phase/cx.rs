@@ -508,6 +508,17 @@ impl<'f, L: Lane> Rd<'f, L> {
             .unwrap_or_else(|| panic!("{} read state {id:?}, which was removed", L::NAME))
     }
 
+    /// The state `id`, to read its cells through, or `None` when it was
+    /// removed: for a state this reader does not own, whose owner may have
+    /// unmounted. No edge of its own, as [`Self::state`] records none.
+    ///
+    /// A removal marks no reader of the state's cells: a reader that read
+    /// one sees `None` when it next runs for another reason.
+    #[must_use]
+    pub fn try_state<S: State>(&self, id: StateId<S>) -> Option<&'f S> {
+        self.states.get(id)
+    }
+
     /// The window's states, for a lookup that reads no cell
     /// ([`super::Kids::owned`]).
     pub(super) const fn states(&self) -> &'f States {

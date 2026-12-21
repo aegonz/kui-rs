@@ -590,18 +590,20 @@ fn shared_cells_show_one_hover_and_hide_the_same_stacks() {
     );
 }
 
-/// A shared hover shows on a chart of another size: the second chart's
-/// amounts are 100 times the first's, so its value axis is wider and its
-/// plot narrower. The chart whose plot made the hover still hides it when
-/// that plot changes under a still pointer.
-#[test]
-fn a_shared_hover_shows_on_charts_of_another_size() {
-    let shape = Shape {
+/// Two charts that share the board's hover, `with` applied.
+fn shared_board(with: impl FnOnce(Shape) -> Shape) -> ChartLoad {
+    let shape = with(Shape {
         shared: true,
         ..Shape::board(2)
-    };
-    let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
-    load.write(1, |c| {
+    });
+    ChartLoad::new(&THEME, fonts(), shape, None)
+}
+
+/// Makes chart `i`'s amounts 100 times [`amount`]'s, with no frame: its
+/// value labels take more room, so its plot gets narrower, and no other
+/// chart changes.
+fn raise_100_times(load: &mut ChartLoad, i: usize) {
+    load.write(i, |c| {
         let mut changed = false;
         for cat in 0..12 {
             for k in 0..8 {
@@ -610,6 +612,197 @@ fn a_shared_hover_shows_on_charts_of_another_size() {
         }
         changed
     });
+}
+
+/// Takes the last of chart `i`'s 8 stacks away, its amounts added to the
+/// stack before it, with no frame: the ticks, the axes and the plot's size
+/// stay as they are.
+fn drop_a_stack(load: &mut ChartLoad, i: usize) {
+    load.write(i, |c| {
+        let minor: Vec<i64> = (0..12)
+            .flat_map(|cat| {
+                let row = c.row(cat);
+                let mut kept = row[..7].to_vec();
+                kept[6] += row[7];
+                kept
+            })
+            .collect();
+        let (cats, stacks) = (c.cats().to_vec(), c.stacks()[..7].to_vec());
+        c.set_from(&cats, &stacks, &minor, 2)
+    });
+}
+
+/// Neither chart of `load` shows a card, or anything else in the overlay
+/// band, and the frame that hid them left nothing for the next.
+#[track_caller]
+fn hidden_on_both(load: &mut ChartLoad) {
+    for chart in 0..2 {
+        assert_eq!(load.card(chart).0, None, "chart {chart}'s card");
+        assert_eq!(load.band_records(chart), 0, "chart {chart}'s band");
+    }
+    assert_eq!(load.frame().nodes_visited(), 0, "the next frame is idle");
+}
+
+/// Both charts of `load` show a card.
+#[track_caller]
+fn shown_on_both(load: &ChartLoad) {
+    for chart in 0..2 {
+        assert!(load.card(chart).0.is_some(), "chart {chart}'s card");
+        assert!(load.band_records(chart) > 0, "chart {chart}'s band");
+    }
+}
+
+/// The plot under a still pointer gets narrower, and no move comes: the
+/// chart that shares its hover, whose own plot stays as it was, hides its
+/// card in that frame too. The next move shows both again.
+#[test]
+fn a_shared_hover_hides_on_every_chart_when_its_plot_resizes() {
+    let mut load = shared_board(|s| s);
+    load.hover_on(3);
+    shown_on_both(&load);
+    let (own, peer) = (load.card(0).1, load.card(1).1);
+    raise_100_times(&mut load, 0);
+    load.frame();
+    assert_ne!(load.card(0).1, own, "the hovered plot changed size");
+    assert_eq!(load.card(1).1, peer, "the other did not");
+    hidden_on_both(&mut load);
+    load.hover_on(5);
+    shown_on_both(&load);
+}
+
+/// The data under a still pointer loses a stack, its plot's size as it
+/// was: both charts hide the hover in that frame.
+#[test]
+fn a_shared_hover_hides_on_every_chart_when_its_data_changes_shape() {
+    let mut load = shared_board(|s| s);
+    load.hover_on(3);
+    shown_on_both(&load);
+    let own = load.card(0).1;
+    drop_a_stack(&mut load, 0);
+    load.frame();
+    assert_eq!(load.card(0).1, own, "the plot's size is as it was");
+    hidden_on_both(&mut load);
+    load.hover_on(5);
+    shown_on_both(&load);
+}
+
+/// The same two changes on charts in a column that gives way in a row
+/// narrower than they would be: it asks each chart its size in dry runs
+/// first. Those drop what a body writes: both charts hide the hover all the
+/// same.
+#[test]
+fn a_shared_hover_hides_on_charts_measured_dry_first() {
+    for change in [raise_100_times, drop_a_stack] {
+        let mut load = shared_board(|s| Shape {
+            asked: true,
+            size: (400, 600),
+            ..s
+        });
+        load.hover_on(3);
+        shown_on_both(&load);
+        change(&mut load, 0);
+        load.phases_mut().set_viewport(400, 590, 1.0);
+        let visits = load.frame();
+        assert!(visits.dry_runs() > 0, "a dry run came first");
+        hidden_on_both(&mut load);
+    }
+}
+
+/// An app whose view reads the hover it hands its charts: a resize and a
+/// change of the data's shape under a still pointer hide the hover on both
+/// charts and never run that view, so the app's cell is not written in the
+/// frame (a debug build would stop at such a write).
+#[test]
+fn an_app_that_reads_its_shared_hover_is_left_alone() {
+    for change in [raise_100_times, drop_a_stack] {
+        let mut load = shared_board(|s| Shape {
+            reads_hover: true,
+            ..s
+        });
+        let visits = load.hover_on(3);
+        assert_eq!(visits.lane(BUILD), 1, "the app's view reads the hover");
+        shown_on_both(&load);
+        let held = load.shared_hover();
+        change(&mut load, 0);
+        let visits = load.frame();
+        assert_eq!(visits.lane(BUILD), 0, "and nothing runs it now");
+        assert_eq!(load.shared_hover(), held, "its cell is as it was");
+        hidden_on_both(&mut load);
+    }
+}
+
+/// What keeps a shared hover: a new amount under the still pointer, and a
+/// resize of the other chart's plot. Neither changes the hovered plot.
+#[test]
+fn a_shared_hover_stays_while_its_plot_is_as_it_was() {
+    let mut load = shared_board(|s| s);
+    load.hover_on(3);
+    let (own, peer) = (load.card(0).1, load.card(1).1);
+    load.write(0, |c| c.set_one(3, 1, amount(3, 1) + 500));
+    let visits = load.frame();
+    assert_eq!(visits.lane(PLACE), 0, "a new amount places nothing");
+    assert_eq!((load.card(0).1, load.card(1).1), (own, peer));
+    shown_on_both(&load);
+    raise_100_times(&mut load, 1);
+    load.frame();
+    assert_eq!(load.card(0).1, own, "the hovered plot is as it was");
+    assert_ne!(load.card(1).1, peer, "the other plot changed size");
+    shown_on_both(&load);
+}
+
+/// A move that comes between a window's resize and its frame is made over
+/// the plot as it was: the frame hides it on both charts.
+#[test]
+fn a_shared_hover_made_before_a_resize_s_frame_hides_on_every_chart() {
+    let mut load = shared_board(|s| s);
+    load.phases_mut().set_viewport(700, 480, 1.0);
+    load.move_to(load.over(3));
+    load.frame();
+    hidden_on_both(&mut load);
+}
+
+/// The chart whose plot made the shared hover unmounts under a still
+/// pointer, its place taken by one over other data: its state is gone, and
+/// a readout that paints then hides the hover. Once the window has told the
+/// old plot that the pointer left, both charts show the same.
+#[test]
+fn a_shared_hover_goes_with_the_chart_that_made_it() {
+    let mut load = shared_board(|s| s);
+    load.hover_on(3);
+    shown_on_both(&load);
+    load.pick(2);
+    load.frame();
+    let cards = |load: &ChartLoad| (0..2).filter(|&i| load.card(i).0.is_some()).count();
+    assert_eq!(
+        cards(&load),
+        1,
+        "the other chart keeps its card for this frame: a state's removal marks no reader (F-1334)"
+    );
+    load.write(1, |c| c.set_one(3, 1, amount(3, 1) + 500));
+    load.frame();
+    assert_eq!(cards(&load), 0, "it hides it when it next paints");
+    load.phases_mut().rehover(std::time::Instant::now());
+    load.frame();
+    let now = load.shared_hover();
+    assert_eq!(
+        cards(&load),
+        if now.at.is_some() { 2 } else { 0 },
+        "{now:?}"
+    );
+}
+
+/// A shared hover shows on a chart of another size: the second chart's
+/// amounts are 100 times the first's, so its value axis is wider and its
+/// plot narrower. Both hide it when the plot it was made over changes under
+/// a still pointer.
+#[test]
+fn a_shared_hover_shows_on_charts_of_another_size() {
+    let shape = Shape {
+        shared: true,
+        ..Shape::board(2)
+    };
+    let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+    raise_100_times(&mut load, 1);
     load.frame();
     let (first, second) = (load.card(0).1, load.card(1).1);
     assert!(first[0] > second[0], "plots {first:?} and {second:?}");
@@ -625,8 +818,7 @@ fn a_shared_hover_shows_on_charts_of_another_size() {
     // A resize under the still pointer.
     load.phases_mut().set_viewport(700, 480, 1.0);
     load.frame();
-    assert_eq!(load.card(0).0, None, "stale on the chart that made it");
-    assert_eq!(load.band_records(0), 0);
+    hidden_on_both(&mut load);
 }
 
 /// A move up one stacked bar, across each of its segments and past its

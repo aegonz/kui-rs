@@ -27,7 +27,7 @@ use kui_core::input::{Button, Event, Handled, Point};
 use kui_core::layout::Size;
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
 use kui_core::paint::{Dash, Stroke};
-use kui_core::phase::{Body, EventCx, Lens, MeasureCx, PaintCx, Rd, State, StateId, lane};
+use kui_core::phase::{Body, EventCx, Lens, MeasureCx, PaintCx, PlaceCx, Rd, State, StateId, lane};
 use kui_locale::Fixed;
 use kui_records::{KindId, Paint};
 use kui_widgets::{Look, Widget, WidgetInput, WidgetProps};
@@ -254,13 +254,7 @@ impl<S: State, P: OnPick> PlotBody<S, P> {
             index: u32::try_from(cat).unwrap_or(u32::MAX),
             series: stack.map(|s| u32::try_from(s).unwrap_or(u32::MAX)),
         });
-        let stamp = Stamp::of(
-            plot.st.erased(),
-            size,
-            data.cats().len(),
-            data.stacks().len(),
-        );
-        Hover::pointer(at, stamp)
+        Hover::pointer(at, Stamp::of(plot.st, size, data))
     }
 }
 
@@ -325,6 +319,22 @@ impl<S: State, P: OnPick> Body for PlotBody<S, P> {
         self.px.set(cx.scale());
         let c = cx.constraints();
         c.constrain(c.max)
+    }
+
+    /// With the app's hover cell, keeps the plot's size for the readouts on
+    /// that cell ([`ChartState::plot_stamp`]). In Place and not in Measure:
+    /// Place sees only the size the plot takes, while a parent may ask a
+    /// Measure for a size it does not give, and drop what it writes. The
+    /// size's readers are Paints, so they run in this frame.
+    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let plot = rd.widget::<Plot<S, P>>();
+        if plot.hover.is_none() {
+            return;
+        }
+        let Size { width, height } = cx.size();
+        cx.update(plot.st, move |s: &mut ChartState, marks| {
+            s.plot_size_mut().set(marks, [width, height]);
+        });
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {

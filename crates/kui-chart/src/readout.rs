@@ -67,7 +67,7 @@ use crate::axis::MAX_X_LABELS;
 use crate::bars::{Bars, Map, each_bar_in};
 use crate::chart::{CatAxis, ChartState, Stack, StackNames, hidden_of};
 use crate::data::shown;
-use crate::hover::Stamp;
+use crate::hover::{Stamp, counts};
 use crate::labels::{self, Advances, Split, Unit};
 use crate::legend::SWATCH_GAP;
 use crate::parts::READOUT;
@@ -109,6 +109,8 @@ pub(crate) struct Readout<S> {
     pub(crate) horizontal: bool,
     pub(crate) figures: StyleId,
     pub(crate) text: StyleId,
+    /// The hover is the app's cell, which other charts may write.
+    pub(crate) shared: bool,
 }
 
 impl<S> PartialEq for Readout<S> {
@@ -121,6 +123,7 @@ impl<S> PartialEq for Readout<S> {
             && self.horizontal == other.horizontal
             && self.figures == other.figures
             && self.text == other.text
+            && self.shared == other.shared
     }
 }
 
@@ -365,13 +368,17 @@ impl<S: State> Body for ReadoutBody<S> {
         }
         let size = cx.size();
         let data = rd.local(rd.field(props.data));
-        let now = Stamp::of(
-            props.st.erased(),
-            size,
-            data.cats().len(),
-            data.stacks().len(),
-        );
-        let Some(hit) = hover.current(now) else {
+        // The plot the hover was made over, as it is now. On the app's cell
+        // that is any chart's, by what that chart's state keeps, and gone
+        // with it; else this chart's, as big as this node.
+        let plot = if props.shared {
+            hover
+                .writer()
+                .and_then(|st| Some(rd.try_state(st)?.plot_stamp(rd, st)))
+        } else {
+            Some(Stamp::of(props.st, size, data))
+        };
+        let Some(hit) = hover.current(counts(data), plot) else {
             return;
         };
         let cat = hit.index as usize;

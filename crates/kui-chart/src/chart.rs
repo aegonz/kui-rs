@@ -41,7 +41,7 @@ use kui_text::StyleId;
 use kui_widgets::{Component, InlineText, OnToggle, Themed, Ui, Widget, WidgetProps};
 
 use crate::axis::{AxisX, AxisY, MAX_X_LABELS};
-use crate::hover::{Hover, OnPick};
+use crate::hover::{Hover, OnPick, Stamp, counts};
 use crate::kinds;
 use crate::labels::Unit;
 use crate::legend::{LEGEND_GAP, Legend, LegendBar, MAX_ENTRIES};
@@ -456,6 +456,8 @@ kui_core::state! {
         app_hidden: Local<Option<ErasedLens>>,
         hover: Local<Hover>,
         app_hover: Local<Option<ErasedLens>>,
+        plot_size: Local<[f32; 2]>,
+        shape: Memo<[u32; 2]>,
         held: Memo<bool>,
         shown: Memo<Hover>,
         ticks: [Memo<TickSet>; 2],
@@ -476,6 +478,8 @@ impl ChartState {
             app_hidden: cx.local(chart.hidden.map(|h| ErasedLens(Box::new(h)))),
             hover: cx.local(Hover::NONE),
             app_hover: cx.local(chart.hover.map(|h| ErasedLens(Box::new(h)))),
+            plot_size: cx.local([0.0; 2]),
+            shape: cx.memo(shape_of::<S>),
             held: cx.memo(held_of::<S>),
             shown: cx.memo(shown_of::<S>),
             ticks: [cx.memo(ticks_of::<S, false>), cx.memo(ticks_of::<S, true>)],
@@ -515,6 +519,25 @@ impl ChartState {
     /// The chart's own hover cell, to write.
     pub(crate) const fn hover_mut(&mut self) -> &mut Local<Hover> {
         &mut self.hover
+    }
+
+    /// The size its plot was last placed at, to write: kept only by a
+    /// chart that shares the app's hover cell.
+    pub(crate) const fn plot_size_mut(&mut self) -> &mut Local<[f32; 2]> {
+        &mut self.plot_size
+    }
+
+    /// The stamp of its plot as it is now, of chart `st`'s state, for a
+    /// chart that shares the app's hover cell: what a hover its pointer
+    /// made is held against, by its own readout and the others'.
+    pub(crate) fn plot_stamp(&self, rd: &Rd<'_, lane::Paint>, st: StateId<Self>) -> Stamp {
+        let [cats, stacks] = *rd.memo(&self.shape);
+        Stamp {
+            writer: Some(st),
+            size: *rd.local(&self.plot_size),
+            cats,
+            stacks,
+        }
     }
 
     /// The memo of whether a hover is held now (in the app's cell, or the
@@ -708,6 +731,11 @@ fn ticks_of<S: State, const STACKED: bool>(
     TickSet(std::array::from_fn(|i| {
         nice(lo, hi, MIN_TARGET + i as u8, true)
     }))
+}
+
+/// How many categories and stacks chart `st`'s data has.
+fn shape_of<S: State>(rd: &Rd<'_, lane::Memo>, st: StateId<ChartState>) -> [u32; 2] {
+    counts(data_of::<S>(rd, st))
 }
 
 /// Chart `st`'s hover, from the app's cell when it has one
@@ -937,6 +965,7 @@ impl<S: State, P: OnPick> Body for FrameBody<S, P> {
                 horizontal: chart.horizontal,
                 figures: chart.figures,
                 text: chart.text,
+                shared: chart.hover.is_some(),
             });
         }
     }
@@ -1048,6 +1077,23 @@ impl<S: State, P: OnPick> Body for FrameBody<S, P> {
             next = cx.next_sibling(child);
         }
     }
+}
+
+/// Two charts' states, in a window with no root.
+#[cfg(test)]
+pub(crate) fn two_states() -> [StateId<ChartState>; 2] {
+    kui_core::state! {
+        struct Data {
+            cats: Local<Cats>,
+        }
+    }
+    let mut phases = kui_core::phase::Phases::unrooted(Default::default(), || {}, |_| {});
+    let mut lease = phases.lease();
+    let data = lease.insert_state(|cx| Data {
+        cats: cx.local(Cats::with_capacity(1, 1)),
+    });
+    let chart = BarChart::new(Data::cats(data));
+    [(); 2].map(|()| lease.insert_state(|cx| ChartState::new(cx, &chart)))
 }
 
 #[cfg(test)]
