@@ -45,6 +45,10 @@ const SERIES_NONE: f32 = 1e30;
 const SERIES_COUNT_BITS: u32 = 27u;
 // A record's strip: 17 column edges, two vertices each.
 const SERIES_STRIP: u32 = 34u;
+// How much further than its reach (px) a segment's part that the column
+// before holds is taken: far more than x's rounding on any target (an ulp
+// of 16,384 is 1/512 px).
+const SERIES_BEFORE_SLACK: f32 = 0.015625;
 // The segments the walk for an area chunk's solid quad reads, at most: the
 // walk runs on each of the quad's vertices, so a dense chunk gives up the
 // quad (its columns draw the fill) rather than read thousands of segments.
@@ -329,11 +333,30 @@ fn series_segment(c: ptr<function, SeriesColumn>, x: f32, a: vec2<f32>, e: vec2<
     let len = max(length(d), 1e-6);
     let sin_t = d.y / len;
     let slope = d.y / max(d.x, 1e-6);
-    if want_before && e.x >= x - 1.0 - h && a.x <= x + h {
-        (*c).before_lo = min((*c).before_lo, min(a.y, e.y) - h);
-        (*c).before_hi = max((*c).before_hi, max(a.y, e.y) + h);
-    }
     let vertical = d.x <= 1e-6;
+    if want_before && e.x >= x - 1.0 - h && a.x <= x + h {
+        // The column before (x - 1 to x) holds the ink of the part of the
+        // segment within h of it: a steep segment many columns wide is not
+        // as tall there as it is whole. The part reaches SERIES_BEFORE_SLACK
+        // further each side, for x's rounding far from the origin, and
+        // stays inside the segment's own y range.
+        var y0 = a.y;
+        var y1 = e.y;
+        if !vertical {
+            let lo_y = min(a.y, e.y);
+            let hi_y = max(a.y, e.y);
+            let xl = x - 1.0 - h - SERIES_BEFORE_SLACK;
+            let xr = x + h + SERIES_BEFORE_SLACK;
+            if a.x < xl {
+                y0 = clamp(a.y + (xl - a.x) * slope, lo_y, hi_y);
+            }
+            if e.x > xr {
+                y1 = clamp(a.y + (xr - a.x) * slope, lo_y, hi_y);
+            }
+        }
+        (*c).before_lo = min((*c).before_lo, min(y0, y1) - h);
+        (*c).before_hi = max((*c).before_hi, max(y0, y1) + h);
+    }
     let q0 = series_reach4(x + SERIES_P0, (*c).k0, (*c).t0, (*c).b0, (*c).f0, a, e, h, sin_t, slope, vertical, fill);
     (*c).t0 = q0.t;
     (*c).b0 = q0.b;

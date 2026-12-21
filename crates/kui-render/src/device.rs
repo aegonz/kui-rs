@@ -171,6 +171,12 @@ pub struct DeviceOptions {
     /// which pixels a quad's strip reaches (the inset strip's hole).
     #[cfg(feature = "testing")]
     pub quad_cover: bool,
+    /// kui-render's own tests only (`series-cover`): the series pipelines
+    /// add the same 0.25 of red at each pixel they run a fragment for, in
+    /// place of the ink, so a frame counts the pixels a series' strip
+    /// reaches (how tightly it hugs the ink).
+    #[cfg(feature = "series-cover")]
+    pub series_cover: bool,
 }
 
 impl Default for DeviceOptions {
@@ -183,6 +189,8 @@ impl Default for DeviceOptions {
             rgba_budget_bytes: None,
             #[cfg(feature = "testing")]
             quad_cover: false,
+            #[cfg(feature = "series-cover")]
+            series_cover: false,
         }
     }
 }
@@ -523,8 +531,10 @@ impl DeviceShared {
         let max_texture_dimension_2d = device.limits().max_texture_dimension_2d.max(1);
         // Every render pipeline is made here, at device setup (the crate
         // docs' rule): wgpu-hal 31 compiles each Metal one twice.
-        #[cfg(feature = "testing")]
+        #[cfg(all(feature = "testing", not(feature = "series-cover")))]
         let kinds = Kinds::new(&device, options.quad_cover);
+        #[cfg(feature = "series-cover")]
+        let kinds = Kinds::new(&device, options.quad_cover, options.series_cover);
         #[cfg(not(feature = "testing"))]
         let kinds = Kinds::new(&device, false);
         let composite = composite::Pipelines::new(&device);

@@ -26,6 +26,12 @@ testing = []
 # still finished work (the device keeps its newest submissions under the
 # maintain lock), and a readback past a second logs a line to stderr (F-503).
 readback-diagnostics = []
+# The series pipelines count fragments in place of drawing
+# (`DeviceOptions::series_cover`), so a test reads which pixels a series'
+# strip reaches. Turned on only by kui-render's dev-dependency on itself,
+# like `readback-diagnostics`: no other build (the timing check's, the
+# reference app's, a product's) carries its code or its shader.
+series-cover = ["testing"]
 
 [dependencies]
 bytemuck.workspace = true
@@ -37,7 +43,7 @@ wgpu.workspace = true
 [dev-dependencies]
 image.workspace = true
 # The integration tests use the test-only entry points.
-kui-render = { path = ".", features = ["testing", "readback-diagnostics"] }
+kui-render = { path = ".", features = ["testing", "readback-diagnostics", "series-cover"] }
 # The pixel oracle the kinds are judged against.
 kui-oracle.workspace = true
 # The busy-pass tests take turns with other processes' GPU tests (one GPU

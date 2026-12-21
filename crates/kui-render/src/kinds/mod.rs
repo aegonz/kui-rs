@@ -585,26 +585,52 @@ const SERIES_ENTRY_POINTS: [[&str; 3]; SERIES_PIPES] = [
     ["vs_direct_area", "vs_ordered_area", "fs_series_area"],
 ];
 
+/// A fragment that adds a fixed 0.25 of red with no coverage (so the
+/// premultiplied blend adds it), whatever the series: with it a frame counts
+/// the fragments each pixel ran, the pixels a strip reaches. kui-render's
+/// own tests only ([`series_pipelines`]' `cover`).
+#[cfg(feature = "series-cover")]
+const SERIES_COVER_WGSL: &str = "
+@fragment
+fn fs_series_cover(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4(0.25, 0.0, 0.0, 0.0);
+}
+";
+
 /// The series pipelines from one module, by index ([`PIPE_GENERAL`],
 /// [`PIPE_LINE`], [`PIPE_AREA`]), each with the override value it was made
-/// with. All are slim: the full one comes with gradients.
+/// with. All are slim: the full one comes with gradients. With `cover`
+/// (`series-cover`) they count fragments ([`SERIES_COVER_WGSL`]); the vertex
+/// shaders are the same.
 fn series_pipelines(
     device: &wgpu::Device,
     over: (&wgpu::PipelineLayout, Option<&wgpu::PipelineLayout>),
+    #[cfg(feature = "series-cover")] cover: bool,
 ) -> ([KindPipelines; SERIES_PIPES], [f64; SERIES_PIPES]) {
+    #[cfg(feature = "series-cover")]
+    let module = if cover {
+        module(
+            device,
+            "kui series",
+            &format!("{SERIES_WGSL}{SERIES_COVER_WGSL}"),
+        )
+    } else {
+        module(device, "kui series", SERIES_WGSL)
+    };
+    #[cfg(not(feature = "series-cover"))]
     let module = module(device, "kui series", SERIES_WGSL);
     let mut values = [0.0; SERIES_PIPES];
     let pipelines = std::array::from_fn(|pipe| {
         let constants = [(PIPELINE_OVERRIDE, pipe as f64)];
         values[pipe] = constants[0].1;
-        pipelines_with(
-            device,
-            &module,
-            over,
-            "kui series",
-            SERIES_ENTRY_POINTS[pipe],
-            &constants,
-        )
+        let entries = SERIES_ENTRY_POINTS[pipe];
+        #[cfg(feature = "series-cover")]
+        let entries = if cover {
+            [entries[0], entries[1], "fs_series_cover"]
+        } else {
+            entries
+        };
+        pipelines_with(device, &module, over, "kui series", entries, &constants)
     });
     (pipelines, values)
 }
@@ -733,8 +759,14 @@ pub(crate) struct Kinds {
 
 impl Kinds {
     /// The pipelines on `device`; with `quad_cover` (tests only) the full
-    /// quad pipelines count fragments ([`quad::pipelines`]).
-    pub(crate) fn new(device: &wgpu::Device, quad_cover: bool) -> Self {
+    /// quad pipelines count fragments ([`quad::pipelines`]), with
+    /// `series_cover` (`series-cover`) the series pipelines
+    /// ([`series_pipelines`]).
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        quad_cover: bool,
+        #[cfg(feature = "series-cover")] series_cover: bool,
+    ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kui window"),
             entries: &ENTRIES,
@@ -772,7 +804,11 @@ impl Kinds {
         let [quad_slim, quad] = quad::pipelines(device, over(KindId::Quad), quad_cover);
         let line = line::pipelines(device, over(KindId::Line));
         let [glyph, glyph_color] = glyph::pipelines(device, over(KindId::Glyph));
+        #[cfg(not(feature = "series-cover"))]
         let (series, _series_constants) = series_pipelines(device, over(KindId::SeriesDraw));
+        #[cfg(feature = "series-cover")]
+        let (series, _series_constants) =
+            series_pipelines(device, over(KindId::SeriesDraw), series_cover);
         let fill = fill_pipeline(device, &main_only);
         Self {
             layout,
