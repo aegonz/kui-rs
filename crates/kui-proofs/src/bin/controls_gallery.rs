@@ -5,6 +5,11 @@
 //! The panels: the waits (spinner and busy bar), and the menu buttons (a
 //! menu with shortcuts and a heading, one whose rows can mostly not be
 //! picked, one with nothing to pick, and a 60-row one cut by the window).
+//! The checkboxes, a blocked one on and off among them. A bare text field,
+//! its text at its right edge, over an amount drawn as a label at the same
+//! edge. Keys that push toasts: a plain one, one with an action, and a
+//! keyed one that replaces itself; their text in the label's style or a
+//! large one.
 //!
 //! Its marks panels show the feel's glyph roles at 12 and 16 points,
 //! beside text of those sizes, to judge thin strokes at 1x and 2x.
@@ -61,7 +66,7 @@ use kui_app::{FrameProbe, SetupCx, run};
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
 use kui_core::inbox::{Inbox, Never};
-use kui_core::layout::{Cross, EdgeInsets, SizedBox};
+use kui_core::layout::{Align, Align2, Cross, EdgeInsets, SizedBox};
 use kui_core::phase::{Action, ActionCx, Lease, Marks, StateId, Untracked};
 use kui_core::remote::{Failure, Reach, Remote, Reply, ReqId};
 use kui_frame::timings::{FrameStage, FrameTimings};
@@ -73,8 +78,9 @@ use kui_types::icon::{IconSet, IconWeight};
 use kui_types::{Modifiers, NamedKey, Shortcut, ShortcutKey, Size};
 use kui_widgets::menu::{MenuButton, MenuItem, MenuItems, RowMask};
 use kui_widgets::{
-    BusyBar, Button, Checkbox, Component, Elevation, Glyph, Icon, IconSize, Label, Lay, Loading,
-    OnToggle, Request, RequestView, Spinner, Themes, Toggle, Token, Ui,
+    BusyBar, Button, Checkbox, Component, Elevation, FieldState, Glyph, Icon, IconSize, Label, Lay,
+    Loading, OnToggle, Request, RequestView, Spinner, TextField, Themes, Toast, ToastHost, Toasts,
+    Toggle, Token, Tone, Ui,
 };
 use showcase::Catalog;
 
@@ -82,6 +88,10 @@ use showcase::Catalog;
 const LABEL: StyleId = StyleId::at(0);
 /// 11 pt, one line.
 const CAPTION: StyleId = StyleId::at(1);
+/// 13 pt, one line, never cut: a text field's.
+const FIELD: StyleId = StyleId::at(2);
+/// 22 pt, one line: the toasts' large text.
+const LARGE: StyleId = StyleId::at(3);
 /// What `--only` leaves out of its numbers.
 const WARM_UP: Duration = Duration::from_secs(1);
 const USAGE: &str = "usage: controls_gallery [--only spinner|stepped|bar|off] \
@@ -142,7 +152,52 @@ kui_core::state! {
         /// The checkboxes' values.
         sounds: Local<bool>,
         updates: Local<bool>,
+        /// The bare field's text.
+        amount: FieldState,
+        /// The toasts the toast keys push, their actions run, the keyed
+        /// one's count (1 to 3), and whether their text is large.
+        toasts: Local<Toasts<u32>>,
+        acted: Local<u32>,
+        copied: Local<u32>,
+        large: Local<bool>,
     }
+}
+
+/// What a toast key pushes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Push {
+    Plain,
+    Action,
+    Keyed,
+}
+
+/// The keyed toast's texts, in turn.
+const COPIED: [&str; 3] = ["1 of 3 copied", "2 of 3 copied", "3 of 3 copied"];
+
+fn push(cx: &mut ActionCx<'_>, st: StateId<Controls>, kind: Push, (): ()) {
+    let _ = cx.update(st, |page, marks| {
+        let toast = match kind {
+            Push::Plain => Toast::new("Saved").tone(Tone::Positive),
+            Push::Action => Toast::new("3 rows moved").action("Undo", 1),
+            Push::Keyed => {
+                let n = *page.copied.current() % 3 + 1;
+                page.copied.set(marks, n);
+                Toast::new(COPIED[n as usize - 1]).key(1)
+            }
+        };
+        page.toasts.edit(marks, |toasts| {
+            toasts.push(toast);
+        });
+    });
+}
+
+/// A toast's action: counted.
+fn acted(cx: &mut ActionCx<'_>, st: StateId<Controls>, (): (), _: u32) {
+    let _ = cx.update(st, |page, marks| page.acted.edit(marks, |n| *n += 1));
+}
+
+fn grow(page: &mut Controls, marks: &mut Marks) {
+    page.large.edit(marks, |on| *on = !*on);
 }
 
 fn picked(cx: &mut ActionCx<'_>, st: StateId<Controls>, (): (), value: u32) {
@@ -586,15 +641,15 @@ impl Gallery {
 }
 
 impl Gallery {
-    /// Checkboxes: bound to the page's cells, mixed, disabled, and one with
-    /// no label.
+    /// Checkboxes: bound to the page's cells, mixed, disabled, blocked on
+    /// and off, and one with no label.
     fn checks(&self, ui: &mut Ui<'_>) {
         let st = self.st;
         let (sounds, updates) = (Controls::sounds(st), Controls::updates(st));
         panel(
             ui,
             5,
-            "Checkbox: off and on, mixed, disabled, no label",
+            "Checkbox: off and on, mixed, disabled, blocked, no label",
             |ui| {
                 ui.add(Checkbox::bind(sounds).label("Play sounds", LABEL));
                 ui.add(Checkbox::bind(updates).label("Check for updates", LABEL));
@@ -604,9 +659,57 @@ impl Gallery {
                         .label("Disabled", LABEL)
                         .enabled(false),
                 );
+                ui.add(Checkbox::bind(sounds).label("Blocked", LABEL).blocked(true));
+                ui.add(
+                    Checkbox::bind(updates)
+                        .label("Blocked", LABEL)
+                        .blocked(true),
+                );
                 ui.add(Checkbox::bind(updates));
             },
         );
+    }
+
+    /// A bare field, its text at its right edge, over the same amount drawn
+    /// as a label at the same edge: their last digits should stand on the
+    /// same device pixel, at 1x and 2x. So the field has no insets across:
+    /// the label has none.
+    fn field(&self, ui: &mut Ui<'_>) {
+        let amount = Controls::amount(self.st);
+        panel(ui, 9, "Bare field, right-aligned, over a label", |ui| {
+            ui.sized(SizedBox::width(140.0)).show(|ui| {
+                ui.column().cross(Cross::Stretch).show(|ui| {
+                    let bare = EdgeInsets::symmetric(0.0, 6.0);
+                    ui.add(TextField::of(amount, FIELD).bare(bare).align(Align::Max));
+                    ui.add(Label::text("1250.00", FIELD).align(Align2::RIGHT_CENTER));
+                });
+            });
+        });
+    }
+
+    /// Keys that push toasts, and the large text's switch.
+    fn toasts(&self, ui: &mut Ui<'_>) {
+        let st = self.st;
+        let page = ui.state(st);
+        let (large, acted) = (*ui.read(&page.large), *ui.read(&page.acted));
+        panel(ui, 10, "Toasts: plain, with an action, keyed", |ui| {
+            let key = |kind| Action::new(st, kind, push);
+            ui.add(Button::labeled("Plain", LABEL, key(Push::Plain)));
+            ui.add(Button::labeled("With an action", LABEL, key(Push::Action)));
+            ui.add(Button::labeled("Keyed", LABEL, key(Push::Keyed)));
+            ui.add(Toggle::labeled(
+                large,
+                "Large text",
+                LABEL,
+                Action::on(st, grow),
+            ));
+            let shown = match acted {
+                0 => "Undone: not yet",
+                1 => "Undone: once",
+                _ => "Undone: more than once",
+            };
+            ui.add(Label::text(shown, CAPTION).ink(Token::Muted));
+        });
     }
 
     /// A request a scripted server answers, and its keys; on its tour,
@@ -641,6 +744,28 @@ impl Gallery {
     }
 }
 
+impl Gallery {
+    /// Every panel, in two columns, so the window holds them all at once.
+    fn panels(&self, ui: &mut Ui<'_>, story: StateId<Story>) {
+        ui.column().gap(12.0).show(|ui| {
+            self.keys(ui);
+            ui.row().gap(12.0).show(|ui| {
+                ui.column().gap(12.0).show(|ui| {
+                    self.waits(ui);
+                    self.menus(ui);
+                    self.checks(ui);
+                });
+                ui.column().gap(12.0).show(|ui| {
+                    Self::marks(ui);
+                    Self::request(ui, story, false);
+                    self.field(ui);
+                    self.toasts(ui);
+                });
+            });
+        });
+    }
+}
+
 impl Component for Gallery {
     fn view(&self, ui: &mut Ui<'_>) {
         ui.padding(EdgeInsets::all(20.0)).show(|ui| {
@@ -656,19 +781,16 @@ impl Component for Gallery {
                     ui.add(BusyBar::new());
                 }
                 Shows::Tour(story) => Self::request(ui, story, true),
+                // A stack, so the toasts' host, which has no size, takes no
+                // gap of the column's.
                 Shows::All(story) => {
-                    self.keys(ui);
-                    // Two columns, so the window holds every panel at once.
-                    ui.row().gap(12.0).show(|ui| {
-                        ui.column().gap(12.0).show(|ui| {
-                            self.waits(ui);
-                            self.menus(ui);
-                            self.checks(ui);
-                        });
-                        ui.column().gap(12.0).show(|ui| {
-                            Self::marks(ui);
-                            Self::request(ui, story, false);
-                        });
+                    ui.stack().show(|ui| {
+                        self.panels(ui, story);
+                        let st = self.st;
+                        let large = *ui.read(&ui.state(st).large);
+                        let style = if large { LARGE } else { LABEL };
+                        let on_action = Action::new(st, (), acted);
+                        ui.add(ToastHost::new(Controls::toasts(st), on_action, style));
                     });
                 }
             });
@@ -783,10 +905,11 @@ fn main() -> ExitCode {
     options.size = match (args.only, args.tour) {
         (Some(_), _) => Size::new(360.0, 120.0),
         (None, true) => Size::new(480.0, 260.0),
-        // About 1,140 by 660 points by the panels' own numbers (the menu
-        // buttons' row the widest, the left column the tallest), with room
-        // for text that measures larger.
-        (None, false) => Size::new(1200.0, 720.0),
+        // About 1,140 by 660 points by the panels' own numbers before the
+        // field and toast panels (the menu buttons' row the widest, the
+        // left column the tallest), with room for those two and for text
+        // that measures larger.
+        (None, false) => Size::new(1200.0, 800.0),
     };
     // The scripted server's runtime: one worker, with a clock. None with
     // `--only`: the window at rest stays at rest, with no thread beside it.
@@ -814,6 +937,11 @@ fn main() -> ExitCode {
             picked: c.local(0),
             sounds: c.local(true),
             updates: c.local(false),
+            amount: FieldState::with_text(c, "1250.00"),
+            toasts: c.local(Toasts::new()),
+            acted: c.local(0),
+            copied: c.local(0),
+            large: c.local(false),
         });
         let shows = match (args.only, &handle) {
             (Some(only), _) => Shows::Only(only),

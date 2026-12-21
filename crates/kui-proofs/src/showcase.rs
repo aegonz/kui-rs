@@ -30,7 +30,7 @@ use kui_app::{SetupCx, SystemColorScheme, WindowOptions};
 use kui_core::anim::Curve;
 use kui_core::layout::{EdgeInsets, SizedBox};
 use kui_core::phase::{Config, Lease};
-use kui_text::{FontLibrary, StyleId, TextStyle};
+use kui_text::{FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_theme_rubber::{RUBBER, THEME};
 use kui_theme_trough::{CERAMIC_FIELD, CLOUD, CYAN, GLACIER, MACHINED_DARK, PLUM, TROUGH};
 use kui_types::Size;
@@ -50,11 +50,18 @@ const LABEL: StyleId = StyleId::at(0);
 /// A row's caption: 11 pt, one line.
 const CAPTION: StyleId = StyleId::at(1);
 
-/// The window's text styles, in the order of [`LABEL`] and [`CAPTION`].
-fn styles() -> [TextStyle; 2] {
+/// The window's text styles, in the order of [`LABEL`] and [`CAPTION`],
+/// then two the controls gallery takes: a text field's (13 pt, one line,
+/// never cut) and a large one (22 pt, one line).
+fn styles() -> [TextStyle; 4] {
     [
         TextStyle::default().font_size(13.0).max_lines(1),
         TextStyle::default().font_size(11.0).max_lines(1),
+        TextStyle::default()
+            .font_size(13.0)
+            .max_lines(1)
+            .overflow(TextOverflow::Visible),
+        TextStyle::default().font_size(22.0).max_lines(1),
     ]
 }
 
