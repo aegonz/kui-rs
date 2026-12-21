@@ -255,11 +255,12 @@ struct Entry {
     /// as its last Paint drew it (0 before one): the line's width plus 4
     /// pixels, over the window's scale.
     reach: f32,
-    /// Its plot's x scale changed since its points were last checked
-    /// against it: [`RangeTable::flush`] checks them, after every Props of
-    /// the frame, unless a write ([`RangeTable::set_points`]) checked the
-    /// new points first.
-    recheck: bool,
+    /// Its plot's x scale changed this frame and its points were not
+    /// checked against the new scale since: [`RangeTable::flush`] checks
+    /// them, after every Props of the frame, unless a write
+    /// ([`RangeTable::set_points`]) or a Paint ([`RangeTable::paint_id`])
+    /// checked them first.
+    rescaled: bool,
 }
 
 /// A node's first range and first plot, or [`NONE`].
@@ -351,9 +352,11 @@ pub(crate) struct RangeTable {
     /// each push, worked out again after the frees. Every frame hook tests
     /// this one flag, so a window with no chart pays one load and branch.
     occupied: bool,
-    /// Whether a range may be flagged [`Entry::recheck`]: set when a
-    /// plot's x scale changes, cleared by the flush that checks them.
-    recheck: bool,
+    /// The slots of the ranges flagged [`Entry::rescaled`] this frame (a
+    /// slot may be listed twice, or no longer flagged: the flag decides),
+    /// emptied by the flush that checks them. Its room is kept, so a frame
+    /// that changes a plot's x scale pays no allocation past the first.
+    rescaled: Vec<u32>,
     stats: RangeStats,
 }
 
@@ -384,8 +387,18 @@ impl RangeTable {
     /// build panics. Within a pixel of where the columns fall, it may
     /// count a series whose columns all just fit; a series thinned to 4
     /// points a pixel is far from it.
+    /// `rescaled`: the check runs at the frame's flush, as the plot's x
+    /// scale changed and the points were not sent again; the panic says so.
     #[track_caller]
-    fn check_dense(&mut self, owner: NodeId, slot: u8, span: f32, kx: f32, reach: f32) {
+    fn check_dense(
+        &mut self,
+        owner: NodeId,
+        slot: u8,
+        span: f32,
+        kx: f32,
+        reach: f32,
+        rescaled: bool,
+    ) {
         let extent = span * kx;
         if kx > 0.0 && reach > 0.0 && extent < reach {
             self.stats.dense += 1;
@@ -394,10 +407,16 @@ impl RangeTable {
                 reason = "it panics only in a debug build; a release build counts"
             )]
             if cfg!(debug_assertions) {
+                let cause = if rescaled {
+                    " (its plot's x scale changed this frame, and its Props sent no new points \
+                     for it)"
+                } else {
+                    ""
+                };
                 panic!(
-                    "{owner:?}'s series range {slot} is too dense for its pixel columns: {} of \
-                     its points in a row lie within {extent:.3} of the node's units, under the \
-                     {reach:.3} one column reaches, so a column may stop reading before the \
+                    "{owner:?}'s series range {slot} is too dense for its pixel columns{cause}: \
+                     {} of its points in a row lie within {extent:.3} of the node's units, under \
+                     the {reach:.3} one column reaches, so a column may stop reading before the \
                      segments it needs; thin the points (to 4 a pixel, say)",
                     SeriesDrawRec::COLUMN_SEGMENTS
                 );
@@ -574,9 +593,9 @@ impl RangeTable {
             let mut at = self.heads(owner).entries;
             while at != NONE {
                 let entry = self.entries.get_mut(at);
-                if entry.plot == row {
-                    entry.recheck = true;
-                    self.recheck = true;
+                if entry.plot == row && !entry.rescaled {
+                    entry.rescaled = true;
+                    self.rescaled.push(at);
                 }
                 at = entry.next;
             }
@@ -667,7 +686,7 @@ impl RangeTable {
                     checksum: 0,
                     span: f32::INFINITY,
                     reach: 0.0,
-                    recheck: false,
+                    rescaled: false,
                 });
                 self.heads_mut(owner).entries = at;
                 self.occupied = true;
@@ -692,13 +711,13 @@ impl RangeTable {
         entry.span = narrowest(points.points);
         // Checked below against the plot's scale now: a flag from this
         // run's `set_plot` is answered.
-        entry.recheck = false;
+        entry.rescaled = false;
         let (span, reach) = (entry.span, entry.reach);
         #[cfg(debug_assertions)]
         {
             entry.checksum = checksum(points.points);
         }
-        self.check_dense(owner, slot, span, kx, reach);
+        self.check_dense(owner, slot, span, kx, reach, false);
         self.stats.writes += 1;
         self.stats.point_bytes += size_of_val(points.points) as u64;
         Ok(true)
@@ -759,10 +778,15 @@ impl RangeTable {
                 return None;
             }
             entry.reach = reach;
+            if counted && entry.plot == plot {
+                // A Paint after this frame's Props (a repaint Props asked
+                // for) checks the points and scale the flush would.
+                entry.rescaled = false;
+            }
             let (id, span) = (entry.id, entry.span);
             if counted && span.is_finite() {
                 let kx = self.find_plot(plot).map_or(0.0, |at| self.plots.get(at).kx);
-                self.check_dense(owner, slot, span, kx, reach);
+                self.check_dense(owner, slot, span, kx, reach, false);
             }
             return Some(id);
         }
@@ -780,7 +804,7 @@ impl RangeTable {
             checksum: 0,
             span: f32::INFINITY,
             reach,
-            recheck: false,
+            rescaled: false,
         });
         self.heads_mut(owner).entries = at;
         self.occupied = true;
@@ -825,30 +849,35 @@ impl RangeTable {
         }
     }
 
-    /// Check the ranges whose plot's x scale changed this frame
-    /// ([`Entry::recheck`]) and that no write checked since: their points
-    /// as they are now, after every Props of the frame, against the
-    /// plot's scale now. A walk over the ranges, only in a frame that
-    /// changed a plot's x scale.
+    /// Check the ranges listed in [`Self::rescaled`] and still flagged:
+    /// their plot's x scale changed this frame and no write or Paint
+    /// checked them since. Their points as they are now, after every Props
+    /// of the frame, against the plot's scale now. Only the listed slots
+    /// are visited, and only in a frame that changed a plot's x scale.
+    #[cold]
     #[inline(never)]
-    fn recheck_dense(&mut self) {
-        self.recheck = false;
-        for at in 0..self.entries.items.len() {
-            let Some(entry) = self.entries.items[at].as_mut() else {
+    fn check_rescaled(&mut self) {
+        let mut listed = std::mem::take(&mut self.rescaled);
+        for &at in &listed {
+            // A slot freed by an unmount since, or flagged and answered: no
+            // check. A slot taken again by a new range is not flagged.
+            let Some(entry) = self.entries.items[at as usize].as_mut() else {
                 continue;
             };
-            if !entry.recheck {
+            if !entry.rescaled {
                 continue;
             }
-            entry.recheck = false;
+            entry.rescaled = false;
             let entry = *entry;
             let kx = self
                 .find_plot(entry.plot)
                 .map(|at| self.plots.get(at))
                 .filter(|plot| plot.owner == entry.owner)
                 .map_or(0.0, |plot| plot.kx);
-            self.check_dense(entry.owner, entry.slot, entry.span, kx, entry.reach);
+            self.check_dense(entry.owner, entry.slot, entry.span, kx, entry.reach, true);
         }
+        listed.clear();
+        self.rescaled = listed;
     }
 
     /// The ranges and plots of the nodes in `gone`, just unmounted: their
@@ -868,10 +897,14 @@ impl RangeTable {
     /// anything, it also takes the delta's range room
     /// ([`FrameDelta::take_range_room`]: one compare once taken), so a
     /// delta of a frame that writes no range can still fold a later one's.
+    /// It first checks the density of the ranges whose plot's x scale
+    /// changed this frame and that no write or Paint checked
+    /// ([`Self::check_rescaled`]): a debug build panics on one too dense.
+    /// So it is called after the frame's last Props.
     pub(crate) fn flush(&mut self, delta: &mut FrameDelta, full: bool) -> bool {
         self.stats.flushes += 1;
-        if self.recheck {
-            self.recheck_dense();
+        if !self.rescaled.is_empty() {
+            self.check_rescaled();
         }
         delta.take_range_room();
         if full {

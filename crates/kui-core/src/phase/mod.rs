@@ -3682,6 +3682,13 @@ impl Phases {
     /// frame, so it cannot wedge either. No Paint wake fires, and
     /// Paint's sample time is the last sampled frame's (the window's base
     /// before any).
+    ///
+    /// # Panics
+    ///
+    /// Besides what the bodies it runs panic on: in a debug build, after
+    /// the frame's Props, when a plot's x scale changed and one of its
+    /// series, with the points it holds then, is too dense for its pixel
+    /// columns ([`PropsCx::set_plot`]).
     pub fn frame(&mut self, full: bool, delta: &mut FrameDelta) -> Frame {
         debug_assert!(delta.is_empty(), "frame: the delta must come in empty");
         // The last frame's hit upkeep, if its present never came: its lists
@@ -3772,7 +3779,10 @@ impl Phases {
         );
         #[cfg(debug_assertions)]
         self.tree.wakes.debug_assert_blocks();
-        // Series ranges freed by unmounts go out with this frame.
+        // Series ranges freed by unmounts go out with this frame. After
+        // the frame's last Props: the flush also checks the series whose
+        // plot's x scale changed this frame against the points they hold
+        // now (a debug build panics on one too dense).
         let freed = !self.tree.anim.ranges.is_empty() && self.tree.anim.ranges.flush(delta, full);
         let Tree {
             table,

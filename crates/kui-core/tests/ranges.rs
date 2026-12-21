@@ -1299,6 +1299,12 @@ mod dense {
             width: Local<u8>,
             /// Not 0: an area with no line instead of the line.
             area: Local<u8>,
+            /// Not 0: a second line (range 1) under the same plot, its
+            /// points the first's as they were drawn at first, never sent
+            /// again with another revision.
+            second: Local<u8>,
+            /// Not 0: Props asks for a Paint after it, in the same frame.
+            repaint: Local<u8>,
         }
     }
 
@@ -1310,6 +1316,8 @@ mod dense {
         rows_set: bool,
         shown: Option<(u16, Revision)>,
         points: Vec<[f32; 2]>,
+        /// The second line's points and their one revision.
+        kept: Option<(Vec<[f32; 2]>, Revision)>,
     }
 
     impl Body for Dense {
@@ -1329,6 +1337,9 @@ mod dense {
             } else {
                 let width = f32::from(*rd.local(&state.width)) / 10.0;
                 cx.series_line(plot, 0, Stroke::new(width), Paint::slot(1));
+                if *rd.local(&state.second) != 0 {
+                    cx.series_line(plot, 1, Stroke::new(width), Paint::slot(3));
+                }
             }
         }
 
@@ -1336,6 +1347,9 @@ mod dense {
             let state = rd.state(self.st);
             let span = *rd.local(&state.span);
             let extent = f64::from(*rd.local(&state.extent));
+            if *rd.local(&state.repaint) != 0 {
+                cx.request_paint();
+            }
             cx.set_plot(
                 0,
                 &PlotMap {
@@ -1364,12 +1378,35 @@ mod dense {
                     revision,
                 },
             );
+            if *rd.local(&state.second) != 0 {
+                let (points, revision) = self
+                    .kept
+                    .get_or_insert_with(|| (self.points.clone(), Revision::next()));
+                cx.set_points(
+                    0,
+                    1,
+                    &Points {
+                        points,
+                        base: [0.0, 0.0],
+                        revision: *revision,
+                    },
+                );
+            }
         }
     }
 
     /// A drawn chart: 4,096 points in a row span `span` / 1,000, and an
     /// area with no line when `area`.
     fn drawn(span: u16, area: bool) -> (Phases, StateId<DenseState>, FrameDelta) {
+        drawn_with(span, area, false)
+    }
+
+    /// [`drawn`], with a second line under the same plot when `second`.
+    fn drawn_with(
+        span: u16,
+        area: bool,
+        second: bool,
+    ) -> (Phases, StateId<DenseState>, FrameDelta) {
         let mut phases = Phases::new(Config::default(), || {}, ());
         phases.set_viewport(400, 200, 1.0);
         let mut lease = phases.lease();
@@ -1378,6 +1415,8 @@ mod dense {
             extent: cx.local(200),
             width: cx.local(20),
             area: cx.local(u8::from(area)),
+            second: cx.local(u8::from(second)),
+            repaint: cx.local(0),
         });
         let root = lease.root();
         lease
@@ -1393,6 +1432,7 @@ mod dense {
                     rows_set: false,
                     shown: None,
                     points: Vec::new(),
+                    kept: None,
                 },
             )
             .expect("mounted");
@@ -1401,7 +1441,11 @@ mod dense {
             ..CAP
         });
         frame(&mut phases, true, &mut delta);
-        assert_eq!(delta.ranges().len(), 1, "the points went up");
+        assert_eq!(
+            delta.ranges().len(),
+            1 + usize::from(second),
+            "the points went up"
+        );
         assert_eq!(phases.range_stats().dense, 0, "not dense at first");
         (phases, st, delta)
     }
@@ -1444,17 +1488,25 @@ mod dense {
     }
 
     /// The same points under a map that shows 210 x over the 200 px: the
-    /// 6.2 x are 5.9 px, and the plot's new map stops them.
+    /// 6.2 x are 5.9 px, and the plot's new map stops them, once the
+    /// frame's Props are done. In a release build one finding is counted
+    /// once, and frames that change nothing check nothing again.
     #[test]
     #[cfg_attr(
         debug_assertions,
-        should_panic(expected = "too dense for its pixel columns")
+        should_panic(
+            expected = "too dense for its pixel columns (its plot's x scale changed this frame"
+        )
     )]
     fn a_map_that_shows_more_x() {
         let (mut phases, st, mut delta) = drawn(6200, false);
         phases.lease().update(st, |s, m| s.extent.set(m, 210));
         frame(&mut phases, false, &mut delta);
         counted(&phases, &delta, false);
+        assert_eq!(phases.range_stats().dense, 1, "one finding, one count");
+        frame(&mut phases, false, &mut delta);
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 1, "not checked again");
     }
 
     /// A map that shows 10 times more x, and the points thinned again for
@@ -1497,6 +1549,74 @@ mod dense {
         frame(&mut phases, false, &mut delta);
         counted(&phases, &delta, true);
         assert_eq!(phases.range_stats().dense, 1, "one finding, one count");
+    }
+
+    /// Two lines under one plot, and a map that shows 10 times more x:
+    /// the first is thinned for it in the same run (6.2 px), the second
+    /// keeps its points (0.62 px). The write of the first answers its own
+    /// check only: the second is stopped once the frame's Props are done,
+    /// and counted once in a release build.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "series range 1 is too dense for its pixel columns")
+    )]
+    fn a_new_map_with_one_of_two_series_thinned_for_it() {
+        let (mut phases, st, mut delta) = drawn_with(6200, false, true);
+        phases.lease().update(st, |s, m| {
+            s.extent.set(m, 2000);
+            s.span.set(m, 62_000);
+        });
+        frame(&mut phases, false, &mut delta);
+        assert!(phases.range_stats().dense > 0, "counted as too dense");
+        let counts: Vec<_> = delta.ranges().iter().map(|w| w.count).collect();
+        assert_eq!(
+            counts,
+            vec![POINTS as u32],
+            "the first line's points went up"
+        );
+        assert_eq!(phases.range_stats().dense, 1, "the second line, once");
+    }
+
+    /// The same points under a map that shows 210 x, and a Paint that
+    /// Props asks for after it in the same frame: that Paint checks the
+    /// points against the new map, so the frame's flush does not check
+    /// them again, and a release build counts the finding once.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "too dense for its pixel columns")
+    )]
+    fn a_new_map_and_a_paint_after_props() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| {
+            s.extent.set(m, 210);
+            s.repaint.set(m, 1);
+        });
+        frame(&mut phases, false, &mut delta);
+        counted(&phases, &delta, false);
+        assert_eq!(phases.range_stats().dense, 1, "one finding, one count");
+    }
+
+    /// A plot that showed no x shows 200 again, over points 4,096 of
+    /// which in a row span 1 x (1 px): stopped once the frame's Props are
+    /// done, though the points were sent while the plot showed nothing.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "too dense for its pixel columns")
+    )]
+    fn a_plot_that_shows_x_again_over_dense_points() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| {
+            s.extent.set(m, 0);
+            s.span.set(m, 1000);
+        });
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 0, "an empty plot stops nothing");
+        phases.lease().update(st, |s, m| s.extent.set(m, 200));
+        frame(&mut phases, false, &mut delta);
+        counted(&phases, &delta, false);
     }
 
     /// The same points under a 2.4 px line, whose columns reach 6.4 px:

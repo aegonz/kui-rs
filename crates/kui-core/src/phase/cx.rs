@@ -2496,8 +2496,9 @@ impl PaintCx<'_> {
     /// range `slot` was made under another plot row the node still has (by
     /// Props or by an earlier Paint): one range draws under one plot row. A
     /// release build draws nothing and counts it ([`RangeStats::misuse`]).
-    /// Also in a debug build, here or in Props when the points or the
-    /// plot's x scale change, when the points are too dense for the plot's
+    /// Also in a debug build, here, in Props when the points change, or
+    /// after the frame's Props when the plot's x scale changed
+    /// ([`PropsCx::set_plot`]), when the points are too dense for the plot's
     /// pixel columns: when [`kui_records::SeriesDrawRec::COLUMN_SEGMENTS`]
     /// points in a row lie within one column's reach (the line's width plus
     /// 4 pixels), a column may stop reading before the segments it needs.
