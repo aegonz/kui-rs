@@ -24,15 +24,16 @@
 //! holds it apart (one move, on the landing frame, which measures again)
 //! and a body that holds it to the shaper.
 //!
-//! **Right-to-left affixes.** A figure whose prefix or suffix holds
+//! **Right-to-left figures.** A figure whose affix apart holds
 //! right-to-left text ([`Figure::has_rtl_affix`]: ar_EG's sign `ALM -`, its
 //! percent sign, the RLM before its money, an Arabic currency or day
-//! period) is not three parts from the left: the bidi algorithm orders it
-//! (UAX #9), so ar_EG's minus lands right of the digits and its percent
-//! sign, currency and day period left of them. The shaper draws such a
-//! figure whole, as one text, as [`PaintCx::text`] would draw it written
-//! out, and its decimal mark is where that text's caret stops put it. It
-//! takes no table, so a landing moves nothing either.
+//! period), or whose digits are right-to-left (N'Ko's), is not three parts
+//! from the left: the bidi algorithm orders it (UAX #9), so ar_EG's minus
+//! lands right of the digits and its percent sign, currency and day period
+//! left of them. The shaper draws such a figure whole, as one text, as
+//! [`PaintCx::text`] would draw it written out, and its decimal mark is
+//! where that text's caret stops put it. It takes no table, so a landing
+//! moves nothing either.
 
 use kui_locale::{Figure, codes};
 use kui_records::{AA_PAD_PX, GlyphRec, Paint, RowIndex, Run, SNAP_PAD_PX, SlotRef, flags};
@@ -92,7 +93,8 @@ const FIGURE_CUTS: usize = MAX_NUM_BYTES + 2 * AFFIX_EACH;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FigureSize {
     /// Its width: the prefix's, the body's and the suffix's, whole device
-    /// pixels each, over the scale.
+    /// pixels each, over the scale; for a figure shaped whole (the bidi
+    /// algorithm orders it: [`MeasureCx::figure_size`]), its text's.
     pub width: f32,
     /// Its height: its numeric style's line.
     pub height: f32,
@@ -515,9 +517,7 @@ fn route(
     let joins = figure.joins();
     let (text_style, table) = match text::resolve_numeric(&wt.engine, style) {
         NumericStyle::Unknown => return Route::Unknown,
-        // An affix joins only when it is written in marks, which are never
-        // right-to-left: a figure whose affixes all join skips the scan.
-        _ if joins != [true; 2] && figure.has_rtl_affix() => return route_whole(parts),
+        _ if draws_whole(figure, joins) => return route_whole(parts),
         NumericStyle::Ineligible => {
             parts.join(figure, joins);
             return Route::Shaped;
@@ -542,7 +542,22 @@ fn route(
     route_refused(wt, node, ask, figure, style, scale, parts, placed)
 }
 
-/// [`route`] for a figure whose affix holds right-to-left text: the
+/// Whether `figure` is shaped whole ([`Route::Whole`]): an affix drawn
+/// apart holds right-to-left text ([`Figure::has_rtl_affix`]), or its
+/// digits are right-to-left (N'Ko's, [`DigitSystem::is_rtl`]), so the bidi
+/// algorithm orders its parts. An affix joins only when it is written in
+/// marks, which are never right-to-left, and a body is shaped with the
+/// affixes it joins: a figure whose affixes both join pays one compare. One
+/// with an affix apart (a currency, a day period) tests its digits and
+/// scans that affix's bytes ([`kui_locale::AFFIX_MAX`] at most).
+///
+/// [`DigitSystem::is_rtl`]: kui_locale::DigitSystem::is_rtl
+#[inline]
+fn draws_whole(figure: &Figure, joins: [bool; 2]) -> bool {
+    joins != [true; 2] && (figure.digits().is_rtl() || figure.has_rtl_affix())
+}
+
+/// [`route`] for a figure the bidi algorithm orders ([`draws_whole`]): the
 /// shaper draws it whole, both affixes with the body (so none is drawn
 /// apart: `parts.joins`), whatever the style's table holds, so it waits for
 /// nothing.
@@ -778,10 +793,16 @@ impl MeasureCx<'_> {
     /// table, or for digits that are not Latin, the body is shaped,
     /// unbounded, through the node's shape path: the same geometry, so
     /// the figure does not move when its table lands. A pending table or
-    /// mark makes the node measure again when it lands. A figure whose
-    /// affix holds right-to-left text ([`Figure::has_rtl_affix`]) is
-    /// shaped whole, as one text, in the order the bidi algorithm gives
-    /// its parts.
+    /// mark makes the node measure again when it lands.
+    ///
+    /// A figure the bidi algorithm orders, one whose affix apart holds
+    /// right-to-left text ([`Figure::has_rtl_affix`]: ar_EG's sign, percent
+    /// sign and money) or whose digits are right-to-left (N'Ko's), is not
+    /// three parts: it is shaped whole, as one text, through the node's
+    /// shape path, as [`PaintCx::text`] would draw it written out, its
+    /// width the text's and its decimal mark where the text's caret stops
+    /// put it. It takes no table, so it shapes once for each value it
+    /// shows, and waits for no landing.
     ///
     /// An unknown style, or a window with no text engine, measures
     /// [`FigureSize::NONE`] (counted as [`Self::numeric`]'s are); a debug
@@ -1005,9 +1026,10 @@ impl PaintCx<'_> {
     /// as [`MeasureCx::figure_size`] measures it: its prefix apart, its
     /// body and its suffix apart in one glyph run (on the colour pipeline
     /// when an affix comes from a colour face), with no shape once its
-    /// table and the affixes are warm; a figure whose affix holds
-    /// right-to-left text, shaped whole. A decorated style draws its lines
-    /// across the whole figure, the underline cut by each part's ink.
+    /// table and the affixes are warm; a figure the bidi algorithm orders
+    /// (an affix of right-to-left text, N'Ko digits), shaped whole as
+    /// [`Self::text`] draws it. A decorated style draws its lines across
+    /// the whole figure, the underline cut by each part's ink.
     ///
     /// # Panics
     ///
@@ -1191,7 +1213,11 @@ impl PaintCx<'_> {
         let (scale, base, row, recheck, node) =
             (self.scale, self.base, self.row, self.recheck, self.node);
         let mut out = [0; WRITTEN_MAX];
-        let (written, _) = written(route, figure, parts, &mut out);
+        let written = if matches!(route, Route::Whole) {
+            figure.write_utf8(&mut out)
+        } else {
+            parts.write(figure, &mut out).0
+        };
         let Some(wt) = self.text.as_deref_mut() else {
             return;
         };
@@ -1283,8 +1309,10 @@ impl Phases {
     /// joined affixes', [`Figure::joins`]) in `style`, before a figure
     /// draws them, so they are proved, after the style's own table, while
     /// the first frames lay out. A mark is proved once per face; asking
-    /// again costs a short scan. A style with no table, an unknown style
-    /// or a window with no text engine asks for nothing.
+    /// again costs a short scan. A style with no table, an unknown style,
+    /// a window with no text engine, or a figure the bidi algorithm orders
+    /// (shaped whole: an affix of right-to-left text, N'Ko digits) asks
+    /// for nothing.
     ///
     /// Meant for what installs or changes a window's locale, once for each
     /// numeric style in use, with that locale's sample figures; nothing
@@ -1295,8 +1323,13 @@ impl Phases {
         let Some(wt) = self.text.as_deref_mut() else {
             return;
         };
+        let joins = figure.joins();
+        // A figure shaped whole takes no table, so it has no mark to prove.
+        if draws_whole(figure, joins) {
+            return;
+        }
         let mut parts = Parts::new();
-        parts.join(figure, figure.joins());
+        parts.join(figure, joins);
         ask_marks(&mut wt.engine, style, parts.codes());
     }
 }

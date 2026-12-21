@@ -103,6 +103,11 @@ const ZEROS: [char; 26] = [
 /// grouping marks (U+066B, U+066C) when a figure is written out.
 const ARABIC_MARKS: u8 = 0x80;
 
+/// N'Ko's index in [`ZEROS`]: the one system whose digits are strong
+/// right-to-left ([`DigitSystem::is_rtl`]).
+const NKO: u8 = 3;
+const _: () = assert!(ZEROS[NKO as usize] == '\u{7c0}', "N'Ko's zero");
+
 /// The ten digits a locale writes, named by its zero, and whether it swaps
 /// in the Arabic marks (`٫` and `٬`, as ar_EG writes them).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -142,6 +147,16 @@ impl DigitSystem {
     #[must_use]
     pub const fn is_latin(self) -> bool {
         self.0 == 0
+    }
+
+    /// Whether the digits are themselves right-to-left (Bidi_Class R:
+    /// N'Ko's). A body of them, like an affix of right-to-left text
+    /// ([`Figure::has_rtl_affix`]), makes the bidi algorithm order the
+    /// figure's parts. The other systems' digits are EN or AN, which keep a
+    /// left-to-right figure left to right.
+    #[must_use]
+    pub const fn is_rtl(self) -> bool {
+        self.0 & !ARABIC_MARKS == NKO
     }
 
     /// The character a body code stands for in this system.
@@ -337,14 +352,20 @@ impl Figure {
         ]
     }
 
-    /// Whether the prefix or the suffix holds right-to-left text: a letter
-    /// of a right-to-left script or a right-to-left mark (ar_EG's sign
-    /// `ALM -`, its percent sign `٪ ALM`, the RLM before its money, an
-    /// Arabic currency symbol or day period). Such a figure is ordered by
-    /// the bidi algorithm as one text (UAX #9: ar_EG's minus lands right of
-    /// the digits, its percent sign and currency left of them), so what
-    /// draws it shapes it whole rather than its parts apart. An affix that
-    /// [`Self::joins`] is written in marks, never right-to-left.
+    /// Whether the prefix or the suffix holds right-to-left text: a
+    /// character of a right-to-left script's blocks (Hebrew, Arabic,
+    /// Syriac, Thaana, N'Ko and the others from U+0590 to U+08FF, the
+    /// Hebrew and Arabic presentation forms, and their supplementary
+    /// blocks) or a right-to-left control (RLM, RLE, RLO, RLI). That is a
+    /// superset of the strong right-to-left characters: a neutral in those
+    /// blocks (U+066A ARABIC PERCENT SIGN) counts too, which costs a figure
+    /// a shape and never its order. ar_EG writes its sign `ALM -`, its
+    /// percent sign `٪ ALM`, an RLM before its money and an Arabic currency
+    /// or day period. Such a figure is ordered by the bidi algorithm as one
+    /// text (UAX #9: ar_EG's minus lands right of the digits, its percent
+    /// sign and currency left of them), so what draws it shapes it whole
+    /// rather than its parts apart. An affix that [`Self::joins`] is
+    /// written in marks, never right-to-left.
     #[inline]
     #[must_use]
     pub const fn has_rtl_affix(&self) -> bool {
@@ -593,6 +614,21 @@ mod tests {
             }
         }
         assert!(!Figure::PLACEHOLDER.has_rtl_affix());
+    }
+
+    /// The digit zeros whose Bidi_Class is R or AL (UnicodeData.txt): N'Ko
+    /// and Adlam. Every other decimal digit is EN or AN.
+    const RTL_ZEROS: [char; 2] = ['\u{7c0}', '\u{1e950}'];
+
+    #[test]
+    fn a_digit_system_knows_its_right_to_left_digits() {
+        for zero in ZEROS {
+            let digits = DigitSystem::from_zero(zero).expect("a zero KUI writes");
+            let rtl = RTL_ZEROS.contains(&zero);
+            assert_eq!(digits.is_rtl(), rtl, "{zero:?}");
+            assert_eq!(digits.with_arabic_marks().is_rtl(), rtl, "{zero:?}");
+        }
+        assert!(!DigitSystem::LATIN.is_rtl());
     }
 
     #[test]

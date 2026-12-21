@@ -166,6 +166,47 @@ fn mount(phases: &mut Phases, style: StyleId, figures: Vec<Figure>) -> NodeId {
     (phases.lease().mount(Some(root), At::End, spec, body)).unwrap()
 }
 
+/// A node that measures and draws one text as `cx.text` does: a figure
+/// written out, to set beside the figure itself.
+struct Plain {
+    text: String,
+    style: StyleId,
+}
+
+impl Body for Plain {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.text(&self.text, self.style).size
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let style = self.style;
+        cx.text_str(
+            [0.0, 0.0],
+            &self.text,
+            style,
+            Align2::LEFT_TOP,
+            Paint::slot(1),
+        );
+    }
+}
+
+/// Mount a node of `text` in `style` under `phases`' root.
+fn mount_plain(phases: &mut Phases, style: StyleId, text: &str) -> NodeId {
+    let root = phases.root();
+    let spec = MountSpec {
+        reserve: RecordReserve::NONE.glyph_run(256),
+        ..MountSpec::new(NodeKind::new(2)).segment(SegmentSpec {
+            overlay: false,
+            root: false,
+        })
+    };
+    let body = Plain {
+        text: text.to_owned(),
+        style,
+    };
+    (phases.lease().mount(Some(root), At::End, spec, body)).unwrap()
+}
+
 impl Window {
     fn new(
         library: &Arc<FontLibrary>,
@@ -264,6 +305,19 @@ impl Window {
             runs,
             lines,
         }
+    }
+
+    /// The lines `node` draws, from a replay, in its own units.
+    fn lines_of(&self, node: NodeId) -> Vec<LineRec> {
+        let mut delta = FrameDelta::new();
+        self.phases.replay(&mut delta);
+        let seg = (delta.segments().iter())
+            .find(|seg| seg.id.index() == node.index())
+            .expect("the node drew");
+        (delta.runs_of(seg).iter())
+            .filter_map(|run| delta.run_records::<LineRec>(run))
+            .flat_map(|records| records.iter().copied())
+            .collect()
     }
 
     /// The bounds of the node's glyph runs, from a replay.
@@ -662,11 +716,23 @@ fn arabic_latin() -> Locale {
     locale
 }
 
-/// The figures whose affixes hold right-to-left text: ar_EG's and ar_SA's
-/// sign (`ALM -`), percent sign (`٪ ALM`), money (an RLM before the body,
-/// the currency after an NBSP: Arabic letters, or Latin ones in an RTL
-/// line) and day period (an Arabic letter); and ar_EG's with Latin digits.
-fn right_to_left() -> [(&'static str, Figure); 12] {
+/// de_DE's facts with N'Ko digits: its affixes hold no right-to-left text,
+/// but its digits are right-to-left (Bidi_Class R), so a figure of them
+/// is one right-to-left line: its currency, a suffix, sits left of them.
+fn nko() -> Locale {
+    let mut raw = fixture("de_DE").raw;
+    raw.digits = std::array::from_fn(|n| char::from_u32(0x7c0 + n as u32).unwrap().to_string());
+    let (locale, _) = Locale::from_raw(&raw);
+    assert!(locale.digits().is_rtl(), "{:?}", locale.digits());
+    locale
+}
+
+/// The figures the bidi algorithm orders: ar_EG's and ar_SA's sign
+/// (`ALM -`), percent sign (`٪ ALM`), money (an RLM before the body, the
+/// currency after an NBSP: Arabic letters, or Latin ones in an RTL line)
+/// and day period (an Arabic letter); ar_EG's with Latin digits; and
+/// de_DE's money in N'Ko digits.
+fn right_to_left() -> [(&'static str, Figure); 13] {
     let latin = arabic_latin();
     [
         ("ar_EG negative", number("ar_EG", -12_345)),
@@ -693,6 +759,10 @@ fn right_to_left() -> [(&'static str, Figure); 12] {
             "Latin CHF",
             Fmt::money(Fixed::new(123_456, 2), Currency::code(*b"CHF")).figure(&latin),
         ),
+        (
+            "N'Ko EUR",
+            Fmt::money(Fixed::new(-123_456, 2), Currency::code(*b"EUR")).figure(&nko()),
+        ),
     ]
 }
 
@@ -711,16 +781,24 @@ fn shaped_whole(window: &mut Window, text: &str, scale: f32) -> Vec<(GlyphKey, [
     glyphs
 }
 
-/// Test 33: a figure whose affix holds right-to-left text draws as its
-/// whole text shaped as one run (UAX #9 orders its parts: ar_EG's minus
-/// right of the digits, its percent sign, currency and day period left of
-/// them), not prefix, body and suffix from the left: each glyph's key and
-/// position match the whole text's, at 1x and 2x, and so does the width.
+/// Test 33: a figure the bidi algorithm orders draws as its whole text
+/// (UAX #9 orders its parts: ar_EG's minus right of the digits, its
+/// percent sign, currency and day period left of them; the currency left
+/// of N'Ko digits), not prefix, body and suffix from the left: each
+/// glyph's key and position match the whole text shaped as one run, and
+/// so does the width; its lines are those `cx.text` draws for the text.
+/// At 1x and 2x, in a numeric style, a decorated one, and a style with no
+/// table (whose figures the shaper draws in parts).
 #[test]
 fn a_right_to_left_figure_draws_as_its_whole_text() {
     let mut wrong = Vec::new();
-    let styles = [figure_style(), figure_style().underline().strikethrough()];
-    for (scale, style) in [1.0, 2.0]
+    let plain = TextStyle::default().font_size(13.0).max_lines(1);
+    let styles = [
+        (figure_style(), true),
+        (figure_style().underline().strikethrough(), true),
+        (plain.underline(), false),
+    ];
+    for (scale, (style, numeric)) in [1.0, 2.0]
         .into_iter()
         .flat_map(|s| styles.iter().map(move |t| (s, t)))
     {
@@ -728,7 +806,9 @@ fn a_right_to_left_figure_draws_as_its_whole_text() {
         for (what, figure) in right_to_left() {
             let library = plex();
             let mut window = Window::new(&library, style, scale, vec![figure]);
-            window.wait_for_marks(&[figure]);
+            if *numeric {
+                window.wait_for_marks(&[figure]);
+            }
             window.frame();
             window.show(0, figure);
             window.frame();
@@ -745,20 +825,139 @@ fn a_right_to_left_figure_draws_as_its_whole_text() {
                     "{what} {text:?} at {scale}x: drew {glyphs:?}, its whole text {whole:?}"
                 ));
             }
-            let style = window.style;
+            let id = window.style;
             let engine = window.phases.text_mut().unwrap();
-            let width = engine.shape(text, style, None, scale).unwrap().width();
+            let width = engine.shape(text, id, None, scale).unwrap().width();
             let drawn_width = drawn.sizes[0].width * scale;
             if (drawn_width - width.ceil()).abs() >= 1.0 {
                 wrong.push(format!(
                     "{what} {text:?} at {scale}x: width {drawn_width} px, its whole text {width}"
                 ));
             }
-            // An underline (cut by the ink) and a strike across the figure.
-            if decorated && drawn.lines.len() < 2 {
-                wrong.push(format!("{what} at {scale}x: lines {:?}", drawn.lines));
+            // An underline cut by the ink (and a strike), as `cx.text` draws
+            // them for the text.
+            let written = mount_plain(&mut window.phases, id, text);
+            window.frame();
+            let lines = window.lines_of(written);
+            // The same lines, to float noise: the text's run measures its
+            // left edge back from its right one.
+            let same = |a: &LineRec, b: &LineRec| {
+                let mut moved = *a;
+                moved.ab = b.ab;
+                moved == *b && a.ab.iter().zip(b.ab).all(|(x, y)| (x - y).abs() < 1e-3)
+            };
+            let matched = drawn.lines.len() == lines.len()
+                && drawn.lines.iter().zip(&lines).all(|(a, b)| same(a, b));
+            if !matched || (decorated && lines.is_empty()) {
+                wrong.push(format!(
+                    "{what} {text:?} at {scale}x: lines {:?}, the text's {lines:?}",
+                    drawn.lines
+                ));
             }
             assert_eq!(window.phases.recheck_paint(), [], "{what} at {scale}x");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Test 34: a right-to-left figure's decimal position is its decimal mark's
+/// left edge, or its body's right edge when it has none, though its affixes
+/// sit either side: the whole text's caret before the mark (its body's
+/// digits run left to right). The glyphs say it alone where they can: with
+/// Latin digits, the `.` drawn there, or the minus, or the percent sign
+/// right of the digits (after Latin digits a percent sign joins their run,
+/// UAX #9 W5, unless an AL before them, ar_EG's sign `ALM -`, makes them
+/// AN by W2: then it sits left of them, as after Arabic-Indic digits); and
+/// ar_EG's minus right of Arabic-Indic digits. A figure whose body comes
+/// first and has no decimal mark, ar_EG's percent and time, ends at it.
+#[test]
+fn a_right_to_left_figure_reports_its_decimal_x() {
+    let latin = arabic_latin();
+    let minus = Fmt::number(Fixed::new(-12, 0)).figure(&latin);
+    let ratio = Fmt::percent(Fixed::new(12, 2)).figure(&latin);
+    let arabic_minus = Fmt::number(Fixed::new(-12, 0)).figure(&locale("ar_EG"));
+    let arabic_ratio = Fmt::percent(Fixed::new(12, 2)).figure(&locale("ar_EG"));
+    let time = right_to_left()[7].1;
+    let mut wrong = Vec::new();
+    for scale in [1.0, 2.0] {
+        let mut cases: Vec<(&str, Figure)> = right_to_left().to_vec();
+        cases.extend([
+            ("Latin -12", minus),
+            ("Latin 12%", ratio),
+            ("ar_EG -12", arabic_minus),
+            ("ar_EG 12%", arabic_ratio),
+        ]);
+        for (what, figure) in cases {
+            let library = plex();
+            let mut window = Window::new(&library, &figure_style(), scale, vec![figure]);
+            window.wait_for_marks(&[figure]);
+            window.frame();
+            let size = window.drawn().sizes[0];
+            let mut out = [0; kui_locale::UTF8_MAX];
+            let text = figure.write_utf8(&mut out);
+            let style = window.style;
+            let engine = window.phases.text_mut().unwrap();
+            let shaped = engine.shape(text, style, None, scale).unwrap();
+            let (mut stops, mut bytes) = (Vec::new(), Vec::new());
+            shaped.caret_stops(text, &mut stops, &mut bytes);
+            let at = bytes
+                .iter()
+                .position(|&b| b as usize == figure.decimal_byte());
+            let caret = stops[at.expect("a stop at the decimal mark")] / scale;
+            if (size.decimal_x - caret).abs() >= 1.0 / scale {
+                wrong.push(format!(
+                    "{what} {text:?} at {scale}x: decimal at {}, the caret at {caret}",
+                    size.decimal_x
+                ));
+            }
+            if !(size.decimal_x > 0.0 && size.decimal_x <= size.width) {
+                wrong.push(format!("{what} at {scale}x: {size:?}"));
+            }
+        }
+        // The glyphs alone: the mark's glyph is drawn at the decimal x.
+        let glyph = |window: &mut Window, c: &str| {
+            let style = window.style;
+            let engine = window.phases.text_mut().unwrap();
+            let shaped = engine.shape(c, style, None, scale).unwrap();
+            let id = shaped.displayed_runs()[0].located().next().unwrap().0;
+            id.to_bits()[1]
+        };
+        for (what, figure, mark) in [
+            ("Latin EGP", right_to_left()[10].1, "."),
+            ("Latin CHF", right_to_left()[11].1, "."),
+            ("Latin negative", right_to_left()[8].1, "."),
+            ("Latin -12", minus, "-"),
+            ("Latin 12%", ratio, "\u{66a}"),
+            ("ar_EG -12", arabic_minus, "-"),
+        ] {
+            let library = plex();
+            let mut window = Window::new(&library, &figure_style(), scale, vec![figure]);
+            window.wait_for_marks(&[figure]);
+            window.frame();
+            let drawn = window.drawn();
+            let id = glyph(&mut window, mark);
+            let xs: Vec<f32> = (drawn.runs.iter().flat_map(|run| run.0.iter()))
+                .filter(|glyph| glyph.0.to_bits()[1] == id)
+                .map(|glyph| glyph.1[0])
+                .collect();
+            let decimal_x = drawn.sizes[0].decimal_x;
+            // EGP's currency has dots of its own.
+            if !xs.iter().any(|x| (x - decimal_x).abs() < 1.0 / scale) {
+                wrong.push(format!(
+                    "{what} {figure} at {scale}x: decimal at {decimal_x}, {mark:?} drawn at {xs:?}"
+                ));
+            }
+        }
+        // A body that comes first ends the line: the figure's right edge.
+        for (what, figure) in [("ar_EG 12%", arabic_ratio), ("ar_EG time", time)] {
+            let library = plex();
+            let mut window = Window::new(&library, &figure_style(), scale, vec![figure]);
+            window.wait_for_marks(&[figure]);
+            window.frame();
+            let size = window.drawn().sizes[0];
+            if (size.decimal_x - size.width).abs() >= 1.0 / scale {
+                wrong.push(format!("{what} {figure} at {scale}x: {size:?}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -794,86 +993,6 @@ fn a_right_to_left_figure_waits_for_no_table() {
         );
         assert_eq!(window.phases.recheck_paint(), []);
     }
-}
-
-/// Test 34: a right-to-left figure's decimal position is its decimal mark's
-/// left edge, or its body's right edge when it has none, though its affixes
-/// sit either side: the whole text's caret before the mark (its body's
-/// digits run left to right). With Latin digits the glyphs say it alone:
-/// the `.` drawn there, or the minus, or the percent sign, right of the
-/// digits (a percent sign after Latin digits joins their run, UAX #9 W5;
-/// after Arabic-Indic digits it sits left of them).
-#[test]
-fn a_right_to_left_figure_reports_its_decimal_x() {
-    let latin = arabic_latin();
-    let minus = Fmt::number(Fixed::new(-12, 0)).figure(&latin);
-    let ratio = Fmt::percent(Fixed::new(12, 2)).figure(&latin);
-    let mut wrong = Vec::new();
-    for scale in [1.0, 2.0] {
-        let mut cases: Vec<(&str, Figure)> = right_to_left().to_vec();
-        cases.extend([("Latin -12", minus), ("Latin 12%", ratio)]);
-        for (what, figure) in cases {
-            let library = plex();
-            let mut window = Window::new(&library, &figure_style(), scale, vec![figure]);
-            window.wait_for_marks(&[figure]);
-            window.frame();
-            let size = window.drawn().sizes[0];
-            let mut out = [0; kui_locale::UTF8_MAX];
-            let text = figure.write_utf8(&mut out);
-            let style = window.style;
-            let engine = window.phases.text_mut().unwrap();
-            let shaped = engine.shape(text, style, None, scale).unwrap();
-            let (mut stops, mut bytes) = (Vec::new(), Vec::new());
-            shaped.caret_stops(text, &mut stops, &mut bytes);
-            let at = bytes
-                .iter()
-                .position(|&b| b as usize == figure.decimal_byte());
-            let caret = stops[at.expect("a stop at the decimal mark")] / scale;
-            if (size.decimal_x - caret).abs() >= 1.0 / scale {
-                wrong.push(format!(
-                    "{what} {text:?} at {scale}x: decimal at {}, the caret at {caret}",
-                    size.decimal_x
-                ));
-            }
-            if !(size.decimal_x > 0.0 && size.decimal_x <= size.width) {
-                wrong.push(format!("{what} at {scale}x: {size:?}"));
-            }
-        }
-        // Latin digits: the glyphs alone.
-        let glyph = |window: &mut Window, c: &str| {
-            let style = window.style;
-            let engine = window.phases.text_mut().unwrap();
-            let shaped = engine.shape(c, style, None, scale).unwrap();
-            let id = shaped.displayed_runs()[0].located().next().unwrap().0;
-            id.to_bits()[1]
-        };
-        for (what, figure, mark) in [
-            ("Latin EGP", right_to_left()[10].1, "."),
-            ("Latin CHF", right_to_left()[11].1, "."),
-            ("Latin negative", right_to_left()[8].1, "."),
-            ("Latin -12", minus, "-"),
-            ("Latin 12%", ratio, "\u{66a}"),
-        ] {
-            let library = plex();
-            let mut window = Window::new(&library, &figure_style(), scale, vec![figure]);
-            window.wait_for_marks(&[figure]);
-            window.frame();
-            let drawn = window.drawn();
-            let id = glyph(&mut window, mark);
-            let xs: Vec<f32> = (drawn.runs.iter().flat_map(|run| run.0.iter()))
-                .filter(|glyph| glyph.0.to_bits()[1] == id)
-                .map(|glyph| glyph.1[0])
-                .collect();
-            let decimal_x = drawn.sizes[0].decimal_x;
-            // EGP's currency has dots of its own.
-            if !xs.iter().any(|x| (x - decimal_x).abs() < 1.0 / scale) {
-                wrong.push(format!(
-                    "{what} {figure} at {scale}x: decimal at {decimal_x}, {mark:?} drawn at {xs:?}"
-                ));
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A figure's parts share one row: an affix's glyphs, from the face of the
