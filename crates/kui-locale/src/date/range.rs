@@ -55,17 +55,17 @@ pub(crate) struct Ranges {
     arms: [[(u16, u8); 3]; SKELETONS],
     /// Per skeleton: `(start, len)` in `Dates::ops` of the compiled
     /// single-date template (`tpl.yMMMd`, `tpl.yMd`, `tpl.MMMd`) used when
-    /// `a == b`. Non-zero iff the skeleton recovered.
+    /// `a == b`. Non-zero iff the skeleton recovered and its template
+    /// compiled; a recovered skeleton without one keeps its arms, and a
+    /// same-day range in it writes [`date`]'s own form for the form.
     single: [(u16, u8); SKELETONS],
 }
 
 impl Ranges {
-    /// Whether skeleton `slot` recovered cleanly.
+    /// Whether skeleton `slot` recovered: its three arms, whether or not
+    /// its single-date template compiled ([`Self::single`]).
     const fn has(&self, slot: usize) -> bool {
-        self.arms[slot][0].1 > 0
-            && self.arms[slot][1].1 > 0
-            && self.arms[slot][2].1 > 0
-            && self.single[slot].1 > 0
+        self.arms[slot][0].1 > 0 && self.arms[slot][1].1 > 0 && self.arms[slot][2].1 > 0
     }
 
     /// Arm `arm` (`0..3`) of recovered skeleton `slot`.
@@ -181,6 +181,11 @@ pub(super) fn derive<'r>(
             any_failed = true;
             continue;
         };
+        // A template that is missing or does not compile leaves the arms in
+        // use: they are verified, and a same-day range is one date, which
+        // `date` writes in the form. That is no range fallback: `tpl.MMMd`
+        // is the month-and-day form's own pattern, whose fallback the
+        // locale reports as that form's.
         if let Some(span) = compile_single_template(raw, skeleton, names, widest, date_ops, push) {
             single[slot] = span;
         }
@@ -264,8 +269,9 @@ fn arm_starts(base: usize, placed_arms: &[Vec<RangeOp>; 3]) -> Option<[u16; 3]> 
 }
 
 /// Compiles `tpl.<skeleton>` for same-day ranges (`a == b`) when present and
-/// valid; returns `None` when the template did not compile cleanly so `a == b`
-/// delegates to `date(a, form, loc)`.
+/// valid; returns `None` when the template is missing or did not compile
+/// cleanly, so `a == b` delegates to `date(a, form, loc)` while the
+/// skeleton's arms stay in use.
 fn compile_single_template(
     raw: &RawFacts,
     skeleton: &str,
@@ -304,7 +310,7 @@ fn compile_single_template(
     let (compiled_single, _) = pattern::compile(tpl_pat, names, push).ok()?;
     let single_ops = compiled_single.ops();
     date_ops.extend_from_slice(single_ops);
-    Some((single_start, single_ops.len() as u8))
+    Some((single_start, u8::try_from(single_ops.len()).ok()?))
 }
 
 /// Recovers all three arms of `skeleton` jointly using one consistent month
@@ -894,9 +900,25 @@ fn start_without_year(day: CivilDate, form: DateForm, loc: &Locale) -> DateText 
     date(midnight(day), form, loc)
 }
 
+/// The form a range of days from `a` to `b` is written in for `form`. A
+/// range is of days, so the time forms and [`DateForm::DateTime`] write
+/// their dates as [`DateForm::Medium`] does (its recovered skeleton too);
+/// a weekday form over a week or more writes [`DateForm::Full`]'s dates,
+/// which tell apart what its weekdays alone cannot (two Mondays).
+fn range_form(a: CivilDate, b: CivilDate, form: DateForm) -> DateForm {
+    match form {
+        DateForm::Time | DateForm::TimeSeconds | DateForm::DateTime => DateForm::Medium,
+        DateForm::WeekdayShort | DateForm::WeekdayLong if (b.days() - a.days()).abs() >= 7 => {
+            DateForm::Full
+        }
+        other => other,
+    }
+}
+
 /// `{start} – {end}` fallback, dropping the start year when `elide_start_year`
-/// is true; promotes `MonthDay` to `Medium` across years, and chains to
-/// `Medium` then ISO 8601 on 128-byte overflow so nothing is ever cut.
+/// is true; promotes `MonthDay` to `Medium` across years, writes ends that
+/// read the same in the form once (a month and its year, a year), and chains
+/// to `Medium` then ISO 8601 on 128-byte overflow so nothing is ever cut.
 fn fallback(
     a: CivilDate,
     b: CivilDate,
@@ -905,20 +927,22 @@ fn fallback(
     loc: &Locale,
 ) -> DateText {
     let same_year = a.year() == b.year();
-    if same_year && elide_start_year && form == DateForm::Year {
-        return date(midnight(a), DateForm::Year, loc);
-    }
     let effective = if !same_year && form == DateForm::MonthDay {
         DateForm::Medium
     } else {
         form
     };
+    let full_start = date(midnight(a), effective, loc);
+    let end = date(midnight(b), effective, loc);
+    // Both ends read the same: the range lies inside what the form shows.
+    if full_start.as_str() == end.as_str() {
+        return end;
+    }
     let start = if same_year && elide_start_year {
         start_without_year(a, effective, loc)
     } else {
-        date(midnight(a), effective, loc)
+        full_start
     };
-    let end = date(midnight(b), effective, loc);
     if let Some(out) = join_texts(&start, &end) {
         return out;
     }
@@ -952,7 +976,14 @@ fn fallback(
 /// [`Locale::ascii`]), writes `{start} – {end}` with the year left off the
 /// start when both share it (promoting [`DateForm::MonthDay`] to
 /// [`DateForm::Medium`] across years so the year is never elided across
-/// years).
+/// years), and once when both ends read the same in the form (`Mar 2026`
+/// for [`DateForm::YearMonth`] within March, `2026` for [`DateForm::Year`]).
+///
+/// A range is of days: [`DateForm::Time`], [`DateForm::TimeSeconds`] and
+/// [`DateForm::DateTime`] write the dates as [`DateForm::Medium`] does. A
+/// weekday form writes two weekdays within a week (`Mon – Fri`) and
+/// [`DateForm::Full`]'s dates over a week or more, which its weekdays alone
+/// could not tell apart.
 ///
 /// When `a > b` (reversed dates), preserves caller order via the non-eliding
 /// `{date(a)} – {date(b)}` fallback (still promoting [`DateForm::MonthDay`]
@@ -962,6 +993,7 @@ fn fallback(
 pub fn date_range(a: CivilDate, b: CivilDate, form: DateForm, loc: &Locale) -> DateText {
     let dates = loc.dates();
     let ranges = &dates.ranges;
+    let form = range_form(a, b, form);
 
     // Reversed dates: preserve caller order via non-eliding fallback.
     if a > b {

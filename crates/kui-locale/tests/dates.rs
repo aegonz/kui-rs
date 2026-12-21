@@ -913,6 +913,141 @@ fn range_fallbacks() {
     );
 }
 
+/// A recovered skeleton whose single-date template is missing or does not
+/// compile keeps its arms: a range across days still writes the OS's
+/// interval pattern, and a same-day range writes `date`'s own form. No
+/// range fallback is reported: the arms are verified, and `tpl.yMMMd`
+/// feeds no date form (a refused `tpl.MMMd` is the month-and-day form's
+/// own fallback, as `pattern_fallbacks` pins).
+#[test]
+fn a_range_skeleton_keeps_its_arms_when_its_template_fails() {
+    let en = locale("en_US");
+    let (a, b, c) = (day(2026, 3, 2), day(2026, 3, 9), day(2026, 4, 9));
+    let midnight = |d: CivilDate| CivilDateTime::new(d, 0, 0, 0, 0).unwrap();
+    for template in [None, Some(""), Some("QQQQ d")] {
+        let mut raw = fixture("en_US").raw;
+        raw.patterns.retain(|(key, _)| key != "tpl.yMMMd");
+        if let Some(template) = template {
+            raw.patterns
+                .push(("tpl.yMMMd".to_owned(), template.to_owned()));
+        }
+        let (loc, taken) = Locale::from_raw(&raw);
+        assert_eq!(taken, Fallbacks::NONE, "{template:?}");
+        for (x, y) in [(a, b), (a, c), (a, day(2027, 1, 15))] {
+            assert_eq!(
+                date_range(x, y, DateForm::Medium, &loc).as_str(),
+                date_range(x, y, DateForm::Medium, &en).as_str(),
+                "{template:?}: {x:?}..{y:?} keeps the OS's arm"
+            );
+        }
+        assert_eq!(
+            date_range(a, a, DateForm::Medium, &loc).as_str(),
+            date(midnight(a), DateForm::Medium, &loc).as_str(),
+            "{template:?}: a same-day range"
+        );
+        // The other skeletons are untouched.
+        for form in [DateForm::Numeric, DateForm::MonthDay] {
+            for (x, y) in [(a, a), (a, b), (a, c)] {
+                assert_eq!(
+                    date_range(x, y, form, &loc).as_str(),
+                    date_range(x, y, form, &en).as_str(),
+                    "{template:?} {form:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The forms no skeleton covers: ends that read the same in the form are
+/// written once (a month and its year, a year), whichever comes first; a
+/// weekday form writes two weekdays within a week, and Full's dates over a
+/// week or more, which its weekdays alone cannot tell apart; and a range
+/// is of days, so the time forms and `DateForm::DateTime` write their
+/// dates as `DateForm::Medium` does (its recovered skeleton too).
+#[test]
+fn range_forms_without_a_skeleton() {
+    let midnight = |d: CivilDate| CivilDateTime::new(d, 0, 0, 0, 0).unwrap();
+    let en = locale("en_US");
+    let (mar2, mar6, mar8, mar9, apr9) = (
+        day(2026, 3, 2),
+        day(2026, 3, 6),
+        day(2026, 3, 8),
+        day(2026, 3, 9),
+        day(2027, 4, 9),
+    );
+    let ym = DateForm::YearMonth;
+    assert_eq!(date_range(mar2, mar9, ym, &en).as_str(), "Mar 2026");
+    assert_eq!(date_range(mar9, mar2, ym, &en).as_str(), "Mar 2026");
+    assert_eq!(
+        date_range(mar2, day(2026, 4, 9), ym, &en).as_str(),
+        "Mar \u{2013} Apr 2026"
+    );
+    assert_eq!(
+        date_range(mar2, apr9, ym, &en).as_str(),
+        "Mar 2026 \u{2013} Apr 2027"
+    );
+    assert_eq!(
+        date_range(day(2026, 4, 9), mar2, ym, &en).as_str(),
+        "Apr 2026 \u{2013} Mar 2026"
+    );
+    // Weekdays: within a week, and over one.
+    assert_eq!(
+        date_range(mar2, mar6, DateForm::WeekdayShort, &en).as_str(),
+        "Mon \u{2013} Fri"
+    );
+    assert_eq!(
+        date_range(mar2, mar8, DateForm::WeekdayLong, &en).as_str(),
+        "Monday \u{2013} Sunday"
+    );
+    assert_eq!(
+        date_range(mar2, mar2, DateForm::WeekdayShort, &en).as_str(),
+        "Mon"
+    );
+    for form in [DateForm::WeekdayShort, DateForm::WeekdayLong] {
+        for (x, y) in [(mar2, mar9), (mar9, mar2), (mar2, apr9)] {
+            assert_eq!(
+                date_range(x, y, form, &en).as_str(),
+                date_range(x, y, DateForm::Full, &en).as_str(),
+                "{form:?} {x:?}..{y:?}"
+            );
+        }
+    }
+    assert_eq!(
+        date_range(mar2, mar9, DateForm::WeekdayShort, &en).as_str(),
+        "Monday, March 2 \u{2013} Monday, March 9, 2026"
+    );
+    // Time forms: Medium's dates, the recovered skeleton included.
+    let (ascii, ja) = (Locale::ascii(), locale("ja_JP"));
+    for loc in [&en, &ja, &ascii] {
+        for form in [DateForm::Time, DateForm::TimeSeconds, DateForm::DateTime] {
+            for (x, y) in [(mar2, mar9), (mar2, mar2), (mar9, mar2), (mar2, apr9)] {
+                assert_eq!(
+                    date_range(x, y, form, loc).as_str(),
+                    date_range(x, y, DateForm::Medium, loc).as_str(),
+                    "{} {form:?} {x:?}..{y:?}",
+                    loc.id()
+                );
+            }
+        }
+    }
+    assert_eq!(
+        date_range(mar2, mar2, DateForm::Time, &en).as_str(),
+        date(midnight(mar2), DateForm::Medium, &en).as_str()
+    );
+    // Every form, every fixture: the two ends never read the same.
+    for id in FIXTURE_IDS {
+        let loc = locale(id);
+        for form in DateForm::ALL {
+            for (x, y) in [(mar2, mar9), (mar2, day(2026, 3, 3)), (mar2, apr9)] {
+                let text = date_range(x, y, form, &loc);
+                if let Some((start, end)) = text.as_str().split_once(" \u{2013} ") {
+                    assert_ne!(start, end, "{id} {form:?} {x:?}..{y:?}: {text:?}");
+                }
+            }
+        }
+    }
+}
+
 /// Non-interval range forms: same-year `DateForm::Long` year stripping
 /// across trailing, leading, suffix, and era-bearing scripts, `DateForm::Year`,
 /// and cross-year `MonthDay`.
