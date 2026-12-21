@@ -856,15 +856,15 @@ pub(crate) fn pad(cx: &mut MeasureCx<'_>, figures: StyleId) -> f32 {
 }
 
 impl<S: State, P: OnPick> FrameBody<S, P> {
-    /// Measures the legend `legend` (if any) in a chart `size` big: the
-    /// height it takes with its gap, and its width.
+    /// Measures the legend `legend` (if any) in a chart `size` big, whose
+    /// width it takes: the height it takes, with its gap.
     fn measure_legend(
         cx: &mut MeasureCx<'_>,
         legend: Option<kui_core::node::NodeId>,
         size: Size,
-    ) -> (f32, f32) {
+    ) -> f32 {
         let Some(legend) = legend else {
-            return (0.0, 0.0);
+            return 0.0;
         };
         let took = cx.measure(
             legend,
@@ -873,7 +873,7 @@ impl<S: State, P: OnPick> FrameBody<S, P> {
                 max: Size::new(size.width, size.height),
             },
         );
-        ((took.height + LEGEND_GAP).min(size.height), took.width)
+        (took.height + LEGEND_GAP).min(size.height)
     }
 }
 
@@ -970,12 +970,8 @@ impl<S: State, P: OnPick> Body for FrameBody<S, P> {
             next = legend.and_then(|l| cx.next_sibling(l));
         }
         let readout = if chart.readout { next } else { None };
-        let (band, legend_w) = Self::measure_legend(cx, legend, size);
-        let height = size.height - band;
-        let legend_at = [
-            ((size.width - legend_w) / 2.0).max(0.0),
-            height + LEGEND_GAP,
-        ];
+        let height = size.height - Self::measure_legend(cx, legend, size);
+        let legend_at = [0.0, height + LEGEND_GAP];
         let at = if chart.horizontal {
             // The categories down the left, the values under the plot.
             let values_h = (cx.numeric(Num::int(0), chart.figures).size.height + X_GAP).ceil();

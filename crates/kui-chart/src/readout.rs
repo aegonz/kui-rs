@@ -1067,6 +1067,31 @@ mod tests {
         }
     }
 
+    /// A card is shortened down to half its stacks and no further, and never
+    /// loses its total: four of eight, not three; not to a one-stack
+    /// category's label; not to two rows, the label and `+n`.
+    #[test]
+    fn a_shortened_card_keeps_half_its_stacks_and_its_total() {
+        let loc = crate::ab::locale("en_US");
+        let of = |stacks: usize, stacked: bool, rows: usize| {
+            let row = vec![100; stacks];
+            Lines::of(&row, 2, 0, stacked, Unit::Number, &loc, rows)
+        };
+        let whole = of(8, true, MAX_LINES + 3);
+        assert_eq!((whole.count, whole.total.is_some()), (8, true));
+        for (rows, count, keeps) in [(7, 4, true), (6, 3, false), (2, 0, false)] {
+            let short = of(8, true, rows);
+            assert_eq!(short.count, count);
+            assert_eq!(whole.halves(&short), keeps, "{count} of 8");
+        }
+        let one = of(1, false, MAX_LINES + 3);
+        assert!(!one.halves(&of(1, false, 1)), "the label alone");
+        let two = of(2, true, MAX_LINES + 3);
+        let mut lost = two;
+        lost.total = None;
+        assert!(!two.halves(&lost), "both stacks, no total");
+    }
+
     /// As many rows as a height holds, and one more would not fit: the
     /// height of a card of `n` rows is where `n` starts.
     #[test]
