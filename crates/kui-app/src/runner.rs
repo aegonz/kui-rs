@@ -142,7 +142,7 @@ use kui_host::app::menu::{CommandWords, MenuBar};
 use kui_host::app::menu_titles::MenuTitles;
 use kui_host::app::quit::{QuitKind, QuitRequests};
 use kui_host::app::signals::SignalQuit;
-use kui_host::app::translate::InputTranslator;
+use kui_host::app::translate::{InputTranslator, Translated};
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
 use kui_host::app::vsync_select::window_vsync_source;
 use kui_host::app::wake::WakeSlot;
@@ -1190,7 +1190,8 @@ struct Open {
     /// The app's will-resign and did-become-active notifications, observed
     /// while the window is open (`None` off macOS).
     _active_watch: Option<ActiveWatch>,
-    /// The window's scale, as winit last reported it.
+    /// The window's scale: the one it opened at, then each change that was
+    /// not stale ([`scale_step`]).
     scale: f64,
     /// A stale scale change was just dropped ([`scale_step`]).
     scale_dropped: bool,
@@ -2144,9 +2145,10 @@ fn stale_scale(scale_factor: f64, now: f64) -> bool {
 /// change ([`stale_scale`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScaleStep {
-    /// The event goes to the loop as winit gives it.
+    /// The event goes to the translator and the loop as winit gives it.
     Forward,
-    /// A stale scale change: dropped, so the window keeps its scale.
+    /// A stale scale change: neither the translator nor the loop sees it, so
+    /// the window keeps its scale.
     Drop,
     /// The resize winit sends right after a scale change, from the same
     /// call and sized at that change's scale: after a dropped change it
@@ -2175,6 +2177,21 @@ fn scale_step(
         ScaleStep::WindowSize
     } else {
         ScaleStep::Forward
+    }
+}
+
+/// The input `event` stands for, past its `step`: nothing for a dropped scale
+/// change, which the translator never sees. It takes its scale from the
+/// changes it sees, so it keeps the one the loop has.
+fn translated(
+    step: ScaleStep,
+    translator: &mut InputTranslator,
+    event: &WindowEvent,
+    clock: &mut EventClock,
+) -> Translated {
+    match step {
+        ScaleStep::Drop => Translated::default(),
+        ScaleStep::Forward | ScaleStep::WindowSize => translator.translate(event, clock),
     }
 }
 
@@ -2289,8 +2306,33 @@ impl Open {
         self.outbox.flush();
     }
 
-    /// Send the host events a winit event that is not input stands for.
-    fn forward(&mut self, event: &WindowEvent) {
+    /// The step for `event` ([`scale_step`]): asked once for each window
+    /// event, before the translator and [`Self::forward`] read it.
+    fn scale_step(&mut self, event: &WindowEvent) -> ScaleStep {
+        let scale_change = match *event {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => Some(scale_factor),
+            _ => None,
+        };
+        let window = &self.window;
+        let step = scale_step(
+            scale_change,
+            matches!(event, WindowEvent::Resized(_)),
+            || window.scale_factor(),
+            &mut self.scale_dropped,
+        );
+        if step == ScaleStep::Drop {
+            probe!(
+                "scale-change dropped scale={} now={}",
+                scale_change.unwrap_or_default(),
+                self.window.scale_factor()
+            );
+        }
+        step
+    }
+
+    /// Send the host events a winit event that is not input stands for,
+    /// past its `step`.
+    fn forward(&mut self, event: &WindowEvent, step: ScaleStep) {
         match event {
             // A move into full screen reaches the loop before its sizes.
             WindowEvent::Resized(_) => self.follow_presentation(),
@@ -2313,25 +2355,8 @@ impl Open {
         let window = &self.window;
         // Both reads are the window's own, taken together.
         let points = || window.inner_size().to_logical(window.scale_factor());
-        let scale_change = match *event {
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => Some(scale_factor),
-            _ => None,
-        };
-        let resize = matches!(event, WindowEvent::Resized(_));
-        let host = match scale_step(
-            scale_change,
-            resize,
-            || window.scale_factor(),
-            &mut self.scale_dropped,
-        ) {
-            ScaleStep::Drop => {
-                probe!(
-                    "scale-change dropped scale={} now={}",
-                    scale_change.unwrap_or_default(),
-                    window.scale_factor()
-                );
-                return;
-            }
+        let host = match step {
+            ScaleStep::Drop => return,
             ScaleStep::WindowSize => {
                 let size = points();
                 probe!(
@@ -2599,9 +2624,12 @@ impl ApplicationHandler<Notice> for App {
         }
         // A Tab reads Full Keyboard Access after it is sent (B-pop2).
         let keyboard_access = reads_keyboard_access(&event);
+        // A stale scale change reaches neither the translator nor the loop:
+        // the two keep one scale.
+        let step = open.scale_step(&event);
         // The translator first, while the OS event is current: it stamps
         // the input and keeps the modifiers, the cursor and the scale.
-        let translated = open.translator.translate(&event, &mut clock.borrow_mut());
+        let translated = translated(step, &mut open.translator, &event, &mut clock.borrow_mut());
         let window = open.calls.host_id();
         let inputs = translated.into_iter().map(|mut input| {
             // A loss of key to the window's own sheet: the host's table
@@ -2629,7 +2657,7 @@ impl ApplicationHandler<Notice> for App {
             probe!("save-soon cause={event:?}");
             crate::persist::save_soon();
         }
-        open.forward(&event);
+        open.forward(&event, step);
         // The session reads the frame once, at the turn's end.
         if matches!(
             event,
@@ -4031,6 +4059,45 @@ mod tests {
         assert!(stale_scale(1.0, 2.0));
         assert!(!stale_scale(2.0, 2.0), "a change to the scale now");
         assert!(!stale_scale(1.0, 1.0));
+    }
+
+    /// The translator sees no dropped scale change, whose scale it would take
+    /// while the loop keeps the window's: pointer positions would then be in
+    /// other points than the layout's until the next change. winit's scale
+    /// change cannot be made here, so a move stands for it: what the
+    /// translator keeps of it, the cursor, shows in the next press.
+    #[test]
+    fn a_dropped_scale_change_does_not_reach_the_translator() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::{DeviceId, ElementState, MouseButton};
+        let device_id = DeviceId::dummy();
+        let changes_state = WindowEvent::CursorMoved {
+            device_id,
+            position: PhysicalPosition::new(40.0, 8.0),
+        };
+        let press = WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        };
+        for (step, inputs, x) in [
+            (ScaleStep::Drop, 0, 0.0),
+            (ScaleStep::Forward, 1, 40.0),
+            (ScaleStep::WindowSize, 1, 40.0),
+        ] {
+            let mut translator = InputTranslator::new(1.0);
+            let mut clock = EventClock::new();
+            let given = translated(step, &mut translator, &changes_state, &mut clock);
+            assert_eq!(given.count(), inputs, "{step:?}");
+            let pressed: Vec<_> =
+                translated(ScaleStep::Forward, &mut translator, &press, &mut clock).collect();
+            let [HostEvent::Input(InputEvent::MouseButton { x: pressed_x, .. })] =
+                pressed.as_slice()
+            else {
+                panic!("one press: {pressed:?}");
+            };
+            assert_eq!(*pressed_x, x, "{step:?}: where the press lands");
+        }
     }
 
     /// winit sends a scale change, then a resize sized at that change's
