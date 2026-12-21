@@ -707,10 +707,15 @@ fn percent(id: &str, raw: i64) -> Figure {
 /// locales write numbers: its affixes still hold right-to-left text, and
 /// its body is one the table could draw.
 fn arabic_latin() -> Locale {
+    arabic_latin_grouped(',')
+}
+
+/// [`arabic_latin`], grouping its digits by `grouping`.
+fn arabic_latin_grouped(grouping: char) -> Locale {
     let mut raw = fixture("ar_EG").raw;
     raw.digits = std::array::from_fn(|n| n.to_string());
-    (raw.decimal, raw.grouping) = (".".into(), ",".into());
-    (raw.currency_decimal, raw.currency_grouping) = (".".into(), ",".into());
+    (raw.decimal, raw.grouping) = (".".into(), grouping.into());
+    (raw.currency_decimal, raw.currency_grouping) = (".".into(), grouping.into());
     let (locale, _) = Locale::from_raw(&raw);
     assert!(locale.digits().is_latin(), "{:?}", locale.digits());
     locale
@@ -1032,6 +1037,34 @@ fn a_prepared_figure_draws_from_its_table_at_once() {
     // Only the currency, apart, is shaped: once, into the cache.
     assert_eq!(window.engine().shape_invocations(), shapes + 1);
     assert_eq!(window.drawn().runs.len(), 1);
+}
+
+/// Preparing a figure the bidi algorithm orders proves none of its marks:
+/// it is shaped whole and takes no table, so the worker is left to the
+/// figures that do. The worker proves in the order it is asked, so a mark
+/// asked for after it that lands first shows its own was never asked for;
+/// a left-to-right figure holding the same mark does have it proved.
+#[test]
+fn preparing_a_right_to_left_figure_proves_no_mark() {
+    let quote = kui_locale::codes::of('\'').expect("a mark");
+    let chf = |locale: &Locale| {
+        Fmt::money(Fixed::new(123_456_789, 2), Currency::code(*b"CHF")).figure(locale)
+    };
+    let whole = chf(&arabic_latin_grouped('\''));
+    assert!(whole.has_rtl_affix() && whole.body().contains(&quote));
+    let swiss = chf(&locale("de_CH"));
+    assert!(!swiss.has_rtl_affix() && swiss.body().contains(&quote));
+    let french = money("fr_FR", b"EUR", 123_456_789);
+    assert!(!french.body().contains(&quote), "another mark");
+
+    let library = plex();
+    let mut window = Window::new(&library, &figure_style(), 1.0, vec![]);
+    window.phases.prepare_figure(&whole, window.style);
+    window.wait_for_marks(&[french]);
+    let mark = |window: &Window| window.engine().numeric(window.style).unwrap().mark(quote);
+    assert_eq!(mark(&window), MarkStatus::Pending, "asked for");
+    window.wait_for_marks(&[swiss]);
+    assert_ne!(mark(&window), MarkStatus::Pending, "the control");
 }
 
 /// A landing frame moves nothing at 1x: figures in a row keep their
