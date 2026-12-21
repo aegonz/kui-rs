@@ -52,3 +52,5 @@ kui-chart = { path = ".", features = ["testing"] }
 # The tests' font and theme.
 kui-text = { workspace = true, features = ["testing"] }
 kui-theme-rubber.workspace = true
+# The pixel oracle the series tests' own rasterizer is held to.
+kui-oracle.workspace = true

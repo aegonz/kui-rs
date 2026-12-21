@@ -1460,6 +1460,7 @@ dependencies = [
  "kui-core",
  "kui-counters",
  "kui-locale",
+ "kui-oracle",
  "kui-records",
  "kui-text",
  "kui-theme-rubber",

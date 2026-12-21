@@ -6,6 +6,9 @@ use std::ops::RangeInclusive;
 use kui_chart::series::{
     BASE_REACH_PX, Base, COLUMN_SEGMENTS, DrawSpec, POINTS_PER_PX, PlotMap, Refused, Series, Window,
 };
+use kui_oracle::{Glyphs, Item, Sampling, Scene, SeriesRange};
+use kui_records::{Paint, RowIndex, RowResolved, SeriesDrawRec};
+use kui_types::Color;
 
 const DRAW_1X: DrawSpec = DrawSpec {
     scale: 1.0,
@@ -634,12 +637,14 @@ fn a_series_within_its_plots_density_goes_whole_and_a_resize_writes_nothing() {
     assert!(!window.stats().whole, "100 px plot thins 4,000 points");
 }
 
-/// The count bars of `chart/window_1m`, `chart/window_bursty` and
-/// `chart/append_1m`: at most 40 reads a bucket on even data, at most
-/// [`POINTS_PER_PX`] points a device px of bursty data, and an append
-/// writing at most 5 tree nodes.
+/// What a window costs by count. Over 2/3 of 1,000,000 even points: at most
+/// 40 reads a bucket on a 200 px plot (about 180 points a bucket, which a
+/// plain scan reads whole), and on a 2,000 px one (about 18 a bucket) no
+/// more than the points it covers. An append writes at most 5 tree nodes.
+/// 100,000 bursty points over 2,000 px send two a bucket at most, under a
+/// tenth of the series.
 #[test]
-fn the_chart_rows_count_bars_hold() {
+fn a_window_reads_and_sends_a_few_points_a_bucket() {
     let mut rng = Rng(9);
     let mut s = Series::with_capacity(1_000_001);
     for i in 0..1_000_000 {
@@ -663,6 +668,25 @@ fn the_chart_rows_count_bars_hold() {
         f(usize::try_from(stats.reads).unwrap()) / f(usize::try_from(stats.buckets).unwrap());
     assert!(per_bucket <= 40.0, "{per_bucket} reads a bucket");
 
+    let wide = PlotMap {
+        rect: [0.0, 0.0, 2_000.0, 400.0],
+        ..map
+    };
+    let mut window = Window::for_series(&s, 2_000.0);
+    let sent = s.window(&mut window, &wide, DRAW_1X).points.len();
+    let stats = window.stats();
+    assert!(!stats.whole && stats.buckets > 40_000);
+    let covered = (s.xs().iter())
+        .filter(|&&x| x >= all.start && x <= all.end)
+        .count();
+    let reads = usize::try_from(stats.reads).unwrap();
+    assert!(reads <= covered, "{reads} reads of {covered} points");
+    let buckets = usize::try_from(stats.buckets).unwrap();
+    assert!(
+        sent <= 2 * buckets + 3,
+        "{sent} points of {buckets} buckets"
+    );
+
     assert_eq!(s.stats().tree_nodes, 66_669);
     s.push(all.end + 1.0, 0.5).unwrap();
     assert!(s.stats().push_nodes <= 5, "{:?}", s.stats());
@@ -671,11 +695,13 @@ fn the_chart_rows_count_bars_hold() {
     let x = b.x_range().unwrap();
     let map = Base::new().follow([0.0, 0.0, 2_000.0, 400.0], x, 0.0..1.0);
     let mut window = Window::for_series(&b, 2_000.0);
-    let sent = f(b.window(&mut window, &map, DRAW_1X).points.len());
+    let sent = b.window(&mut window, &map, DRAW_1X).points.len();
+    let buckets = usize::try_from(window.stats().buckets).unwrap();
     assert!(
-        sent <= POINTS_PER_PX * 2_000.0,
-        "{sent} points for 2,000 px"
+        sent <= 2 * buckets + 3,
+        "{sent} points of {buckets} buckets"
     );
+    assert!(sent < b.len() / 10, "{sent} of {} points", b.len());
 }
 
 /// A push keeps x running forward and refuses what cannot be drawn.
@@ -770,9 +796,12 @@ fn max_column_segments(points: &[[f32; 2]], map: &PlotMap, draw: DrawSpec) -> us
     worst
 }
 
-/// Self-contained 64-subcolumn analytical series-rule rasterizer (exact
-/// round-ended stroke union in linear light over white, sRGB8 encoded,
-/// verified byte-for-byte identical to `kui-oracle`).
+/// A series line as the series rule draws it, over white: 64 thin columns a
+/// pixel, the exact union of the round-ended strokes down each, in linear
+/// light, encoded to sRGB8. `kui-oracle`'s rule, sorting each column's
+/// strokes once and not once a row, so a test can draw 40,000 points;
+/// `the_tests_rasterizer_draws_as_the_oracle` holds it to the oracle's
+/// bytes.
 fn rasterize_line(
     width: u32,
     height: u32,
@@ -941,6 +970,78 @@ fn srgb_encode(value: f32) -> u8 {
 )]
 fn unorm(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// [`rasterize_line`]'s picture, drawn by `kui-oracle`.
+fn oracle_line(
+    width: u32,
+    height: u32,
+    affine: [[f32; 2]; 3],
+    points: &[[f32; 2]],
+    stroke_dev: f32,
+) -> Vec<u8> {
+    let [w, h] = [width, height].map(|v| narrow(f64::from(v)));
+    let rows = [RowResolved::new(affine, 1.0, 0, [0.0, 0.0, w, h])];
+    let row = RowIndex::new(0).unwrap();
+    let ink = Paint::Literal(Color::rgb(30, 90, 200));
+    let items: Vec<Item> = (0..width.div_ceil(16))
+        .map(|chunk| SeriesDrawRec::line(0, chunk, ink, stroke_dev, row).into())
+        .collect();
+    let range = SeriesRange {
+        points,
+        base_y: 0.0,
+        walk: None,
+    };
+    let scene = Scene {
+        width,
+        height,
+        clear: [1.0; 4],
+        palette: &[],
+        rows: &rows,
+        dashes: &[],
+    };
+    let frame = kui_oracle::render_with_ranges(
+        &scene,
+        &Glyphs::default(),
+        &[range],
+        &items,
+        Sampling::Native,
+    );
+    frame.image().as_raw().clone()
+}
+
+/// [`rasterize_line`], which the thinning proof below judges by, draws what
+/// the oracle draws, byte for byte: noise at three strokes and two scales,
+/// gaps, a lone point, points at one x.
+#[test]
+fn the_tests_rasterizer_draws_as_the_oracle() {
+    let noise = noisy_series(900, 7);
+    let nan = f64::NAN;
+    let gaps = series(
+        [2.0, 7.0, nan, 3.0, nan, nan, 9.0, 1.0, 1.5, nan]
+            .into_iter()
+            .enumerate()
+            .map(|(i, y)| (f(i) * 100.0, y * 10.0)),
+    );
+    let steep = series((0..300).map(|i| (f(i / 3) * 9.0, f((i * 37) % 100))));
+    for (name, s) in [("noise", &noise), ("gaps", &gaps), ("steep", &steep)] {
+        for (scale, stroke_pt) in [(1.0_f32, 0.5_f32), (1.0, 6.0), (2.0, 1.5)] {
+            let mut base = Base::new();
+            let map = base.follow([0.0, 0.0, 90.0, 40.0], 0.0..900.0, -10.0..110.0);
+            let points = unthinned_points(s, &map);
+            let [w, h] = [90, 40].map(|v| v * if scale > 1.0 { 2 } else { 1 });
+            let affine = device_affine(&map, scale);
+            let ours = rasterize_line(w, h, affine, &points, stroke_pt * scale);
+            let oracle = oracle_line(w, h, affine, &points, stroke_pt * scale);
+            assert_eq!(ours.len(), oracle.len());
+            let differ = ours.iter().zip(&oracle).filter(|(a, b)| a != b).count();
+            assert_eq!(differ, 0, "{name} at {scale}x, {stroke_pt} pt: bytes");
+            assert!(ours.iter().any(|&b| b != 255), "{name}: it draws");
+            // Control: a stroke a tenth of a px wider is another picture.
+            let wider = oracle_line(w, h, affine, &points, stroke_pt * scale + 0.1);
+            assert_ne!(ours, wider, "{name} at {scale}x, {stroke_pt} pt");
+        }
+    }
 }
 
 /// Compare two RGBA images: worst channel delta and mean delta over inked pixels.
