@@ -82,8 +82,8 @@ impl std::error::Error for Refused {}
 pub struct SeriesStats {
     /// The nodes of its min/max tree (none under 4,096 points).
     pub tree_nodes: usize,
-    /// The tree nodes the last push wrote: one a level, all of them on the
-    /// push that builds it.
+    /// The tree nodes the last push or [`Series::set_last`] wrote: one a
+    /// level, all of them on the push that builds it.
     pub push_nodes: usize,
 }
 
@@ -187,6 +187,30 @@ impl Series {
         };
         self.stamp = next_stamp();
         Ok(())
+    }
+
+    /// Gives the last point the value `y`, NaN for a missing one: today's
+    /// balance as it changes. Its x stays. Returns whether anything changed:
+    /// not for the value it has, nor on an empty series, which has no point
+    /// to give it to ([`Self::push`] adds one).
+    ///
+    /// # Errors
+    ///
+    /// Refuses an infinite `y`, keeping the series as it was.
+    pub fn set_last(&mut self, y: f64) -> Result<bool, Refused> {
+        if y.is_infinite() {
+            return Err(Refused::NotFinite);
+        }
+        let Some(last) = self.ys.last_mut() else {
+            return Ok(false);
+        };
+        if *last == y || (last.is_nan() && y.is_nan()) {
+            return Ok(false);
+        }
+        *last = y;
+        self.push_nodes = self.tree.set_last(&self.ys);
+        self.stamp = next_stamp();
+        Ok(true)
     }
 
     /// Empties it, keeping its room.

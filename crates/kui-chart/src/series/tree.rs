@@ -184,6 +184,31 @@ impl Tree {
         written
     }
 
+    /// Takes in a new value of the last point of `ys`: works each node on
+    /// its way up out again from its children, as the old value may have
+    /// been a node's lowest or highest. Returns the nodes written, one a
+    /// level.
+    pub(crate) fn set_last(&mut self, ys: &[f64]) -> usize {
+        let Some(last) = ys.len().checked_sub(1) else {
+            return 0;
+        };
+        let mut child = last;
+        for l in 0..self.depth {
+            let node = child / FAN;
+            // The last node of its level: its children run to the last one.
+            let children = node * FAN..child + 1;
+            let (done, rest) = self.levels.split_at_mut(l);
+            rest[0][node] = match done.last() {
+                None => children.fold([NONE; 2], |acc, i| merge(ys, acc, point(ys, i))),
+                Some(down) => {
+                    (down[children].iter()).fold([NONE; 2], |acc, &child| merge(ys, acc, child))
+                }
+            };
+            child = node;
+        }
+        self.depth
+    }
+
     /// The indices of the lowest and highest values in points `lo..hi`
     /// (`NONE` when all are missing), the earlier on a tie. `reads` counts
     /// the points and nodes read.

@@ -757,6 +757,87 @@ fn a_push_refuses_backwards_and_infinite_points() {
     assert_eq!(s.y_range(0.0..10.0), None);
 }
 
+/// A series after [`Series::set_last`] answers and draws as one pushed with
+/// that value from the start: with a tree and without, when the old value
+/// was the lowest or the highest, and when the value goes missing and comes
+/// back. An equal value, and an empty series, change nothing.
+#[test]
+fn a_new_last_value_reads_as_if_it_had_been_pushed() {
+    let mut rng = Rng(21);
+    for n in [1, 2, 300, 4_096, 4_097, 70_000] {
+        let mut ys: Vec<f64> = (0..n).map(|_| rng.unit() * 100.0).collect();
+        let build = |ys: &[f64]| series(ys.iter().enumerate().map(|(i, &y)| (f(i), y)));
+        let mut live = build(&ys);
+        for y in [-5.0, 250.0, 50.0, f64::NAN, 50.0, -5.0] {
+            assert_eq!(live.set_last(y), Ok(true), "{n}: {y}");
+            *ys.last_mut().unwrap() = y;
+            assert!(live.stats().push_nodes <= 5, "{:?}", live.stats());
+            let fresh = build(&ys);
+            for from in [0, n / 2, n - 1] {
+                let x = f(from)..f(n);
+                assert_eq!(
+                    live.y_range(x.clone()),
+                    fresh.y_range(x),
+                    "{n}: {y} from {from}"
+                );
+            }
+            // Whole and zoomed in on the last tenth.
+            for x in [0.0..f(n), f(n) * 0.9..f(n)] {
+                let map = Base::new().follow([0.0, 0.0, 200.0, 100.0], x, -10.0..260.0);
+                let mut a = Window::for_series(&live, 200.0);
+                let mut b = Window::for_series(&fresh, 200.0);
+                let shown = live.window(&mut a, &map, DRAW_1X).points.to_vec();
+                assert_eq!(
+                    values(&shown),
+                    values(fresh.window(&mut b, &map, DRAW_1X).points),
+                    "{n}: {y}"
+                );
+            }
+        }
+        assert_eq!(live.set_last(-5.0), Ok(false), "the value it has");
+        assert_eq!(live.set_last(f64::INFINITY), Err(Refused::NotFinite));
+        assert_eq!(live.ys().last(), Some(&-5.0), "refused, so kept");
+        // The next point goes on from it.
+        live.push(f(n), 1.0).unwrap();
+        ys.push(1.0);
+        let all = 0.0..f(n + 1);
+        assert_eq!(live.y_range(all.clone()), build(&ys).y_range(all));
+    }
+    let mut empty = Series::new();
+    assert_eq!(empty.set_last(1.0), Ok(false), "no point to give it to");
+    assert!(empty.is_empty());
+}
+
+/// A window on a view zoomed in at the series' end shows a new last value;
+/// one that lies far from the end holds the same points as before. Either
+/// writes again: a window keeps its points only while the series is as it
+/// was.
+#[test]
+fn a_new_last_value_shows_where_the_view_holds_it() {
+    let mut rng = Rng(22);
+    let mut s = series((0..100_000).map(|i| (f(i), rng.unit())));
+    let mut base = Base::new();
+    let view = |base: &mut Base, x| base.follow([0.0, 0.0, 400.0, 100.0], x, 0.0..10.0);
+    let near = view(&mut base, 99_000.0..99_999.0);
+    let far = view(&mut Base::new(), 10_000.0..11_000.0);
+    let mut windows = [near, far].map(|map| (Window::for_series(&s, 400.0), map));
+    let show = |s: &Series, windows: &mut [(Window, PlotMap); 2]| {
+        let [a, b] = windows;
+        [a, b].map(|(window, map)| s.window(window, map, DRAW_1X).points.to_vec())
+    };
+    let before = show(&s, &mut windows);
+    assert_eq!(s.set_last(9.0), Ok(true));
+    let after = show(&s, &mut windows);
+    let last = after[0].last().unwrap();
+    assert_eq!(last[1] + windows[0].1.base[1], 9.0, "the line's end");
+    assert_ne!(after[0], before[0]);
+    assert_eq!(
+        after[1], before[1],
+        "off screen, the points are as they were"
+    );
+    assert!(windows.iter().all(|(window, _)| window.stats().writes == 2));
+}
+
 /// Deterministic random walk with day-to-day noise and occasional spikes
 /// (matching the thinning experiment's generator), y in `0..=100`, x = index.
 fn noisy_series(n: usize, seed: u64) -> Series {
