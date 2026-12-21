@@ -2636,9 +2636,11 @@ impl Phases {
         let target = ret
             .filter(|&node| takes(node))
             .or_else(|| anchor.filter(|&node| takes(node)));
-        // Always save Tab's place (and free the pop-up's slot): a restore
-        // that lands in `take_asked` clears it via `set_focus(Some(to))`;
-        // one that fails (hidden in Layout, invalidated in Dismiss) keeps it.
+        // With the focus inside the pop-up, or nowhere after the pop-up
+        // took it (the early return above leaves the rest), save Tab's
+        // place and free the pop-up's slot: a restore that lands in
+        // `take_asked` clears it via `set_focus(Some(to))`; one that fails
+        // (hidden in Layout, invalidated in Dismiss) keeps it.
         let place = self.tree.take_place(root);
         self.tree.keep_tab_place(ret, anchor, place);
         if let Some(to) = target {

@@ -650,20 +650,17 @@ const _: () = {
 };
 
 impl Layout {
-    /// A window's layout state, its frame lists reserved for `nodes`
-    /// nodes, so a window whose first layouts were small does not grow
-    /// them on its first big resize or crossing (F-742). The touched,
-    /// resized and moved lists (and the moves Paint walks) hold each node
-    /// at most once a frame, so they get room for the window's declared
-    /// nodes (`Config::nodes`, room, not a limit), as the walk does: 48
-    /// bytes a node (a [`Touched`] is 24, each id 8; 64 in a debug build),
-    /// Room for `kept` table slots and `shown` awake nodes. `touched` and
-    /// `resized` receive both the outgoing (hidden) and incoming (shown)
-    /// pages in a single switch frame, so they reserve `(2 * shown).min(kept)`
-    /// (zero mid-switch allocation while scaling with the active page, not
-    /// total pages). The deferred read lists and their tails, and the Build
-    /// requests, get [`deferred`]'s room. Nothing is written until a frame
-    /// lists it.
+    /// A window's layout state, its frame lists reserved for `shown` awake
+    /// nodes of `kept` table slots, so a window whose first layouts were
+    /// small does not grow them on its first big resize or crossing
+    /// (F-742). The moved lists (and the moves Paint walks) hold each awake
+    /// node at most once a frame: `shown` each. `touched` and `resized`
+    /// hold both the page a switch hides and the one it shows, so they get
+    /// `(2 * shown).min(kept)`: room that scales with the shown page, not
+    /// with every page kept. A [`Touched`] is 24 bytes and each id 8 (28
+    /// and 12 in a debug build). The deferred read lists and their tails,
+    /// and the Build requests, get [`deferred`]'s room. Nothing is written
+    /// until a frame lists it.
     pub(crate) fn new(kept: usize, shown: usize) -> Self {
         let deferred = deferred(shown);
         let switch = shown.saturating_mul(2).min(kept);

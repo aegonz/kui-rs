@@ -840,7 +840,7 @@ pub(crate) struct Store {
     /// when `order_dirty`.
     order: Vec<(Layer, u64, u32)>,
     painter: Vec<PRun>,
-    /// The painter entries drawn full ([`PRun::slim`] false): with none a
+    /// The painter entries drawn full ([`PRun::is_full`]): with none a
     /// build of the lists does no class work.
     full_entries: u32,
     order_dirty: bool,
@@ -2447,7 +2447,7 @@ impl Store {
     }
 
     /// Store a write's kept runs. A run that keeps its slot and its shape
-    /// ([`RunInfo::same_shape`]) keeps its cached footprint and layer; any
+    /// ([`RunInfo::same_shape_in`]) keeps its cached footprint and layer; any
     /// other is stale, and the footprints it had are vacated. `moved`: the
     /// live segment changed its place in painter's order, so all its runs
     /// are. Whether the runs' kinds, counts or classes ([`CLASS`])
@@ -3533,8 +3533,8 @@ impl Store {
         self.band.as_deref().is_some_and(|band| band.changed)
     }
 
-    /// Of [`Self::painter`]'s entries, those drawn full ([`PRun::slim`]
-    /// false).
+    /// Of [`Self::painter`]'s entries, those drawn full
+    /// ([`PRun::is_full`]).
     pub(crate) fn full_entries(&self) -> u32 {
         self.full_entries
     }

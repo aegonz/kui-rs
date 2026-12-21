@@ -1253,7 +1253,7 @@ fn draw_items_as<const DIMMED: bool>(
 }
 
 /// Encode the open draw `draw`: with the inset strip when it holds an inset
-/// shadow ([`Item::inset`], 10 vertices a record), else strips of `vertices`.
+/// shadow ([`Item::is_inset`], 10 vertices a record), else strips of `vertices`.
 #[inline]
 fn draw_open(
     pass: &mut Pass<'_>,
@@ -1298,7 +1298,7 @@ impl Recorded {
 /// (0 steady-frame allocations). Returns whether any emitter item was emitted.
 ///
 /// A quad item draws with the full pipeline when an entry of it holds a
-/// full record ([`PRun::slim`] false), else the slim one, and side-by-side
+/// full record ([`PRun::is_full`]), else the slim one, and side-by-side
 /// entries merge within one class (and a series draw's pipeline) only. The lists' split knob does not
 /// reach the band: a record draws the same with either pipeline.
 ///

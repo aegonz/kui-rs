@@ -531,12 +531,14 @@ pub struct Frame {
 /// A push compares a list's length with its room, as it does to grow, and
 /// pays nothing more.
 ///
-/// Every list has room for the window's declared nodes (`Config::nodes`)
-/// from the start, and for a node of each slot the node table has from the
-/// end of the frame that follows a mount (a lease's or its own): a node is
-/// in a lane's list at most once, so a later frame that lists every node
-/// (a resize, a crossing) grows none, however the window was built. The
-/// frame that mounts may grow them, as it allocates anyway (F-746).
+/// A node is in a lane's list at most once, and only an awake node is
+/// listed, so the lists have room for the nodes expected awake
+/// (`Config::shown`) from the start, and for the awake high-water from the
+/// frame that raises it ([`Phases::fit_awake_room`]): a later frame that
+/// lists every awake node (a resize, a crossing) grows none, however the
+/// window was built. The per-slot check flags have room for every slot of
+/// the node table from the end of a frame that mounted. The frame that
+/// mounts may grow them, as it allocates anyway (F-746).
 #[derive(Debug, Default)]
 struct Work {
     build: BinaryHeap<Reverse<(u16, NodeId)>>,
@@ -612,7 +614,8 @@ impl Work {
         }
     }
 
-    /// The length and capacity of each list [`Self::fit`] gives room, in
+    /// The length and capacity of each list [`Self::fit_kept`] and
+    /// [`Self::fit_awake`] give room, in
     /// order: Build, Measure, Place, the three flat lanes, the check flags
     /// and rule 2's walks (F-746's growth test).
     #[cfg(test)]
@@ -667,10 +670,10 @@ impl Work {
         self.build.len() + self.measure.len() + self.place.len() + a.len() + b.len() + c.len()
     }
 
-    /// Room in every list for `slots` nodes, each listed once: the window's
-    /// declared nodes when it is made, the table's slots at the end of a
-    /// frame that mounted (F-746). A reserve that grows a list doubles it,
-    /// Room in the kept per-slot check flags (`node.index()`-indexed).
+    /// Room in the per-slot check flags (`node.index()`-indexed) for the
+    /// table's `slots`, at the end of a frame that mounted (F-746): they
+    /// are kept for sleeping nodes too. A reserve that grows them doubles
+    /// them.
     fn fit_kept(&mut self, slots: usize) {
         reserve_to(&mut self.check, slots);
     }

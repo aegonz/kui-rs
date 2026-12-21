@@ -306,7 +306,7 @@ pub(crate) struct Split {
     /// inset is counted.
     pub(crate) slim: bool,
     /// A full quad draw that holds an inset shadow takes the inset strip
-    /// ([`Item::inset`]). Off, every quad draw takes the 4-vertex strip:
+    /// ([`Item::is_inset`]). Off, every quad draw takes the 4-vertex strip:
     /// tests compare the two strips' pixels.
     pub(crate) hollow: bool,
 }
@@ -598,7 +598,7 @@ impl Lists {
     /// Build the order lists and draws from the painter list, its runs'
     /// absolute layers and each epoch's highest layer; `spans`, with spans
     /// and slack (it never passes `capacity`). `any_full`: the painter list
-    /// may hold a full entry (the store's count, [`PRun::slim`]); without
+    /// may hold a full entry (the store's count, [`PRun::is_full`]); without
     /// one the build does no class work and every sub-list is slim.
     /// `series`: it may hold a series entry ([`crate::store::Store::holds_series`]);
     /// without one the build reads no pipeline index, every draw is in
