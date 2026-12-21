@@ -241,10 +241,12 @@ struct Dir {
     /// not a segment root: kept while `base_scale` is the frame's scale.
     /// The base is its own offset and those of the non-roots above it, up
     /// to its root, rounded at the scale. A move of any of them forgets it
-    /// (`Phases::paint_moves` walks every painting node below a moved
-    /// non-root, down to the next roots); a scale change does too, by
-    /// `base_scale`; a mount, a remount included, starts with none. A node
-    /// keeps its parent for life, so nothing else changes it.
+    /// (`Phases::paint_moves` walks every awake painting node below a moved
+    /// non-root, down to the next roots); a sleep does too
+    /// ([`Painter::clear`]), as that walk steps over sleeping subtrees; a
+    /// scale change does too, by `base_scale`; a mount, a remount included,
+    /// starts with none. A node keeps its parent for life, so nothing else
+    /// changes it.
     base: [f32; 2],
     /// What its chunk holds besides its records' bytes.
     holds: Holds,
@@ -1415,10 +1417,10 @@ impl Painter {
         })
     }
 
-    /// Whether `id` is a segment root whose origin row, with no write
-    /// queued, does not hold what its layout gives now: never written, or
-    /// written with another value (the sleep tests' check that a wake
-    /// leaves no stale row).
+    /// Whether `id` is a segment root whose origin row, after a frame's
+    /// publish, does not hold what its layout gives now: still queued,
+    /// never written, or written with another value (the sleep tests' check
+    /// that a wake leaves no stale row).
     #[cfg(test)]
     pub(crate) fn origin_differs(
         &self,
@@ -1427,11 +1429,13 @@ impl Painter {
         rects: &[[f32; 4]],
         scale: f32,
     ) -> bool {
-        let Some(dir) = self.entry(id).filter(|dir| !dir.origin_queued) else {
+        let Some(dir) = self.entry(id) else {
             return false;
         };
         self.origin_local(id, table, rects, scale)
-            .is_some_and(|(_, _, value)| !dir.origin_written || dir.origin_value != value)
+            .is_some_and(|(_, _, value)| {
+                dir.origin_queued || !dir.origin_written || dir.origin_value != value
+            })
     }
 
     /// The Paint of `id` when its entry keeps everything its spot needs: a

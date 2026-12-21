@@ -5008,12 +5008,14 @@ impl Phases {
     /// The Place→Paint boundary's moves: a moved segment root's origin row
     /// is queued; a moved non-root re-paints itself and its descendants
     /// down to the first roots below it, whose origin rows are queued. The
-    /// walk steps over the roots' subtrees and over subtrees with no node
-    /// that paints, and a moved non-root under another one that moved
-    /// walks nothing: the walk above covers it. Only moves of nodes that
-    /// paint or hold one are listed ([`Entry::paints`]), so a frame that
-    /// moves only plain nodes walks nothing. Out of line: the frame asks
-    /// whether the list is empty first.
+    /// walk steps over the roots' subtrees, over subtrees with no node
+    /// that paints and over sleeping subtrees (their wake queues their
+    /// roots' origin rows: `Tree::wake`), and a moved non-root under
+    /// another one that moved walks nothing: the walk above covers it.
+    /// Only moves of nodes that paint or hold one are listed
+    /// ([`Entry::paints`]), so a frame that moves only plain nodes walks
+    /// nothing. Out of line: the frame asks whether the list is empty
+    /// first.
     #[inline(never)]
     fn paint_moves(&mut self) {
         let Self {

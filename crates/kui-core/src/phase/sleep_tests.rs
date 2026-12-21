@@ -1174,6 +1174,12 @@ struct Sim {
     decks: [NodeId; 2],
     writer: NodeId,
     rows: Vec<Option<(usize, NodeId)>>,
+    /// By row, for a segment root: whether it slept at the last check, and
+    /// `tick` when it last showed (where its deck was).
+    roots: Vec<Option<(bool, u64)>>,
+    /// Segment roots that showed again with their deck moved while they
+    /// slept: how often the origin rows' check met the case it is for.
+    woke_moved: u32,
     /// What the cells hold: the pages shown, `tick` and `late`.
     shown: [usize; 2],
     tick: u64,
@@ -1207,6 +1213,8 @@ impl Sim {
             writer,
             w,
             rows: Vec::new(),
+            roots: Vec::new(),
+            woke_moved: 0,
             shown: [0; 2],
             tick: 0,
             late: 0,
@@ -1263,6 +1271,9 @@ impl Sim {
                 let spec = if root { ROOTS } else { PAINTS };
                 let id = w.mount(self.homes[home], spec, row);
                 self.rows.push(Some((home, id)));
+                // Seen asleep at mount, so a first show counts once its
+                // deck has moved.
+                self.roots.push(root.then_some((true, self.tick)));
             }
             Step::Unmount(at) => {
                 let len = self.rows.len().max(1);
@@ -1304,17 +1315,25 @@ impl Sim {
 
     /// Against `wakes`, the same window whose pages do not sleep: each row
     /// that shows has read the last values and sits where its twin does;
-    /// each other one sleeps, has run nothing and draws nothing; each
-    /// segment root awake has its origin row where its layout puts it. How
-    /// many sleep.
-    fn check(&self, wakes: &Self, semantics: bool, case: &str) -> u32 {
+    /// each other one sleeps, has run nothing and draws nothing; in both,
+    /// each segment root awake has its origin row where its layout puts
+    /// it. How many sleep.
+    fn check(&mut self, wakes: &Self, semantics: bool, case: &str) -> u32 {
         assert_eq!(stale_origins(&self.w.phases), [], "{case}: origin rows");
+        assert_eq!(stale_origins(&wakes.w.phases), [], "{case}: twin's rows");
         let mut slept = 0;
-        for (row, twin) in self.rows.iter().zip(&wakes.rows) {
+        for (at, (row, twin)) in self.rows.iter().zip(&wakes.rows).enumerate() {
             let (Some((home, id)), Some((_, twin))) = (*row, *twin) else {
                 continue;
             };
             let shows = self.shows(home);
+            if let Some((asleep, tick)) = &mut self.roots[at] {
+                if shows {
+                    self.woke_moved += u32::from(*asleep && *tick != self.tick);
+                    *tick = self.tick;
+                }
+                *asleep = !shows;
+            }
             assert_eq!(self.w.asleep(id), !shows, "{case}");
             assert_eq!(self.w.draws(id), shows, "{case}");
             let ran = self.w.ran(id);
@@ -1465,7 +1484,7 @@ fn a_window_whose_pages_sleep_shows_what_one_whose_do_not_shows() {
                 more[0] <= more[1],
                 "seed {seed}, frame {at}: frames to settle {more:?}"
             );
-            let [sleeps, wakes] = &sims;
+            let [sleeps, wakes] = &mut sims;
             slept += sleeps.check(wakes, semantics, &format!("seed {seed}, frame {at}"));
             if at % 8 == 7 {
                 for sim in &mut sims {
@@ -1474,6 +1493,9 @@ fn a_window_whose_pages_sleep_shows_what_one_whose_do_not_shows() {
             }
         }
         assert!(slept > 100, "seed {seed}: {slept} rows slept");
+        // 18 to 89 a seed when written: the rows' check met its case.
+        let woke = sims[0].woke_moved;
+        assert!(woke >= 8, "seed {seed}: {woke} roots woke after a move");
         for mut sim in sims {
             sim.recheck();
         }
@@ -2278,4 +2300,121 @@ fn a_root_in_a_sleeping_page_is_drawn_where_its_moved_ancestor_put_it() {
         assert_eq!(written(&delta), [] as [[f32; 2]; 0]);
     }
     assert_eq!(stale_origins(&phases), []);
+}
+
+/// A sleeping page that is itself a segment root, with a root inside it:
+/// after a move above it, its wake writes its own row alone, as the inner
+/// root's row is relative to the page's and holds the same value.
+#[test]
+fn a_sleeping_root_page_writes_its_own_row_alone_when_it_wakes() {
+    let mut phases = Phases::new(Config::default(), || {}, Page);
+    phases.set_viewport(800, 600, 1.0);
+    let st = insert_cells(&mut phases);
+    phases.lease().update(st, |c, m| c.shown[0].set(m, 1));
+    let (p1, inner) = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let shift = lease.mount(Some(root), At::End, PLAIN, Shift(st)).unwrap();
+        let deck = lease
+            .mount(
+                Some(shift),
+                At::End,
+                PLAIN,
+                TwoPassDeck {
+                    st,
+                    show_both: false,
+                },
+            )
+            .unwrap();
+        let _p0 = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+        let p1 = lease.mount(Some(deck), At::End, ROOTS, Page).unwrap();
+        lease
+            .mount(Some(p1), At::End, PAINTS, Row::new(st))
+            .unwrap();
+        let inner = lease.mount(Some(p1), At::End, ROOTS, Row::new(st)).unwrap();
+        (p1, inner)
+    };
+    let rows = [p1, inner].map(|id| phases.origin_row(id).expect("a segment root"));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    let written = |delta: &FrameDelta| -> Vec<(usize, [f32; 2])> {
+        delta
+            .rows()
+            .iter()
+            .filter_map(|write| {
+                let at = rows.iter().position(|&row| row == write.id)?;
+                Some((at, write.row.affine[2]))
+            })
+            .collect()
+    };
+    step_frame(&mut phases, &mut delta);
+    let y = phases.tree.rects[inner.index() as usize][1];
+    assert_eq!(y, 600.0);
+    phases.lease().update(st, |c, m| c.shown[0].set(m, 0));
+    step_frame(&mut phases, &mut delta);
+    phases.lease().update(st, |c, m| c.tick.set(m, 1));
+    step_frame(&mut phases, &mut delta);
+    assert!(Tree::asleep(&phases.tree.table, p1));
+    assert_eq!(written(&delta), []);
+    phases.lease().update(st, |c, m| c.shown[0].set(m, 1));
+    step_frame(&mut phases, &mut delta);
+    assert_eq!(
+        written(&delta),
+        [(0, [0.0, 10.0])],
+        "the page's row moves; the inner root's, relative to it, does not"
+    );
+    assert_eq!(stale_origins(&phases), []);
+}
+
+/// Switching between two pages of segment roots, each put to sleep before
+/// the other wakes and moved while it slept, queues each woken root's row
+/// within the room the origins list has from the first switch: it grows
+/// no further.
+#[test]
+fn switching_pages_of_roots_grows_no_origin_list() {
+    let config = Config {
+        nodes: 512,
+        ..Config::default().with_shown(64)
+    };
+    let mut phases = Phases::new(config, || {}, Page);
+    phases.set_viewport(800, 600, 1.0);
+    let st = insert_cells(&mut phases);
+    {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let shift = lease.mount(Some(root), At::End, PLAIN, Shift(st)).unwrap();
+        let deck = lease
+            .mount(
+                Some(shift),
+                At::End,
+                PLAIN,
+                TwoPassDeck {
+                    st,
+                    show_both: false,
+                },
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let page = lease.mount(Some(deck), At::End, PLAIN, Page).unwrap();
+            for _ in 0..48 {
+                lease
+                    .mount(Some(page), At::End, ROOTS, Row::new(st))
+                    .unwrap();
+            }
+        }
+    }
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    step_frame(&mut phases, &mut delta);
+    let mut room = None;
+    for (at, tick) in (1..=6).enumerate() {
+        // Each page moves while it sleeps, so each wake writes its rows.
+        phases.lease().update(st, |c, m| {
+            c.shown[0].set(m, 1 - at % 2);
+            c.tick.set(m, tick);
+        });
+        step_frame(&mut phases, &mut delta);
+        assert_eq!(stale_origins(&phases), []);
+        let origins = phases.tree.paint.room()[2].1;
+        assert!(origins >= 48, "room for one page's roots: {origins}");
+        assert_eq!(*room.get_or_insert(origins), origins, "switch {at}");
+    }
 }
