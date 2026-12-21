@@ -20,9 +20,14 @@
 //! The card sits beside the slot, past its end or before its start where
 //! the plot ends, centred on the bars' far end from zero, and is kept
 //! inside the plot. Where it fits beside the slot on neither side it sits
-//! along the value axis, past the bars' far end or before them; where a
-//! short plot holds fewer lines, it fits as many as the plot allows and
-//! counts the rest under `+n` while the total still sums every shown stack.
+//! along the value axis, past the bars' far end or before them. Where that
+//! has no room either, it lists fewer stacks, counts the rest under `+n` and
+//! still sums every shown one: an upright chart's card to fit past the bars,
+//! a horizontal one's to fit beside the slot. A horizontal chart's card
+//! keeps at least half its stacks and its total ([`Lines::halves`]): with
+//! less room than that it stays whole, over the end of the bars. A short plot
+//! lists as many as it holds, one shorter than a row lights its slot and
+//! shows no card, and a category with no bar has its card over its slot.
 //! It is laid out by sums: the names' column, the held category
 //! labels' width and the figures' advances are measured in its Measure.
 //! The Measure reads first whether a hover is held, and measures nothing
@@ -424,20 +429,27 @@ impl<S: State> Body for ReadoutBody<S> {
             &mut card,
             |room| {
                 let rows = max_rows_for(room, insets, line, place);
-                (rows < lines.rows()).then(|| {
-                    lines = Lines::of(
-                        data.row(cat),
-                        data.scale(),
-                        hidden,
-                        stacked,
-                        props.unit,
-                        loc,
-                        rows,
-                    );
+                if rows >= lines.rows() {
+                    return None;
+                }
+                let short = Lines::of(
+                    data.row(cat),
+                    data.scale(),
+                    hidden,
+                    stacked,
+                    props.unit,
+                    loc,
+                    rows,
+                );
+                if props.horizontal && !lines.halves(&short) {
+                    return None;
+                }
+                lines = short;
+                Some(
                     metrics
                         .card(&lines, insets, [label, line])
-                        .map(|v| place.snap(v))
-                })
+                        .map(|v| place.snap(v)),
+                )
             },
             one_row,
         );
@@ -567,6 +579,14 @@ impl Lines {
         lines
     }
 
+    /// Whether `short`, the same category's lines in fewer rows, keeps at
+    /// least half the stacks these list, and the total when they show one.
+    /// The bar's end that a whole card covers shows only that total; the
+    /// amounts a shorter card leaves out are shown nowhere else.
+    const fn halves(&self, short: &Self) -> bool {
+        2 * short.count >= self.count && (short.total.is_some() || self.total.is_none())
+    }
+
     /// The shown amounts, each with its stack.
     fn shown(&self) -> &[(usize, Split)] {
         &self.amounts[..self.count]
@@ -686,12 +706,19 @@ impl Place {
         Some(BarSpan { lo, hi, far })
     }
 
+    /// The room across the plot before `slot` and past it, less
+    /// [`CARD_GAP`].
+    fn side_rooms(self, slot: (f32, f32)) -> [f32; 2] {
+        [slot.0 - CARD_GAP, self.cross - slot.1 - CARD_GAP]
+    }
+
     /// Where a card of `cross_long` fits beside `slot` on either side, if
     /// anywhere.
     fn beside(self, slot: (f32, f32), cross_long: f32) -> Option<f32> {
-        if slot.1 + CARD_GAP + cross_long <= self.cross {
+        let [before, past] = self.side_rooms(slot);
+        if cross_long <= past {
             Some(self.keep(slot.1 + CARD_GAP, cross_long, self.cross))
-        } else if slot.0 - CARD_GAP - cross_long >= 0.0 {
+        } else if cross_long <= before {
             Some(self.keep(slot.0 - CARD_GAP - cross_long, cross_long, self.cross))
         } else {
             None
@@ -724,11 +751,12 @@ impl Place {
     /// Places a card of `card`'s size. Beside `slot` when either side fits,
     /// centred on the bars' far end along the value axis; otherwise along
     /// the value axis, clearing `span` (past its far end, or before it where
-    /// the plot ends). Where neither holds it, `refit_height` shortens it,
+    /// the plot ends). Where neither holds it, `refit_height` may shorten it,
     /// when at least `min_card_h` is free: an upright chart's to the room
     /// past or before the bars, a horizontal one's to the room beside the
-    /// slot. A category with no bar (`span` is `None`) has nothing to clear:
-    /// its card stands over its slot, in the middle.
+    /// slot. Not shortened, it covers the end of the bars that has more room
+    /// past it. A category with no bar (`span` is `None`) has nothing to
+    /// clear: its card stands over its slot, in the middle.
     fn place_card(
         self,
         slot: (f32, f32),
@@ -755,7 +783,8 @@ impl Place {
         let (_, room_lo, room_hi) = self.along_rooms(span);
         if self.turn(*card)[1] > room_lo.max(room_hi) {
             let room = if self.horizontal {
-                slot.0.max(self.cross - slot.1) - CARD_GAP
+                let [before, past] = self.side_rooms(slot);
+                before.max(past)
             } else {
                 room_lo.max(room_hi)
             };
@@ -1086,10 +1115,34 @@ mod tests {
             [200.0, 88.0],
             "under the slot, kept inside the plot"
         );
+        // Not shortened: whole, over the bar's end, across its slot.
         let mut card = tall;
-        let [_, y] = place.place_card(slot, None, &mut card, |_| unreachable!(), 24.0);
-        assert_eq!(card, tall, "no bar to clear");
-        assert!(y >= 0.0 && y + tall[1] <= 200.0);
+        let at = place.place_card(slot, Some(span), &mut card, |_| None, 24.0);
+        assert_eq!((card, at), (tall, [200.0, 0.0]));
+        let mut card = tall;
+        let at = place.place_card(slot, None, &mut card, |_| unreachable!(), 24.0);
+        assert_eq!((card, at), (tall, [100.0, 0.0]), "no bar to clear");
+    }
+
+    /// A card shortened to the whole room beside its slot stands there, at
+    /// every scale: the room and the test of what fits are the same sums.
+    #[test]
+    fn a_card_as_tall_as_the_room_beside_its_slot_fits_there() {
+        for px in [1.0, 1.25, 1.5, 2.0] {
+            for tall in 60..900 {
+                let height = tall as f32 / px;
+                let place = Place::new(Size::new(360.0, height), true, px);
+                for (cats, cat) in (2..=24).flat_map(|n| (0..n).map(move |cat| (n, cat))) {
+                    let slot = place.slot(cat, cats);
+                    let [before, past] = place.side_rooms(slot);
+                    let room = before.max(past);
+                    if room > 0.0 {
+                        let at = place.card_beside(slot, 300.0, [100.0, room]);
+                        assert!(at.is_some(), "{tall} px at {px}x, {cat} of {cats}");
+                    }
+                }
+            }
+        }
     }
 
     /// A horizontal short plot where the card fits neither above nor below

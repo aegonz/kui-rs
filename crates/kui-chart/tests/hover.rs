@@ -838,9 +838,9 @@ fn a_narrow_plot_places_the_card_without_covering_the_bar() {
 }
 
 /// On a horizontal chart a card that fits neither under nor over its
-/// category's slot, nor past its bars, lists fewer stacks and stands beside
-/// the slot: whatever the category, it is inside the plot and covers none of
-/// its bars.
+/// category's slot, nor past its bars, lists fewer stacks, down to half of
+/// them, and stands beside the slot: on the board, whatever the category, it
+/// is inside the plot and covers none of its bars.
 #[test]
 fn a_horizontal_chart_s_card_covers_no_bar() {
     let shape = Shape {
@@ -857,7 +857,9 @@ fn a_horizontal_chart_s_card_covers_no_bar() {
             x0 >= 0.0 && y0 >= 0.0 && x1 <= w + 0.01 && y1 <= h + 0.01,
             "cat {cat}: card {card:?} outside {w}x{h}"
         );
-        for bar in bars_in_axis(&load, cat, true) {
+        let bars = bars_in_axis(&load, cat, true);
+        assert_eq!(bars.len(), 8, "cat {cat}: its bars");
+        for bar in bars {
             let [bx0, by0, bx1, by1] = bar.rect;
             assert!(
                 x1 <= bx0 || x0 >= bx1 || y1 <= by0 || y0 >= by1,
@@ -868,10 +870,39 @@ fn a_horizontal_chart_s_card_covers_no_bar() {
         let listed = (shapes_of(&load, READOUT).0.iter())
             .filter(|q| swatch(q))
             .count();
-        assert!(listed > 0, "cat {cat}: a card lists a stack");
+        assert!(listed >= 4, "cat {cat}: at least half its stacks");
         shortened += usize::from(listed < 8);
     }
-    assert!(shortened > 0, "the longest bars shorten their card");
+    assert!(shortened > 0, "a long bar shortens its card");
+}
+
+/// Where the room beside a horizontal chart's slot would leave a card less
+/// than half its stacks, the card stays whole: a long bar between two others
+/// still shows each amount and their total.
+#[test]
+fn a_horizontal_card_keeps_its_stacks_where_there_is_little_room() {
+    let shape = Shape {
+        horizontal: true,
+        ..Shape::bars(3, 2)
+    };
+    let mut data = board_cats(3, 2);
+    for k in 0..2 {
+        data.set_one(1, k, 10 * amount(1, k));
+    }
+    let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
+    for cat in 0..3 {
+        load.hover_on(cat);
+        let (quads, lines) = shapes_of(&load, READOUT);
+        let listed = quads.iter().filter(|q| swatch(q)).count();
+        assert_eq!(
+            (listed, lines.len()),
+            (2, 1),
+            "cat {cat}: both, and a total"
+        );
+        let (card, [w, h]) = load.card(0);
+        let [x0, y0, x1, y1] = card.expect("a card");
+        assert!(x0 >= 0.0 && y0 >= 0.0 && x1 <= w + 0.01 && y1 <= h + 0.01);
+    }
 }
 
 /// A category with no bar, on a plot too narrow for the card beside a slot,
@@ -938,8 +969,8 @@ fn a_short_plot_caps_card_lines_and_counts_the_rest() {
         );
         assert_eq!(lines.len(), 1, "cat {cat}: total rule");
         // As many as fit: one more line would pass the plot.
-        let mut mids = quads.iter().filter(|q| swatch(q)).map(|q| q.rect[1]);
-        let pitch = -mids.next().expect("a stack") + mids.next().expect("two stacks");
+        let mut tops = quads.iter().filter(|q| swatch(q)).map(|q| q.rect[1]);
+        let pitch = -tops.next().expect("a stack") + tops.next().expect("two stacks");
         assert!(y1 - y0 + pitch > h, "cat {cat}: room for a line more");
         let rule = lines[0].ab[1];
         let glyphs = readout_glyphs(&load);

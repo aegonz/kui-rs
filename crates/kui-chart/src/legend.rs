@@ -174,7 +174,8 @@ impl<S: State> Widget for LegendBar<S> {
 }
 
 /// Wraps entries of `sizes` into rows at most `max_w` wide, each row centred
-/// in the widest: the rows' size together, and each entry's `[x, y]`.
+/// in that width (in the widest row's with no bound): the rows' size
+/// together, and each entry's `[x, y]`.
 fn wrap_entries(sizes: &[Size], max_w: f32) -> (Size, [[f32; 2]; MAX_ENTRIES]) {
     let count = sizes.len().min(MAX_ENTRIES);
     let mut at = [[0.0; 2]; MAX_ENTRIES];
@@ -214,7 +215,7 @@ fn wrap_entries(sizes: &[Size], max_w: f32) -> (Size, [[f32; 2]; MAX_ENTRIES]) {
         .fold(0.0_f32, f32::max);
     let total_h: f32 = rows[..row_count].iter().map(|r| r.3).sum::<f32>()
         + row_count.saturating_sub(1) as f32 * ROW_GAP;
-    let avail = widest.min(max_w);
+    let avail = if max_w.is_finite() { max_w } else { widest };
     let mut y = 0.0_f32;
     for &(start, end, rw, rh) in &rows[..row_count] {
         let mut x = ((avail - rw) / 2.0).max(0.0);
@@ -281,12 +282,18 @@ impl<S: State> Body for LegendBarBody<S> {
             }
             next = cx.next_sibling(child);
         }
-        c.constrain(wrap_entries(&sizes[..count], c.max.width).0)
+        let rows = wrap_entries(&sizes[..count], c.max.width).0;
+        let width = if c.max.width.is_finite() {
+            c.max.width
+        } else {
+            rows.width
+        };
+        c.constrain(Size::new(width, rows.height))
     }
 
     /// Wraps again, from the sizes the entries took, within the width the
-    /// bar took: that of its widest row, so the rows are Measure's. Measure
-    /// keeps nothing for it: a parent may ask the chart's size under
+    /// bar took, which is the one its Measure wrapped within: the same rows.
+    /// Measure keeps nothing for it: a parent may ask the chart's size under
     /// another width and not take it.
     fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let mut entries = [None; MAX_ENTRIES];
@@ -301,9 +308,7 @@ impl<S: State> Body for LegendBarBody<S> {
             }
             next = cx.next_sibling(child);
         }
-        // Sizes are on the device grid; the sum of a row's is so to float
-        // noise alone.
-        let (_, at) = wrap_entries(&sizes[..count], cx.size().width + 0.01);
+        let (_, at) = wrap_entries(&sizes[..count], cx.size().width);
         for (child, [x, y]) in entries.iter().flatten().zip(at) {
             cx.place(*child, x, y);
         }
@@ -352,9 +357,7 @@ mod tests {
         assert!(at[0][0] < at[1][0]);
         assert!(at[2][1] > at[0][1]);
         assert!(at[4][1] > at[2][1]);
-        assert_eq!(at[4][0], 56.0, "a short row is centred");
-        // The width the bar then takes, its widest row's, wraps the same.
-        assert_eq!(wrap_entries(&sizes, total.width).1, at);
+        assert_eq!((at[0][0], at[4][0]), (19.0, 75.0), "each row is centred");
         let (one, _) = wrap_entries(&sizes, f32::INFINITY);
         assert_eq!(
             one,
