@@ -1045,6 +1045,45 @@ fn a_page_gives_no_focus_to_a_node_that_sleeps_on() {
     assert_eq!(w.focused(), None);
 }
 
+/// A page woken by a Build that leaves it out of its Measure is awake and
+/// laid out nowhere. At the re-test after that frame, with a frame wanted,
+/// the node it kept gets no focus on trust (a restore is never taken on
+/// trust): the focus stays on none. The control: the same page measured in
+/// that frame is shown, and its node takes the focus back.
+#[test]
+fn a_woken_page_gives_no_focus_to_a_node_it_does_not_show() {
+    for laid_out in [false, true] {
+        let (mut w, [first, ..]) = Window::fields();
+        let reader = w.row(1, BUILD, Reads::Tick);
+        w.frame();
+        w.click(2.0, 2.0);
+        assert_eq!(w.focused(), Some(first));
+        w.show(1);
+        assert_eq!(w.focused(), None, "it fell as its page slept");
+        // The deck's next Build wakes the first page while it shows the
+        // second; its Measure leaves the first out, unless `laid_out`.
+        w.deck(|deck| {
+            deck.blinks = true;
+            deck.wrong = laid_out;
+        });
+        let deck = w.deck;
+        w.phases
+            .lease()
+            .dirty(deck, LaneBits::from_bits(1 << BUILD));
+        w.delta.reset();
+        let _ = w.phases.frame(false, &mut w.delta);
+        w.tick(1);
+        assert!(w.phases.wants_frame(), "a write waits for {reader:?}");
+        assert!(!w.asleep(first), "awake");
+        let hidden = super::dispatch::hidden(&w.phases.tree, first);
+        assert_eq!(hidden, !laid_out, "hidden, unless laid out");
+        assert!(w.phases.tree.page_focus_waits(), "a restore waits");
+        w.phases.rehover(std::time::Instant::now());
+        let back = laid_out.then_some(first);
+        assert_eq!(w.focused(), back, "laid out: {laid_out}");
+    }
+}
+
 /// A page put to sleep and woken in one Build was never hidden: the focus
 /// it keeps from a field the user left stays on nothing, in that frame and
 /// at a later layout.

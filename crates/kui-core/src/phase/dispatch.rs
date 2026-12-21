@@ -239,9 +239,11 @@
 //! and is no Tab stop. A focus asked for it lands only while a frame is
 //! wanted, on trust: that frame may show it (a handler shows a tab's page
 //! and focuses its field in one input), and the re-test after it judges
-//! it. A node mounted since the last frame awaits its first layout: it is
-//! a Tab stop and takes the focus unless an ancestor is hidden, and once a
-//! frame has passed it over without measuring it, it is hidden. At the
+//! it. That trust is for a move only: a restore never lands on a hidden
+//! node ([`Phases::take_asked`]). A node mounted since the last frame
+//! awaits its first layout: it is a Tab stop and takes the focus unless an
+//! ancestor is hidden, and once a frame has passed it over without
+//! measuring it, it is hidden. At the
 //! hover re-test after a frame that hid a node, or while the focus has no
 //! layout ([`Phases::rehover`]), input that a hidden node holds ends as on
 //! its unmount, and the node, still
@@ -898,8 +900,8 @@ enum Asked {
     To(NodeId, FocusCause),
     /// No node focused.
     Clear,
-    /// A closed pop-up's focus back to this node, unless the focus moves
-    /// before it lands (a press focused a field outside), which drops it
+    /// A closed pop-up's focus, or a woken page's, back to this node,
+    /// unless the focus moves before it lands (a press focused a field outside), which drops it
     /// ([`Phases::restore_focus`]). Kept to a node, so `Phases` keeps its
     /// size.
     Restore(NodeId),
@@ -2505,12 +2507,19 @@ impl Phases {
 
     /// The focus asked for: to its node if that node is still mounted and
     /// `FOCUSABLE` (else nothing changes), or to none. A hidden node takes
-    /// it on trust, and only while a frame is wanted, which may show it:
-    /// the re-test after that frame judges it ([`Self::check_hidden`]). The
-    /// trust sees only a show that frame lays out (not one a cell written
-    /// from another thread brings later), and a node it does not show
-    /// loses the focus to its deepest shown `FOCUSABLE` ancestor, not back
-    /// to the node that had it before the ask.
+    /// a move on trust, and only while a frame is wanted, which may show
+    /// it: the re-test after that frame judges it ([`Self::check_hidden`]).
+    /// The trust sees only a show that frame lays out (not one a cell
+    /// written from another thread brings later), and a node it does not
+    /// show loses the focus to its deepest shown `FOCUSABLE` ancestor, not
+    /// back to the node that had it before the ask. A restore (a pop-up's
+    /// close, a sheet opening over a menu, a page that woke giving its
+    /// focus back) is never taken on trust: only a node that is not
+    /// hidden takes it (shown, or awaiting its first layout under no
+    /// hidden ancestor), and a hidden one takes nothing. A pop-up's close
+    /// keeps Tab's place for that case (`keep_tab_place`); a page that
+    /// woke keeps none of its own, so Tab starts over unless an earlier
+    /// close's place still stands.
     pub(super) fn take_asked(&mut self, stamp: Stamp, now: Instant) {
         // Nothing asked returns at once, the common case: a focus in a
         // fading pop-up always has an ask waiting, its retire's at least.
