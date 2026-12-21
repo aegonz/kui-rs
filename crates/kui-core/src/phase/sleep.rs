@@ -15,7 +15,9 @@
 //!
 //! **Its records** go at once, without its Paints: they are taken out of the
 //! painter ([`crate::paint::Painter::clear`]), whatever a body would draw at
-//! the size of a hidden node.
+//! the size of a hidden node. Its segment roots keep their origin rows, which
+//! a move above the page while it sleeps does not reach: the wake queues
+//! each one, written at publish if its value changed.
 //!
 //! **Its layout** is forgotten as a hidden subtree's is
 //! (`super::measure::unmeasure_unvisited`): a wake's parent measures it
@@ -36,7 +38,7 @@ use super::overlay::Overlay;
 use super::scope::within;
 use super::{BuildCx, MEASURE, PAINT, PLACE, SEMANTICS, Tree, check_mark, dirty};
 use crate::layout::Constraints;
-use crate::node::{LaneBits, NodeId, NodeRef, NodeTable};
+use crate::node::{LaneBits, NodeFlags, NodeId, NodeRef, NodeTable};
 
 /// On every node of a sleeping subtree, beside its lanes' bits.
 pub(super) const ASLEEP: LaneBits = LaneBits::from_bits(1 << 6);
@@ -248,6 +250,17 @@ impl Tree {
             work.awake_grew = true;
         }
         for &node in &walk {
+            // A segment root's origin row may be stale: a move above it
+            // while it slept walked no sleeping node (`Phases::paint_moves`),
+            // and its own offset, unchanged, lists no move when it is
+            // placed again. Its row is written at publish if its value
+            // changed.
+            if table
+                .node(node)
+                .is_some_and(|at| at.flags().contains(NodeFlags::ORIGIN))
+            {
+                paint.queue_origin(node);
+            }
             let lanes = table.lanes_mut(node).expect("a walk's node");
             *lanes = LaneBits::NONE;
             let clean = work.unpark(node);

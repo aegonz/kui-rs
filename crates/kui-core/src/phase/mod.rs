@@ -5039,7 +5039,8 @@ impl Phases {
                 let node = tree.table.node(id).expect("a preorder walks mounted nodes");
                 if node.lanes().contains(sleep::ASLEEP) || !tree.entries[id.index() as usize].paints
                 {
-                    // Sleeping subtrees hold no records, and nothing below a
+                    // Sleeping subtrees hold no records (their roots' origin
+                    // rows are queued when they wake), and nothing below a
                     // non-painting node paints.
                     nodes.skip_children();
                     continue;

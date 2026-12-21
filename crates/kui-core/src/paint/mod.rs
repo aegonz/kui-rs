@@ -1415,6 +1415,25 @@ impl Painter {
         })
     }
 
+    /// Whether `id` is a segment root whose origin row, with no write
+    /// queued, does not hold what its layout gives now: never written, or
+    /// written with another value (the sleep tests' check that a wake
+    /// leaves no stale row).
+    #[cfg(test)]
+    pub(crate) fn origin_differs(
+        &self,
+        id: NodeId,
+        table: &NodeTable,
+        rects: &[[f32; 4]],
+        scale: f32,
+    ) -> bool {
+        let Some(dir) = self.entry(id).filter(|dir| !dir.origin_queued) else {
+            return false;
+        };
+        self.origin_local(id, table, rects, scale)
+            .is_some_and(|(_, _, value)| !dir.origin_written || dir.origin_value != value)
+    }
+
     /// The Paint of `id` when its entry keeps everything its spot needs: a
     /// segment root, or a node whose base is kept at `scale`. `paint`
     /// records into the scratch at that spot, and the records are cut off
