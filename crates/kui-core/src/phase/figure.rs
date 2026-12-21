@@ -23,6 +23,16 @@
 //! table or a mark lands. A mark the face refuses sends the affix that
 //! holds it apart (one move, on the landing frame, which measures again)
 //! and a body that holds it to the shaper.
+//!
+//! **Right-to-left affixes.** A figure whose prefix or suffix holds
+//! right-to-left text ([`Figure::has_rtl_affix`]: ar_EG's sign `ALM -`, its
+//! percent sign, the RLM before its money, an Arabic currency or day
+//! period) is not three parts from the left: the bidi algorithm orders it
+//! (UAX #9), so ar_EG's minus lands right of the digits and its percent
+//! sign, currency and day period left of them. The shaper draws such a
+//! figure whole, as one text, as [`PaintCx::text`] would draw it written
+//! out, and its decimal mark is where that text's caret stops put it. It
+//! takes no table, so a landing moves nothing either.
 
 use kui_locale::{Figure, codes};
 use kui_records::{AA_PAD_PX, GlyphRec, Paint, RowIndex, Run, SNAP_PAD_PX, SlotRef, flags};
@@ -64,8 +74,14 @@ const _: () = assert!(
 );
 const _: () = assert!(kui_locale::AFFIX_MAX <= 24, "an affix's key holds 24 bytes");
 
-/// The UTF-8 a body of [`MAX_NUM_BYTES`] codes takes at most.
-const WRITTEN_MAX: usize = 3 * MAX_NUM_BYTES;
+/// The UTF-8 the shaper draws for a figure at most: a body of
+/// [`MAX_NUM_BYTES`] codes, three bytes each, or a whole figure as the
+/// locale writes it ([`kui_locale::UTF8_MAX`], [`Route::Whole`]).
+const WRITTEN_MAX: usize = kui_locale::UTF8_MAX;
+const _: () = assert!(
+    3 * MAX_NUM_BYTES <= WRITTEN_MAX,
+    "a body's codes fit the written text"
+);
 /// The glyphs a figure draws at most: a body's, and two affixes'.
 const FIGURE_GLYPHS: usize = MAX_NUM_BYTES + 2 * AFFIX_EACH;
 /// The underline cuts a figure takes at most: a body's, and two affixes'.
@@ -471,6 +487,10 @@ pub(super) enum Route {
     Table(PlacedNumeric),
     /// The shaper.
     Shaped,
+    /// The shaper, the whole figure as one text: an affix holds
+    /// right-to-left text ([`Figure::has_rtl_affix`]), so the bidi
+    /// algorithm orders the parts.
+    Whole,
     /// Nothing: the style is past the engine's table (counted).
     Unknown,
 }
@@ -495,6 +515,9 @@ fn route(
     let joins = figure.joins();
     let (text_style, table) = match text::resolve_numeric(&wt.engine, style) {
         NumericStyle::Unknown => return Route::Unknown,
+        // An affix joins only when it is written in marks, which are never
+        // right-to-left: a figure whose affixes all join skips the scan.
+        _ if joins != [true; 2] && figure.has_rtl_affix() => return route_whole(parts),
         NumericStyle::Ineligible => {
             parts.join(figure, joins);
             return Route::Shaped;
@@ -517,6 +540,17 @@ fn route(
         return Route::Table(info);
     }
     route_refused(wt, node, ask, figure, style, scale, parts, placed)
+}
+
+/// [`route`] for a figure whose affix holds right-to-left text: the
+/// shaper draws it whole, both affixes with the body (so none is drawn
+/// apart: `parts.joins`), whatever the style's table holds, so it waits for
+/// nothing.
+#[cold]
+#[inline(never)]
+fn route_whole(parts: &mut Parts) -> Route {
+    parts.joins = [true; 2];
+    Route::Whole
 }
 
 /// Ask for the proof of each mark in `codes` ([`TextEngine::numeric_mark`]:
@@ -638,6 +672,23 @@ fn pen(placed: &[GlyphPlace], at: usize) -> f32 {
     )
 }
 
+/// The text the shaper draws for `figure` on `route` (not the table's),
+/// into `out`, and the byte its decimal mark starts at (the body's end
+/// when it has none): its body with each joined affix ([`Parts::write`]),
+/// or for [`Route::Whole`] the whole figure as the locale writes it.
+fn written<'o>(
+    route: &Route,
+    figure: &Figure,
+    parts: &Parts,
+    out: &'o mut [u8; WRITTEN_MAX],
+) -> (&'o str, usize) {
+    if matches!(route, Route::Whole) {
+        (figure.write_utf8(out), figure.decimal_byte())
+    } else {
+        parts.write(figure, out)
+    }
+}
+
 /// `figure`'s size in `style` at `scale` (see [`MeasureCx::figure_size`]),
 /// in device pixels; `None` for a style past the engine's table.
 fn measure_figure(
@@ -674,7 +725,7 @@ fn measure_figure(
         }
         _ => {
             let mut out = [0; WRITTEN_MAX];
-            let (written, decimal_byte) = parts.write(figure, &mut out);
+            let (written, decimal_byte) = written(&route, figure, &parts, &mut out);
             let WindowText {
                 engine,
                 node_shapes,
@@ -727,7 +778,10 @@ impl MeasureCx<'_> {
     /// table, or for digits that are not Latin, the body is shaped,
     /// unbounded, through the node's shape path: the same geometry, so
     /// the figure does not move when its table lands. A pending table or
-    /// mark makes the node measure again when it lands.
+    /// mark makes the node measure again when it lands. A figure whose
+    /// affix holds right-to-left text ([`Figure::has_rtl_affix`]) is
+    /// shaped whole, as one text, in the order the bidi algorithm gives
+    /// its parts.
     ///
     /// An unknown style, or a window with no text engine, measures
     /// [`FigureSize::NONE`] (counted as [`Self::numeric`]'s are); a debug
@@ -951,7 +1005,8 @@ impl PaintCx<'_> {
     /// as [`MeasureCx::figure_size`] measures it: its prefix apart, its
     /// body and its suffix apart in one glyph run (on the colour pipeline
     /// when an affix comes from a colour face), with no shape once its
-    /// table and the affixes are warm. A decorated style draws its lines
+    /// table and the affixes are warm; a figure whose affix holds
+    /// right-to-left text, shaped whole. A decorated style draws its lines
     /// across the whole figure, the underline cut by each part's ink.
     ///
     /// # Panics
@@ -1008,7 +1063,9 @@ impl PaintCx<'_> {
                     at, &parts, &apart, info, &placed, style, decoration, align, paint,
                 );
             }
-            _ => self.figure_shaped(at, figure, &parts, &apart, style, decoration, align, paint),
+            _ => self.figure_shaped(
+                at, &route, figure, &parts, &apart, style, decoration, align, paint,
+            ),
         }
     }
 
@@ -1122,6 +1179,7 @@ impl PaintCx<'_> {
     fn figure_shaped(
         &mut self,
         at: [f32; 2],
+        route: &Route,
         figure: &Figure,
         parts: &Parts,
         apart: &[Option<Affix>; 2],
@@ -1133,7 +1191,7 @@ impl PaintCx<'_> {
         let (scale, base, row, recheck, node) =
             (self.scale, self.base, self.row, self.recheck, self.node);
         let mut out = [0; WRITTEN_MAX];
-        let (written, _) = parts.write(figure, &mut out);
+        let (written, _) = written(route, figure, parts, &mut out);
         let Some(wt) = self.text.as_deref_mut() else {
             return;
         };

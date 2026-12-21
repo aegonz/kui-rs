@@ -210,6 +210,53 @@ const fn in_marks(bytes: &[u8; AFFIX_MAX], len: usize) -> bool {
     true
 }
 
+/// The byte at `at` of `bytes[..len]`, 0 past its end.
+const fn byte_at(bytes: &[u8; AFFIX_MAX], len: usize, at: usize) -> u8 {
+    if at < len { bytes[at] } else { 0 }
+}
+
+/// Whether `bytes[..len]` holds right-to-left text: a character of a
+/// right-to-left block (Hebrew, Arabic, Syriac, Thaana, N'Ko, Samaritan,
+/// Mandaic and their extensions, U+0590 to U+08FF; the Hebrew and Arabic
+/// presentation forms; the right-to-left blocks past the BMP, U+10800 to
+/// U+10FFF and U+1E800 to U+1EFFF) or a right-to-left mark, embedding,
+/// override or isolate (U+200F, U+202B, U+202E, U+2067). Read on the UTF-8
+/// bytes, with no decoding: a continuation byte (0x80 to 0xBF) is never one
+/// of the lead bytes it looks for. A few code points of those blocks are
+/// not strong right-to-left characters (Hebrew points, Arabic-Indic
+/// digits); counting them costs a shape, never a wrong order.
+const fn holds_rtl(bytes: &[u8; AFFIX_MAX], len: usize) -> bool {
+    let len = if len < AFFIX_MAX { len } else { AFFIX_MAX };
+    let mut i = 0;
+    while i < len {
+        let (b1, b2) = (byte_at(bytes, len, i + 1), byte_at(bytes, len, i + 2));
+        let rtl = match bytes[i] {
+            // U+0590..=U+07FF (U+061C ARABIC LETTER MARK too).
+            0xd6 => b1 >= 0x90,
+            0xd7..=0xdf => true,
+            // U+0800..=U+08FF.
+            0xe0 => matches!(b1, 0xa0..=0xa3),
+            // U+200F, U+202B, U+202E; U+2067.
+            0xe2 => (b1 == 0x80 && matches!(b2, 0x8f | 0xab | 0xae)) || (b1 == 0x81 && b2 == 0xa7),
+            // U+FB1D..=U+FDFF; U+FE70..=U+FEFC.
+            0xef => {
+                (b1 == 0xac && b2 >= 0x9d)
+                    || matches!(b1, 0xad..=0xb7 | 0xba)
+                    || (b1 == 0xb9 && b2 >= 0xb0)
+                    || (b1 == 0xbb && b2 <= 0xbc)
+            }
+            // U+10800..=U+10FFF; U+1E800..=U+1EFFF.
+            0xf0 => matches!(b1, 0x90 | 0x9e) && b2 >= 0xa0,
+            _ => false,
+        };
+        if rtl {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 impl Figure {
     /// The figure of a value KUI cannot show (past `i64` once rounded, a
     /// scale past [`MAX_SCALE`](crate::MAX_SCALE)): `--`, as kui-core's
@@ -290,6 +337,21 @@ impl Figure {
         ]
     }
 
+    /// Whether the prefix or the suffix holds right-to-left text: a letter
+    /// of a right-to-left script or a right-to-left mark (ar_EG's sign
+    /// `ALM -`, its percent sign `٪ ALM`, the RLM before its money, an
+    /// Arabic currency symbol or day period). Such a figure is ordered by
+    /// the bidi algorithm as one text (UAX #9: ar_EG's minus lands right of
+    /// the digits, its percent sign and currency left of them), so what
+    /// draws it shapes it whole rather than its parts apart. An affix that
+    /// [`Self::joins`] is written in marks, never right-to-left.
+    #[inline]
+    #[must_use]
+    pub const fn has_rtl_affix(&self) -> bool {
+        holds_rtl(&self.prefix, self.prefix_len as usize)
+            || holds_rtl(&self.suffix, self.suffix_len as usize)
+    }
+
     /// The digit system the body's codes are written in.
     #[must_use]
     pub const fn digits(&self) -> DigitSystem {
@@ -301,6 +363,18 @@ impl Figure {
     #[must_use]
     pub const fn decimal_at(&self) -> usize {
         self.decimal as usize
+    }
+
+    /// Where the decimal mark starts in the text [`Self::write_utf8`]
+    /// writes, in bytes; where the body ends when it has none.
+    #[must_use]
+    pub fn decimal_byte(&self) -> usize {
+        let before = &self.body()[..self.decimal_at().min(self.body().len())];
+        let body: usize = before
+            .iter()
+            .map(|&code| self.digits.char(code).len_utf8())
+            .sum();
+        self.prefix_bytes().len() + body
     }
 
     /// The figure as the locale writes it, in `out`: the parts copied as
@@ -440,6 +514,120 @@ mod tests {
             assert_eq!(in_marks(&buf, bytes.len()), expected, "{bytes:02x?}");
         }
         assert!(!in_marks(&[b'-'; AFFIX_MAX], AFFIX_MAX + 1));
+    }
+
+    /// The right-to-left blocks and controls `holds_rtl` counts, by code
+    /// point: the reference the byte scan is held to.
+    fn rtl_reference(c: char) -> bool {
+        matches!(
+            u32::from(c),
+            0x0590..=0x08ff
+                | 0x200f
+                | 0x202b
+                | 0x202e
+                | 0x2067
+                | 0xfb1d..=0xfdff
+                | 0xfe70..=0xfefc
+                | 0x1_0800..=0x1_0fff
+                | 0x1_e800..=0x1_efff
+        )
+    }
+
+    #[test]
+    fn holds_rtl_agrees_with_its_blocks_for_every_char() {
+        for c in '\0'..=char::MAX {
+            let mut buf = [0_u8; AFFIX_MAX];
+            let len = c.encode_utf8(&mut buf).len();
+            assert_eq!(
+                holds_rtl(&buf, len),
+                rtl_reference(c),
+                "char U+{:04X}",
+                u32::from(c),
+            );
+            // Behind marks and Latin text, and cut short: a lead byte whose
+            // continuation is past the length reads nothing past it.
+            let mut text = [0_u8; AFFIX_MAX];
+            let head = "-\u{a0}CHF ".as_bytes();
+            text[..head.len()].copy_from_slice(head);
+            let at = head.len();
+            text[at..at + len].copy_from_slice(&buf[..len]);
+            assert_eq!(holds_rtl(&text, at + len), rtl_reference(c));
+            assert!(!holds_rtl(&text, at), "U+{:04X}", u32::from(c));
+            if len > 1 {
+                assert_eq!(
+                    holds_rtl(&text, at + 1),
+                    matches!(buf[0], 0xd7..=0xdf),
+                    "U+{:04X} cut after its lead byte",
+                    u32::from(c)
+                );
+            }
+        }
+        assert!(!holds_rtl(&[0xd8; AFFIX_MAX], 0));
+        assert!(holds_rtl(&[0xd8; AFFIX_MAX], AFFIX_MAX + 1));
+    }
+
+    #[test]
+    fn a_figure_knows_its_right_to_left_affixes() {
+        use crate::testing::{FIXTURE_IDS, fixture};
+        use crate::{Currency, Fixed, Fmt, Locale};
+        for id in FIXTURE_IDS {
+            let loc = Locale::from_raw(&fixture(id).raw).0;
+            let arabic = id.starts_with("ar_");
+            let own = loc.currency();
+            for (what, fmt, rtl) in [
+                ("positive", Fmt::number(Fixed::new(12_345, 1)), false),
+                ("negative", Fmt::number(Fixed::new(-12_345, 1)), arabic),
+                ("percent", Fmt::percent(Fixed::new(1_234, 4)), arabic),
+                ("money", Fmt::money(Fixed::new(123_456, 2), own), arabic),
+                (
+                    "USD",
+                    Fmt::money(Fixed::new(-123_456, 2), Currency::code(*b"USD")),
+                    arabic,
+                ),
+            ] {
+                let figure = fmt.figure(&loc);
+                assert_eq!(figure.has_rtl_affix(), rtl, "{id} {what}: {figure:?}");
+                if figure.has_rtl_affix() {
+                    assert_ne!(figure.joins(), [true, true], "{id} {what}");
+                }
+            }
+        }
+        assert!(!Figure::PLACEHOLDER.has_rtl_affix());
+    }
+
+    #[test]
+    fn the_decimal_byte_is_where_the_written_decimal_mark_starts() {
+        use crate::testing::fixture;
+        use crate::{Currency, Fixed, Fmt, Locale};
+        for (id, fmt, mark) in [
+            ("en_US", Fmt::number(Fixed::new(-12_345, 1)), Some('.')),
+            (
+                "ar_EG",
+                Fmt::number(Fixed::new(-12_345, 1)),
+                Some('\u{66b}'),
+            ),
+            (
+                "ar_EG",
+                Fmt::money(Fixed::new(123_456, 2), Currency::code(*b"EGP")),
+                Some('\u{66b}'),
+            ),
+            ("fr_FR", Fmt::percent(Fixed::new(1_234, 4)), Some(',')),
+            ("ar_EG", Fmt::number(Fixed::new(-12, 0)), None),
+            ("en_US", Fmt::percent(Fixed::new(12, 2)), None),
+        ] {
+            let figure = fmt.figure(&Locale::from_raw(&fixture(id).raw).0);
+            let mut out = [0; UTF8_MAX];
+            let text = figure.write_utf8(&mut out);
+            let at = figure.decimal_byte();
+            match mark {
+                Some(mark) => assert!(text[at..].starts_with(mark), "{id} {text:?} {at}"),
+                None => assert_eq!(
+                    at,
+                    text.len() - figure.suffix_bytes().len(),
+                    "{id} {text:?}: the body's end"
+                ),
+            }
+        }
     }
 
     #[test]
