@@ -31,7 +31,7 @@ use kui_oracle::OracleTolerance;
 use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry};
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 use kui_text::testing::plex_sans_with;
-use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_theme_rubber::{DARK_TITANIUM, RUBBER_GLYPHS, THEME};
 use kui_types::Color;
 use kui_widgets::{
@@ -135,7 +135,6 @@ struct FullRa0Scene {
     body: StyleId,
     value: StyleId,
     caption: StyleId,
-    field: StyleId,
 }
 
 impl FullRa0Scene {
@@ -168,13 +167,13 @@ impl FullRa0Scene {
                             ui.grid(&FORM_COLUMNS).gap(10.0).show(|ui| {
                                 ui.add(Label::text("Name", self.caption).ink(Token::Muted));
                                 ui.add(
-                                    TextField::of(FormModel::name(form), self.field)
+                                    TextField::of(FormModel::name(form), self.body)
                                         .placeholder("Untitled")
                                         .width(220.0),
                                 );
                                 ui.add(Label::text("Note", self.caption).ink(Token::Muted));
                                 ui.add(
-                                    TextField::of(FormModel::note(form), self.field)
+                                    TextField::of(FormModel::note(form), self.body)
                                         .placeholder("Optional")
                                         .width(220.0),
                                 );
@@ -491,11 +490,9 @@ fn verify_full_scene_at_scale(scale: f32) {
     let lib = fonts();
     let mut declared = DeclaredStyles::new();
     let heading = declared.declare(&TextStyle::default().font_size(18.0).bold().max_lines(1));
-    let line = TextStyle::default().font_size(14.0).max_lines(1);
-    let body = declared.declare(&line);
+    let body = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
     let value = declared.declare(&TextStyle::default().font_size(16.0).bold().max_lines(1));
     let caption = declared.declare(&TextStyle::default().font_size(12.0).max_lines(1));
-    let field = declared.declare(&line.overflow(TextOverflow::Visible));
     let cfg = Config::default().with_text(TextConfig::new(Arc::clone(&lib), declared));
     let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -520,7 +517,6 @@ fn verify_full_scene_at_scale(scale: f32) {
             body,
             value,
             caption,
-            field,
         },
     ));
 

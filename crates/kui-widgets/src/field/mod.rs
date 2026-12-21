@@ -82,7 +82,7 @@ use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 use kui_text::edit::{
     Applied, Composition, Edit, EditBuffer, PlainLine, Selection, grapheme_starts,
 };
-use kui_text::{ShapedText, StyleId, TextEngine, TextOverflow};
+use kui_text::{ShapedText, StyleId, TextEngine};
 use kui_types::Rect;
 
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
@@ -826,20 +826,20 @@ impl<S: CoreState> FieldSource for LensAtMut<S, FieldState> {
 ///
 /// Construct with [`TextField::new`] (standalone `StateId<FieldState>`) or
 /// [`TextField::of`] (a [`FieldState`] field inside an app form's `state!`
-/// struct). `style` must be a declared [`StyleId`] of one line that is never
-/// cut (`TextStyle::default().max_lines(1).overflow(TextOverflow::Visible)`:
-/// the field scrolls its line, so the default ellipsis would cut the text
-/// it edits); this contract is enforced in both debug and release builds when
-/// the field measures.
+/// struct). `style` is any declared [`StyleId`] of one line, a label's too
+/// (`TextStyle::default().single_line()`): the field scrolls its line, so it
+/// draws the text it edits whole, whatever the style does with a line too
+/// long for its box. Its placeholder keeps the style's cut. A style that may
+/// wrap is refused, in debug and release builds alike, when the field
+/// measures.
 ///
 /// ```
 /// use kui_core::phase::{Config, Phases};
-/// use kui_text::{DeclaredStyles, TextOverflow, TextStyle};
+/// use kui_text::{DeclaredStyles, TextStyle};
 /// use kui_widgets::{FieldState, TextField};
 ///
 /// let mut declared = DeclaredStyles::new();
-/// let line = TextStyle::default().font_size(14.0).max_lines(1);
-/// let style = declared.declare(&line.overflow(TextOverflow::Visible));
+/// let style = declared.declare(&TextStyle::default().font_size(14.0).single_line());
 /// let mut phases = Phases::new(Config::default(), || {}, ());
 /// let field_st = phases.lease().insert_state(FieldState::new);
 ///
@@ -854,7 +854,7 @@ impl<S: CoreState> FieldSource for LensAtMut<S, FieldState> {
 pub struct TextField<Src = StateId<FieldState>, OnChg = (), OnSub = (), OnBlur = ()> {
     /// Window-scoped editing state handle or lens.
     pub source: Src,
-    /// Declared single-line text style that is never cut ([`TextOverflow::Visible`]).
+    /// Declared text style of one line, as a label's.
     pub style: StyleId,
     /// Optional placeholder shown in [`Token::MutedDim`] when text is empty.
     pub placeholder: Option<Text>,
@@ -990,12 +990,11 @@ impl<Src, OnChg, OnSub, OnBlur> TextField<Src, OnChg, OnSub, OnBlur> {
     ///
     /// ```
     /// use kui_core::phase::{Config, Phases};
-    /// use kui_text::{DeclaredStyles, TextOverflow, TextStyle};
+    /// use kui_text::{DeclaredStyles, TextStyle};
     /// use kui_widgets::{FieldState, TextField};
     ///
     /// let mut declared = DeclaredStyles::new();
-    /// let line = TextStyle::default().font_size(14.0).max_lines(1);
-    /// let style = declared.declare(&line.overflow(TextOverflow::Visible));
+    /// let style = declared.declare(&TextStyle::default().font_size(14.0).single_line());
     /// let mut phases = Phases::new(Config::default(), || {}, ());
     /// let password = phases.lease().insert_state(FieldState::new);
     ///
@@ -1090,12 +1089,11 @@ impl<Src, OnChg, OnSub, OnBlur> TextField<Src, OnChg, OnSub, OnBlur> {
     /// ```
     /// use kui_core::layout::{Align, EdgeInsets};
     /// use kui_core::phase::{Config, Phases};
-    /// use kui_text::{DeclaredStyles, TextOverflow, TextStyle};
+    /// use kui_text::{DeclaredStyles, TextStyle};
     /// use kui_widgets::{FieldState, TextField};
     ///
     /// let mut declared = DeclaredStyles::new();
-    /// let line = TextStyle::default().font_size(13.0).max_lines(1);
-    /// let style = declared.declare(&line.overflow(TextOverflow::Visible));
+    /// let style = declared.declare(&TextStyle::default().font_size(13.0).single_line());
     /// let mut phases = Phases::new(Config::default(), || {}, ());
     /// let cell = phases.lease().insert_state(FieldState::new);
     ///
@@ -2531,11 +2529,10 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let field = rd.widget::<TextField<Src, OnChg, OnSub, OnBlur>>();
         assert!(
-            cx.text_style(field.style).is_none_or(|s| {
-                s.shape.max_lines == 1 && s.shape.overflow != TextOverflow::Ellipsis
-            }),
-            "TextField requires a single-line StyleId that is never cut \
-             (`TextStyle::default().max_lines(1).overflow(TextOverflow::Visible)`)"
+            cx.text_style(field.style)
+                .is_none_or(|s| s.shape.max_lines == 1),
+            "TextField takes a text style of one line \
+             (`TextStyle::default().single_line()`)"
         );
         // A bare field has its own insets and no minimum, and reads no part.
         let (insets, min) = match field.bare {
@@ -2696,7 +2693,9 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
                 } else {
                     Token::MutedDim
                 };
-                cx.text_str(
+                // Whole, whatever the style cuts at a width: the row clips
+                // it, and the caret's stops are the whole line's.
+                cx.text_str_unbounded(
                     [left + shift, center_y],
                     drawn,
                     field.style,
@@ -2706,12 +2705,16 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
             } else if let Some(ref placeholder) = field.placeholder
                 && !placeholder.is_empty()
             {
-                // Anchored by the alignment, as a label is: it has no stops.
+                // Anchored by the alignment and cut as the style says, as a
+                // label is: it has no stops and does not scroll. Cut at the
+                // row that clips it, not at the parent's width, so the
+                // ellipsis shows.
                 let x = left + field.align.to_factor() * inner_w;
-                cx.text_str(
+                cx.text_str_within(
                     [x, center_y],
                     placeholder.as_str(),
                     field.style,
+                    inner_w_px / scale,
                     Align2::new(field.align, Align::Center),
                     look.paint(Token::MutedDim),
                 );
@@ -2976,6 +2979,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
 
 #[cfg(test)]
 mod tests {
+    use kui_text::TextOverflow;
+
     use super::*;
 
     /// The shift lands on whole device pixels, rounded half up as an

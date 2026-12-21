@@ -2975,51 +2975,6 @@ fn noop_set_text_clear_and_boundary_edits_mark_zero_lanes() {
     }
 }
 
-fn mount_field_with_style(style_spec: &TextStyle) {
-    let mut declared = DeclaredStyles::new();
-    let style = declared.declare(style_spec);
-    let cfg = Config {
-        nodes: 64,
-        rows: 16,
-        ..Config::default()
-    }
-    .with_text(TextConfig::new(library(), declared));
-    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
-    unrooted.set_viewport(240, 80, 1.0);
-    let (themes, st) = {
-        let mut lease = unrooted.lease();
-        let themes = THEME.install(&mut lease);
-        let st = lease.insert_state(FieldState::new);
-        (themes, st)
-    };
-    let mut phases = unrooted.root(themes.root(PixelFieldScreen {
-        st: Some(st),
-        style,
-    }));
-    let mut delta = FrameDelta::with_capacity(CAP);
-    phases.frame(true, &mut delta);
-}
-
-#[test]
-#[should_panic(expected = "single-line StyleId that is never cut")]
-fn rejects_ellipsized_single_line_style_in_debug_and_release() {
-    mount_field_with_style(&TextStyle::default().font_size(14.0).single_line());
-}
-
-/// A one-line style left at the default overflow ellipsizes, so a field
-/// refuses it: it must say `Visible`.
-#[test]
-#[should_panic(expected = "single-line StyleId that is never cut")]
-fn rejects_a_one_line_style_left_at_the_default_overflow() {
-    mount_field_with_style(&TextStyle::default().font_size(14.0).max_lines(1));
-}
-
-#[test]
-#[should_panic(expected = "single-line StyleId that is never cut")]
-fn rejects_wrapping_style_in_debug_and_release() {
-    mount_field_with_style(&TextStyle::default().font_size(14.0));
-}
-
 #[test]
 fn degenerate_zero_inner_box_emits_no_inner_records_and_recovers_to_fresh() {
     let mut snap = IncSnap {

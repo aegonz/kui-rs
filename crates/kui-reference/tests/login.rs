@@ -122,7 +122,7 @@ impl Component for LoginView {
         ui.padding(EdgeInsets::all(16.0)).show(|ui| {
             ui.column().gap(12.0).show(|ui| {
                 ui.add(
-                    TextField::of(Login::password(self.st), AppStyles::IDS.field)
+                    TextField::of(Login::password(self.st), AppStyles::IDS.body)
                         .placeholder("Password")
                         .secure(true),
                 );

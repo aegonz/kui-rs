@@ -233,7 +233,7 @@ impl Window {
     /// The fields in an open sheet (`in_sheet`), or on the page.
     fn new(in_sheet: bool) -> Self {
         let mut declared = DeclaredStyles::new();
-        // The fields' style: one line, never cut.
+        // The fields' style: one line.
         let line = TextStyle::default()
             .font_size(14.0)
             .max_lines(1)

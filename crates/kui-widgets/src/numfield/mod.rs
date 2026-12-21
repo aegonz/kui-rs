@@ -66,7 +66,7 @@ use kui_core::phase::{
     PaintCx, PlaceCx, PropsCx, Rd, State as CoreState, StateCx, StateId, lane,
 };
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
-use kui_text::{GlyphPlace, NumericStatus, StyleId, TextEngine, TextOverflow, TextShaping};
+use kui_text::{GlyphPlace, NumericStatus, StyleId, TextEngine, TextShaping};
 
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
 use crate::field::{MIN_FIELD_HEIGHT, Typing};
@@ -802,19 +802,22 @@ impl<A: NumCommit> NumCommit for Option<A> {
 ///
 /// Construct with [`NumField::new`] (standalone `StateId<NumFieldState>`) or
 /// [`NumField::of`] (`Lens` / `LensAtMut` into an app `state!` struct).
+/// `style` is any declared [`StyleId`] of one line, a label's too: the field
+/// draws its amount whole, whatever the style does with a line too long for
+/// its box. A style that may wrap is refused, in debug and release builds
+/// alike, when the field measures.
 ///
 /// ```
 /// use kui_core::numeric::{Fixed, Steps};
 /// use kui_core::phase::{Config, Phases};
-/// use kui_text::{DeclaredStyles, TextOverflow, TextShaping, TextStyle};
+/// use kui_text::{DeclaredStyles, TextShaping, TextStyle};
 /// use kui_widgets::{NumField, NumFieldState};
 ///
 /// let mut declared = DeclaredStyles::new();
 /// let style = declared.declare(
 ///     &TextStyle::default()
 ///         .font_size(14.0)
-///         .max_lines(1)
-///         .overflow(TextOverflow::Visible)
+///         .single_line()
 ///         .shaping(TextShaping::Numeric),
 /// );
 /// let mut phases = Phases::new(Config::default(), || {}, ());
@@ -841,7 +844,7 @@ pub struct NumField<
 > {
     /// Window-scoped numeric editing state handle or lens.
     pub source: Src,
-    /// Declared single-line text style (`TextOverflow::Visible`, ideally
+    /// Declared text style of one line, as a label's (ideally
     /// `TextShaping::Numeric` for zero-shape zero-allocation stepping).
     pub style: StyleId,
     /// Optional tick schedule (static or reactive cell lens). No default tick
@@ -2352,11 +2355,10 @@ where
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let field = rd.widget::<NumField<Src, Stp, OnCom, Blk, Stl>>();
         assert!(
-            cx.text_style(field.style).is_none_or(|s| {
-                s.shape.max_lines == 1 && s.shape.overflow != TextOverflow::Ellipsis
-            }),
-            "NumField requires a single-line StyleId that is never cut \
-             (`TextStyle::default().max_lines(1).overflow(TextOverflow::Visible)`)"
+            cx.text_style(field.style)
+                .is_none_or(|s| s.shape.max_lines == 1),
+            "NumField takes a text style of one line \
+             (`TextStyle::default().single_line()`)"
         );
         let bay = field.look.layout(rd, Part::SUNKEN);
         let micro = field.look.layout(rd, Part::MICRO_KEY);

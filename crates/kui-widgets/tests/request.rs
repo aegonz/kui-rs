@@ -20,7 +20,7 @@ use kui_records::{
     DeltaCapacity, FrameDelta, GlyphRec, LineRec, Paint, Paint32, QuadRec, Record, SlotRef,
 };
 use kui_text::testing::{PLEX_SANS, PLEX_SANS_FAMILY, TEST_ICONS};
-use kui_text::{DeclaredStyles, FontLibrary, StyleId, SystemFonts, TextOverflow, TextStyle};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, SystemFonts, TextStyle};
 use kui_types::icon::{IconId, IconWeight, IconWeights};
 use kui_widgets::feel::{Fill, Layer, Recipe};
 use kui_widgets::probe::{FEEL, PALETTE, SCHEME};
@@ -253,8 +253,6 @@ struct Listing {
     field: StateId<FieldState>,
     scroll: StateId<ScrollState>,
     style: StyleId,
-    /// The field's: one line, never cut.
-    field_style: StyleId,
     /// The idle view's words; none when empty.
     idle: &'static str,
 }
@@ -262,7 +260,7 @@ struct Listing {
 impl RequestView<Vec<u8>> for Listing {
     fn view(&self, ui: &mut Ui<'_>, items: &Vec<u8>) {
         ui.column().stretch().show(|ui| {
-            ui.add(TextField::new(self.field, self.field_style));
+            ui.add(TextField::new(self.field, self.style));
             ui.sized(SizedBox::height(40.0)).show(|ui| {
                 ui.scroll(self.scroll).vertical().show(|ui| {
                     ui.column().show(|ui| {
@@ -460,12 +458,6 @@ impl Window {
     fn new(show: Show) -> Self {
         let mut declared = DeclaredStyles::new();
         let style = declared.declare(&TextStyle::default().font_size(13.0).single_line());
-        let field_style = declared.declare(
-            &TextStyle::default()
-                .font_size(13.0)
-                .max_lines(1)
-                .overflow(TextOverflow::Visible),
-        );
         let config = Config {
             nodes: 512,
             rows: 128,
@@ -497,7 +489,6 @@ impl Window {
             field,
             scroll,
             style,
-            field_style,
             idle: "",
         };
         let view = View {

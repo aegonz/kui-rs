@@ -125,7 +125,7 @@ pub enum TextOverflow {
     /// given, so it draws past its box when it is wider; wrapping text
     /// still breaks at its width and keeps its first `max_lines` lines,
     /// with no mark where it stops. For text whose owner places it, as a
-    /// text field scrolls its line.
+    /// chart does its axis labels.
     Visible,
 }
 
