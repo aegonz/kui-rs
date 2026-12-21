@@ -125,14 +125,17 @@ impl Typing {
         }
     }
 
-    /// The field turned into a password field: its newest group's `stamp`,
-    /// or `None` when none remained (for instance after undoing all typing,
-    /// dropping any redo list). Keeps Undo for `stamp` when present, and
-    /// always updates the focused field's report so stale redo clears.
-    pub(crate) fn carry(&mut self, cx: &mut EventCx<'_>, stamp: Option<u64>) {
+    /// The focused field turned into a password field: its newest group's
+    /// `stamp`, or `None` when none remained (for instance after undoing
+    /// all typing, dropping any redo list). Keeps Undo for `stamp` when
+    /// present. Returns the field's report, which the field gives the
+    /// window whether or not it holds a stamp, so a redo the history held
+    /// leaves the Edit menu ([`EventCx::set_text_undo`] in an event, or
+    /// `Marks::text_undo_replace` from Place).
+    pub(crate) const fn hidden(&mut self, stamp: Option<u64>) -> TextUndo {
         self.stamp = stamp;
         self.recorded = false;
-        cx.set_text_undo(self.report());
+        self.report()
     }
 
     /// The field was bound to another state (a rebind): what it held is

@@ -1118,12 +1118,17 @@ impl CommandBits {
 
     /// [`Marks::text_undo_void`].
     fn text_undo_void(&mut self, node: NodeId) {
+        self.text_undo_replace(node, TextUndo::default());
+    }
+
+    /// [`Marks::text_undo_replace`].
+    fn text_undo_replace(&mut self, node: NodeId, text: TextUndo) {
         let Some(app) = self.app.as_deref_mut() else {
             return;
         };
         match &mut app.undo.text {
-            Some((held, text)) if *held == node && *text != TextUndo::default() => {
-                *text = TextUndo::default();
+            Some((held, held_text)) if *held == node && *held_text != text => {
+                *held_text = text;
             }
             _ => return,
         }
@@ -1396,6 +1401,16 @@ impl Marks {
     /// an empty report (or none from `node`) marks nothing.
     pub fn text_undo_void(&mut self, node: NodeId) {
         self.commands.text_undo_void(node);
+    }
+
+    /// `node`'s own report, given outside an event (a text field's Place
+    /// that finds it turned into a password field, or bound to another
+    /// state): it replaces a report the window holds from `node`, so the
+    /// Edit menu names what the node's key now does with no event reaching
+    /// it. A report the window holds from another node, or none, stays, as
+    /// `node` holds none there; an equal report marks nothing.
+    pub fn text_undo_replace(&mut self, node: NodeId, text: TextUndo) {
+        self.commands.text_undo_replace(node, text);
     }
 
     /// [`Lease::undo_state`].

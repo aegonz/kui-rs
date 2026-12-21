@@ -1209,6 +1209,43 @@ fn a_program_write_voids_the_fields_report() {
     assert_eq!(app(&phases).undo.text, Some((node, TextUndo::default())));
 }
 
+/// A field's report given outside an event replaces the report the window
+/// holds from that field, marking the menu once; it leaves another node's
+/// report as it is, makes no window box, and an equal report marks
+/// nothing.
+#[test]
+fn a_fields_report_outside_an_event_replaces_only_its_own() {
+    let (mut phases, _doc) = window();
+    let node = NodeId::for_test(1);
+    let both = TextUndo {
+        undo_top: Some(1),
+        redo_top: Some(2),
+        redo_epoch: 3,
+        composing: false,
+    };
+    let undo_only = TextUndo {
+        undo_top: Some(1),
+        ..TextUndo::default()
+    };
+    let bits = &mut phases.marks.commands;
+    bits.text_undo_replace(node, undo_only);
+    assert_eq!(bits.flags & UNDO, 0, "no window box: nothing to replace");
+    assert!(bits.app.is_none(), "and none made");
+    bits.set_text_undo(node, both, None);
+    bits.flags &= !UNDO;
+    bits.text_undo_replace(NodeId::for_test(2), undo_only);
+    assert_eq!(bits.flags & UNDO, 0, "another node's report");
+    assert_eq!(app(&phases).undo.text, Some((node, both)), "kept");
+    let bits = &mut phases.marks.commands;
+    bits.text_undo_replace(node, undo_only);
+    assert_ne!(bits.flags & UNDO, 0, "the field's own");
+    assert_eq!(app(&phases).undo.text, Some((node, undo_only)), "replaced");
+    let bits = &mut phases.marks.commands;
+    bits.flags &= !UNDO;
+    bits.text_undo_replace(node, undo_only);
+    assert_eq!(bits.flags & UNDO, 0, "an equal report marks nothing");
+}
+
 /// The two words a field reads around an edit are the state's epoch and
 /// newest stamp, through pushes, undos, redos and a clear.
 #[test]

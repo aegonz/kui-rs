@@ -79,6 +79,7 @@ use kui_core::phase::{
     Action, Body, CursorCx, EventCx, Lease, Lens, LensAtMut, Marks, MeasureCx, PAINT, PaintCx,
     PlaceCx, PropsCx, Rd, State as CoreState, StateCx, StateId, TextInputCx, lane,
 };
+use kui_core::undo::TextUndo;
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 use kui_text::edit::{
     Applied, Composition, Edit, EditBuffer, PlainLine, Recording, Selection, TextHistory, UndoKind,
@@ -715,21 +716,23 @@ mod sealed {
     use super::{Arc, AtomicBool, record_live_mount};
     use super::{
         CoreState, FieldPlacement, FieldState, Lens, LensAtMut, Marks, NodeId, PaintCx, PlaceCx,
-        Size, StateId,
+        Size, StateId, TextUndo,
     };
 
     pub trait FieldSourceSealed {
         /// Write what Place laid out, and whether the field is a password
         /// field into its value ([`super::FieldValue::is_secure`]), in one
-        /// queued write. `rebound`: the field was bound to this state from
-        /// another, so the window's undo report from its node is voided.
+        /// queued write. `report`: Place changed what the field's history
+        /// holds (it was bound to this state from another, or turned into
+        /// a password field), so its report replaces the window's undo
+        /// report from its node (`Marks::text_undo_replace`).
         fn set_placement(
             &self,
             cx: &mut PlaceCx<'_>,
             size: Size,
             scale: f32,
             secure: bool,
-            rebound: bool,
+            report: Option<TextUndo>,
         );
         /// The field was bound to another state (a rebind): this one, if
         /// its placement still names the field's node, forgets it, so the
@@ -753,18 +756,21 @@ mod sealed {
     }
 
     /// [`FieldSourceSealed::set_placement`]'s write: the placement (an
-    /// equal one marks nothing), the secure flag, and a rebind's void.
+    /// equal one marks nothing), the secure flag, and the report Place
+    /// gave (a rebind's void, a hidden field's Undo for its typing).
     fn placed(
         field: &mut FieldState,
         marks: &mut Marks,
         next: FieldPlacement,
         secure: bool,
-        rebound: bool,
+        report: Option<TextUndo>,
     ) {
         field.placement.set(marks, next);
         set_secure(field, marks, secure);
-        if rebound && let Some(node) = next.node {
-            marks.text_undo_void(node);
+        if let Some(report) = report
+            && let Some(node) = next.node
+        {
+            marks.text_undo_replace(node, report);
         }
     }
 
@@ -786,7 +792,7 @@ mod sealed {
             size: Size,
             scale: f32,
             secure: bool,
-            rebound: bool,
+            report: Option<TextUndo>,
         ) {
             let node = cx.node();
             let next = FieldPlacement {
@@ -795,7 +801,7 @@ mod sealed {
                 node: Some(node),
             };
             cx.update(*self, move |field, marks| {
-                placed(field, marks, next, secure, rebound);
+                placed(field, marks, next, secure, report);
             });
         }
 
@@ -825,7 +831,7 @@ mod sealed {
             size: Size,
             scale: f32,
             secure: bool,
-            rebound: bool,
+            report: Option<TextUndo>,
         ) {
             let node = cx.node();
             let next = FieldPlacement {
@@ -835,7 +841,7 @@ mod sealed {
             };
             let lens = *self;
             cx.update(lens.state(), move |state, marks| {
-                placed(lens.get_mut(state), marks, next, secure, rebound);
+                placed(lens.get_mut(state), marks, next, secure, report);
             });
         }
 
@@ -895,7 +901,7 @@ mod sealed {
             size: Size,
             scale: f32,
             secure: bool,
-            rebound: bool,
+            report: Option<TextUndo>,
         ) {
             let node = cx.node();
             let next = FieldPlacement {
@@ -905,7 +911,7 @@ mod sealed {
             };
             let lens = *self;
             cx.update(lens.state(), move |state, marks| {
-                placed(lens.get_mut(state), marks, next, secure, rebound);
+                placed(lens.get_mut(state), marks, next, secure, report);
             });
         }
 
@@ -1187,8 +1193,11 @@ impl<Src, OnChg, OnSub, OnBlur> TextField<Src, OnChg, OnSub, OnBlur> {
     ///   out no selected text, so Cut and Copy have nothing to take, and its
     ///   `Debug` hides the text. [`FieldValue::text`] still reads the real
     ///   text: it is what the app signs in with;
-    /// - keeps no edit history (the field keeps none yet; an undo history
-    ///   added later must skip a secure field).
+    /// - keeps no undo history, so no storage holds what was typed: while
+    ///   its typing is the window's newest change it keeps Undo and Redo
+    ///   and beeps, so an Undo meant for the typing never reverses the
+    ///   app's edit behind it. A plain field that turns secure drops the
+    ///   history it held in the frame that lays it out.
     ///
     /// ```
     /// use kui_core::phase::{Config, Phases};
@@ -1916,7 +1925,8 @@ pub struct TextFieldBody<Src, OnChg = (), OnSub = (), OnBlur = ()> {
     focused: bool,
     /// Disabled, it took a primary down and swallows the matching up.
     taken: bool,
-    /// The props' [`TextField::secure`], as the handler in progress read it.
+    /// The props' [`TextField::secure`], as Place or the handler in
+    /// progress last read it.
     secure: bool,
     /// The props' [`TextField::align`], as the handler in progress read it.
     align: Align,
@@ -1982,6 +1992,17 @@ impl<Src, OnChg, OnSub, OnBlur> TextFieldBody<Src, OnChg, OnSub, OnBlur> {
         } else {
             State::Idle
         }
+    }
+
+    /// The field turned into a password field: a fresh history takes the
+    /// place of the one whose storage held what was typed, and a focused
+    /// field keeps Undo for the typing it held (D21). The report a focused
+    /// field gives the window then; `None` for a field without the focus,
+    /// whose history held nothing.
+    fn hide(&mut self) -> Option<TextUndo> {
+        let stamp = self.history.hide();
+        self.secure = true;
+        self.focused.then(|| self.typing.hidden(stamp))
     }
 
     /// Paint the bay and, while `focused`, its ring; the insets the text
@@ -2971,17 +2992,27 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
         // Another state is a rebind: the history held the other text's,
         // and the other state's writes are no longer this field's.
         let rebound = self.bound.is_some_and(|bound| bound != field.source);
+        let mut report = None;
         if rebound {
             self.history.rebound();
             self.typing.rebound();
             if let Some(old) = self.bound {
                 old.unplace(cx);
             }
+            report = Some(TextUndo::default());
+        }
+        // A field that turns into a password field drops its history here,
+        // as it is laid out, not at its next event: a show-password button
+        // leaves it focused and sends it none, and the history's storage
+        // holds what was typed. Its event keeps the rule for a field Place
+        // has not seen since.
+        if field.secure && !self.secure {
+            report = self.hide().or(report);
         }
         self.bound = Some(field.source);
         field
             .source
-            .set_placement(cx, cx.size(), cx.scale(), field.secure, rebound);
+            .set_placement(cx, cx.size(), cx.scale(), field.secure, report);
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
@@ -3161,14 +3192,13 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
         let (bare, on_blur, secure) = (field.bare, field.on_blur, field.secure);
         self.align = field.align;
         if secure != self.secure {
-            // A field that turns into a password field keeps no history:
-            // a fresh one takes the place of the one whose storage held
-            // what was typed. Either way the typing the field held stays
-            // its to keep Undo for (D21), carried by the other rule.
+            // A field that turns into a password field keeps no history
+            // (Place has usually seen it first: `Self::hide`). Either way
+            // the typing the field held stays its to keep Undo for (D21),
+            // carried by the other rule.
             if secure {
-                let stamp = self.history.hide();
-                if self.focused {
-                    self.typing.carry(cx, stamp);
+                if let Some(report) = self.hide() {
+                    cx.set_text_undo(report);
                 }
             } else {
                 let stamp = self.typing.take();

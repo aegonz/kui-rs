@@ -1288,6 +1288,63 @@ fn a_field_that_shows_or_hides_its_text_keeps_undo_for_its_typing() {
     assert_eq!(rig.redo(), ran(&["+Old"]), "Redo matches the menu");
 }
 
+/// A field that hides its text drops its history in the frame that lays it
+/// out, with no event reaching it (a show-password button leaves the field
+/// focused and sends it nothing): what was typed while it showed its text
+/// leaves the history's storage at once, and the Edit menu stops naming a
+/// redo the field no longer holds, while it keeps Undo for the typing it
+/// still holds (D21).
+#[test]
+fn a_field_that_hides_its_text_drops_its_history_with_no_event() {
+    let mut rig = Rig::new();
+    rig.push("Old");
+    rig.app(|form, marks| {
+        form.shown.set(marks, true);
+    });
+    rig.focus(Some(PASSWORD));
+    rig.tap(NamedKey::End);
+    rig.type_char('8');
+    rig.tap(NamedKey::ArrowLeft);
+    rig.tap(NamedKey::ArrowRight);
+    rig.type_char('9');
+    rig.field_does(Command::Undo, PASSWORD, "ab8", "the second run");
+    assert_eq!(rig.names(), [Some("Typing"), Some("Typing")]);
+    rig.app(|form, marks| {
+        form.shown.set(marks, false);
+    });
+    assert_eq!(
+        rig.names(),
+        [Some("Typing"), None],
+        "hidden: Undo kept for the first run, the redo dropped"
+    );
+    rig.keeps("hidden with no event");
+
+    // Undone to the end and hidden, then shown again, with no event in
+    // between: the history held before the field hid its text is gone, so
+    // Redo has nothing of the field's left.
+    let mut rig = Rig::new();
+    rig.push("Old");
+    rig.app(|form, marks| {
+        form.shown.set(marks, true);
+    });
+    rig.focus(Some(PASSWORD));
+    rig.tap(NamedKey::End);
+    rig.type_char('8');
+    rig.field_does(Command::Undo, PASSWORD, "ab", "undone while shown");
+    assert_eq!(rig.names(), [Some("Old"), Some("Typing")]);
+    rig.app(|form, marks| {
+        form.shown.set(marks, false);
+    });
+    assert_eq!(rig.names(), [Some("Old"), None], "hidden: no Redo Typing");
+    rig.app(|form, marks| {
+        form.shown.set(marks, true);
+    });
+    assert_eq!(rig.names(), [Some("Old"), None], "shown: nothing to redo");
+    assert_eq!(rig.redo(), Did::Beeped, "the undone typing stays undone");
+    assert_eq!(rig.texts().0[PASSWORD], "ab");
+    rig.passes("Old", "shown again");
+}
+
 /// An app's undo that writes the field's text back is the program's write:
 /// the field's history ends, and the next Undo is the app's edit before it.
 #[test]
