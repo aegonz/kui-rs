@@ -358,6 +358,40 @@ fn over_and_under_colour_the_bars_by_their_targets() {
     }
 }
 
+/// `rows` of amounts in cents, a category each, at the board's labels.
+fn amounts(rows: &[&[i64]]) -> Cats {
+    let base = board_cats(rows.len(), rows[0].len());
+    let minor: Vec<i64> = rows.iter().flat_map(|r| r.iter().copied()).collect();
+    let mut out = Cats::with_capacity(rows.len(), rows[0].len());
+    out.set_from(base.cats(), base.stacks(), &minor, 2);
+    out
+}
+
+/// The value axis takes in the targets drawn, and no other: neither a
+/// target of a second stack, nor one for a category the data does not have
+/// yet (a year's budgets over a quarter's data), however large.
+#[test]
+fn only_the_drawn_targets_widen_the_value_axis() {
+    let shape = Shape {
+        target: Some(1),
+        ..Shape::bars(3, 2)
+    };
+    let drawn = |target: &Cats| {
+        let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+        write_cell(&mut load, 1, target);
+        load.frame();
+        parts(&load, &AXES)
+    };
+    let plain = drawn(&targets(&[30_000, 40_000, 90_000]));
+    let far = 100_000_000;
+    let second = amounts(&[&[30_000, far], &[40_000, far], &[90_000, far]]);
+    assert_eq!(drawn(&second), plain, "a second stack of targets");
+    let year = targets(&[30_000, 40_000, 90_000, far, far, far]);
+    assert_eq!(drawn(&year), plain, "targets past the data's categories");
+    // A drawn one does widen it.
+    assert_ne!(drawn(&targets(&[30_000, 40_000, far])), plain);
+}
+
 /// Horizontal bars grow rightward from 0: each bar's left edge at or past
 /// the plot's left, its height the same in a category, the categories
 /// from the top.

@@ -702,17 +702,37 @@ fn widen(v: Fixed, scale: u8) -> i128 {
         .saturating_mul(10_i128.saturating_pow(u32::from(scale.saturating_sub(v.scale))))
 }
 
-/// The extent that holds both `a` and `b`, at the larger scale.
+/// The extent that holds both `a` and `b`, exactly: each end at the larger
+/// scale, or at its own where it has no room at that one (a whole 100
+/// against a target of 18 decimals). [`nice`] takes ends of two scales.
 fn join(a: (Fixed, Fixed), b: (Fixed, Fixed)) -> (Fixed, Fixed) {
     let s = a.0.scale.max(a.1.scale).max(b.0.scale).max(b.1.scale);
-    let lo = widen(a.0, s).min(widen(b.0, s));
-    let hi = widen(a.1, s).max(widen(b.1, s));
-    let held = |v: i128| i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX });
-    (Fixed::new(held(lo), s), Fixed::new(held(hi), s))
+    let held = |v: Fixed| i64::try_from(widen(v, s)).map_or(v, |raw| Fixed::new(raw, s));
+    let lo = if widen(b.0, s) < widen(a.0, s) {
+        b.0
+    } else {
+        a.0
+    };
+    let hi = if widen(b.1, s) > widen(a.1, s) {
+        b.1
+    } else {
+        a.1
+    };
+    (held(lo), held(hi))
+}
+
+/// The extent of the targets a chart over `cats` categories draws: the
+/// first stack's, for the categories the data has. `None` when it draws
+/// none.
+fn target_extent(target: &Cats, cats: usize) -> Option<(Fixed, Fixed)> {
+    (0..target.cats().len().min(cats))
+        .filter_map(|cat| target.value(cat, 0))
+        .map(|v| (v, v))
+        .reduce(join)
 }
 
 /// The tick sets of the shown data's extent (stacked sums when
-/// `STACKED`), the targets' taken in.
+/// `STACKED`), the drawn targets' taken in.
 fn ticks_of<S: State, const STACKED: bool>(
     rd: &Rd<'_, lane::Memo>,
     st: StateId<ChartState>,
@@ -723,8 +743,8 @@ fn ticks_of<S: State, const STACKED: bool>(
     let mut extent = data.extent_shown(STACKED, hidden);
     if let Some(target) = rd.local(&state.target) {
         let target = read::<S>(rd, target);
-        if !target.is_empty() {
-            extent = join(extent, target.extent(false));
+        if let Some(drawn) = target_extent(target, data.cats().len()) {
+            extent = join(extent, drawn);
         }
     }
     let (lo, hi) = extent;
@@ -1114,6 +1134,22 @@ mod tests {
             join(data, target),
             (Fixed::new(-500, 2), Fixed::new(12_345, 2))
         );
+    }
+
+    /// Ends with no room at the larger scale stay as they are, and the
+    /// ticks still cover them: whole amounts of 100 against a target of 18
+    /// decimals, either way round.
+    #[test]
+    fn an_extent_of_far_apart_scales_is_not_cut() {
+        let data = (Fixed::new(-100, 0), Fixed::new(100, 0));
+        let target = (Fixed::new(5, 18), Fixed::new(1_500_000_000_000_000_000, 18));
+        for (lo, hi) in [join(data, target), join(target, data)] {
+            assert_eq!((lo, hi), data);
+            let ticks = nice(lo, hi, 6, true);
+            let ends = (ticks.tick(0), ticks.tick(ticks.count - 1));
+            assert_eq!(widen(ends.0, 18), -100 * 10_i128.pow(18), "{ends:?}");
+            assert_eq!(widen(ends.1, 18), 100 * 10_i128.pow(18), "{ends:?}");
+        }
     }
 
     /// A horizontal axis asks for half the intervals of a vertical one as
