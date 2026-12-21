@@ -36,7 +36,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use kui::app::{LastLaunch, LaunchCx};
-use kui::persist::{Persisted, Store, StoreOptions};
+use kui::persist::{OpenError, Persisted, Store, StoreOptions};
 use kui::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -177,16 +177,28 @@ impl Keep {
     ///   and keeps nothing ([`Self::keep`]). A file a newer build wrote
     ///   opens read-only too, at the defaults, and is left as it is.
     /// - A store that cannot open (its folder cannot be made, or this
-    ///   process has it open) keeps nothing this run.
+    ///   process has it open) keeps nothing this run; [`Self::try_open_in`]
+    ///   says why.
     #[must_use]
     pub fn open_in(last: LastLaunch, dir: Option<&Path>) -> Self {
+        Self::try_open_in(last, dir).unwrap_or(Self { store: None })
+    }
+
+    /// [`Self::open_in`], with the reason a store that cannot open gives:
+    /// [`OpenError::AlreadyOpen`] while this process holds the folder's
+    /// store, or while the last one it dropped is still making its final
+    /// save. A run that keeps no session, or has no `dir`, opens no store
+    /// and is no error.
+    ///
+    /// # Errors
+    ///
+    /// The store's [`OpenError`] when it could not open.
+    pub fn try_open_in(last: LastLaunch, dir: Option<&Path>) -> Result<Self, OpenError> {
         let store = match (last, dir) {
             (LastLaunch::Off, _) | (_, None) => None,
-            (_, Some(dir)) => Store::open(dir, StoreOptions::default())
-                .ok()
-                .map(|(store, _)| store),
+            (_, Some(dir)) => Some(Store::open(dir, StoreOptions::default())?.0),
         };
-        Self { store }
+        Ok(Self { store })
     }
 
     /// Whether this run keeps anything: its store is open.

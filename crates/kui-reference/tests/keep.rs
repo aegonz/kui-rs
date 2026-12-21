@@ -13,11 +13,12 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use common::{AppSnapshot, snapshot};
 use kui::app::LastLaunch;
-use kui::persist::{Flushed, flush_all};
+use kui::persist::{Flushed, OpenError, flush_all};
 use kui::testing::{Env, Harness, fonts_for};
 use kui::widgets::AppRoot;
 use kui_reference::{FIELD_CAPACITY, INITIAL_SUBMITTED, Keep, Kept, Reference, app, format_count};
@@ -60,12 +61,48 @@ fn listing(dir: &Path) -> Option<Vec<(String, u64, SystemTime)>> {
     Some(found)
 }
 
+/// The most running time [`open`] tries again for.
+const NO_HURRY: Duration = Duration::from_mins(1);
+
+/// [`Keep::try_open_in`] over `dir`, tried again while the folder's store
+/// is still closing: the last launch dropped its last handle as it ended,
+/// and a pass of the save thread closes it, which a loaded or stopped
+/// machine can run later than an open waits (half a second). At most
+/// [`NO_HURRY`] of running time: each try counts what passed since the last,
+/// but at most a second, so a run the fence stopped counts little of the
+/// stop. Any other error fails the test, and so does a store that does not
+/// open for a launch that keeps a session.
+fn open(last: LastLaunch, dir: &Path) -> Keep {
+    let (mut ran, mut at) = (Duration::ZERO, Instant::now());
+    loop {
+        match Keep::try_open_in(last, Some(dir)) {
+            Ok(keep) => {
+                assert_eq!(
+                    keep.is_open(),
+                    last != LastLaunch::Off,
+                    "the store in {} is open: {}, for a launch found as {last:?}",
+                    dir.display(),
+                    keep.is_open()
+                );
+                return keep;
+            }
+            Err(OpenError::AlreadyOpen) if ran < NO_HURRY => {
+                thread::sleep(Duration::from_millis(5));
+                let now = Instant::now();
+                ran += now.duration_since(at).min(Duration::from_secs(1));
+                at = now;
+            }
+            Err(e) => panic!("the store in {} did not open: {e:?}", dir.display()),
+        }
+    }
+}
+
 /// One launch of the reference over `dir`, its session found as `last`:
 /// its screen as it opens, then `edit` sets the counter and the fields as
 /// a user would leave them, and the window closes. Returns the opening
 /// screen.
 fn launch(dir: &Path, last: LastLaunch, edit: Option<(u32, &str, &str)>) -> AppSnapshot {
-    let keep = Arc::new(Keep::open_in(last, Some(dir)));
+    let keep = Arc::new(open(last, dir));
     let app = app();
     let fonts = fonts_for(&app);
     let app = app.fonts(fonts);
@@ -145,7 +182,7 @@ fn the_reference_keeps_its_count_and_fields_across_a_relaunch() {
 fn the_restored_count_shows_in_its_readout() {
     let folder = Folder::new("readout");
     let _ = launch(&folder.0, LastLaunch::Restored, Some((12, "", "")));
-    let keep = Arc::new(Keep::open_in(LastLaunch::Restored, Some(&folder.0)));
+    let keep = Arc::new(open(LastLaunch::Restored, &folder.0));
     let app = app();
     let fonts = fonts_for(&app);
     let app = app.fonts(fonts);
@@ -220,13 +257,41 @@ fn the_store_opens_with_a_session_and_a_folder() {
 }
 
 #[test]
+fn a_store_that_cannot_open_says_why() {
+    let folder = Folder::new("held");
+    let held = Keep::open_in(LastLaunch::Restored, Some(&folder.0));
+    assert!(held.is_open(), "the first open keeps the app's store");
+    let refused = Keep::try_open_in(LastLaunch::Restored, Some(&folder.0));
+    assert!(
+        matches!(refused, Err(OpenError::AlreadyOpen)),
+        "a second open of a held store did not report it: {refused:?}"
+    );
+    assert!(
+        !Keep::open_in(LastLaunch::Restored, Some(&folder.0)).is_open(),
+        "open_in keeps nothing when the store cannot open"
+    );
+    assert!(
+        matches!(
+            Keep::try_open_in(LastLaunch::Off, Some(&folder.0)),
+            Ok(ref keep) if !keep.is_open()
+        ),
+        "a run that keeps no session opens no store and no error"
+    );
+    drop(held);
+    assert!(
+        open(LastLaunch::Restored, &folder.0).is_open(),
+        "the store did not open again once its holder closed"
+    );
+}
+
+#[test]
 fn a_kept_text_is_cut_to_what_a_field_holds() {
     let folder = Folder::new("clamp");
     // One byte, then two-byte characters: the field's last byte falls
     // inside one, so the cut steps back to its start.
     let long = format!("a{}", "é".repeat(FIELD_CAPACITY));
     {
-        let keep = Keep::open_in(LastLaunch::Restored, Some(&folder.0));
+        let keep = open(LastLaunch::Restored, &folder.0);
         keep.keep(Kept {
             count: 1,
             name: long.clone(),
