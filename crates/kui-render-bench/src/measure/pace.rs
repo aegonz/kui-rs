@@ -3,11 +3,19 @@
 //!
 //! A paced frame starts at `start + k * period`; the thread sleeps until
 //! then, so the GPU sees the idle a display-paced app gives it (paced, not
-//! back to back, is what predicts a window). A frame that starts a whole
-//! period or more late skips the slots it missed, as a display would. A
+//! back to back, is what predicts a window). When the thread comes back for
+//! its next frame a whole period or more past that frame's deadline, the
+//! slots in between are skipped, as a display would. A
 //! "paced" baseline once ran at 16-21 Hz without anyone noticing, so every
 //! run reports its effective rate, and a paced run below [`VALID_FRACTION`]
 //! of its target is INVALID.
+//!
+//! A missed slot is not a dropped present: a headless run presents nothing.
+//! It says that the thread came back to wait a whole period or more late:
+//! its frame ran long (in wait mode that includes the wait for the GPU, so a
+//! slow GPU misses slots too), or the thread was held up. A late wake from
+//! the pacer's own sleep is not counted at that wait ([`Start::late`] shows
+//! it), only at the next one, if the thread is still a period late there.
 //!
 //! The pacer reads the time and waits through a [`Clock`]: [`SystemClock`]
 //! in every run, and in the tests a clock that moves only when told to, so
@@ -99,7 +107,10 @@ pub struct Pacer<C = SystemClock> {
     clock: C,
     pace: Pace,
     next: Instant,
-    /// Slots skipped because a frame started a whole period late.
+    /// Slots skipped because the thread came to wait a whole period or more
+    /// past its frame's deadline (the module docs: not dropped presents; a
+    /// late wake from the wait's own sleep counts only if the next wait is a
+    /// period late too).
     missed: u64,
     /// `missed` when measuring started.
     missed_before: u64,
@@ -285,6 +296,7 @@ impl<C: Clock> Pacer<C> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Effective {
     pub frames: u64,
+    /// Slots skipped (the module docs): no presents.
     pub missed: u64,
     pub hz: f64,
     /// Back to back is always valid; paced needs `hz >= 0.98 * target`.

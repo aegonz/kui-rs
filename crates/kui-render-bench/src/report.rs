@@ -126,6 +126,12 @@ pub struct RunReport {
     pub effective_hz: f64,
     /// Paced: effective rate at least 0.98 of the target.
     pub valid: bool,
+    /// Slots the bench's thread skipped, having come back for its next
+    /// frame a whole period or more late (`measure::pace`). A headless run
+    /// presents nothing, so this counts no dropped frame. The GPU may have
+    /// been on time or, in wait mode, may be the cause: `wait` in `cpu_us`
+    /// tells. Zero does not mean every frame started on time: `start_late`
+    /// in `cpu_us` shows that.
     pub missed_slots: u64,
     pub slot_waits: u64,
     /// `None` without `TIMESTAMP_QUERY`; see `gpu_unmeasured`.
