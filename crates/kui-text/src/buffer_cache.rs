@@ -5,6 +5,7 @@ use cosmic_text::LayoutGlyph;
 
 use crate::TextBuffer;
 use crate::glyph_key::{GlyphKey, NO_FACE};
+use crate::line_face::LineFace;
 use crate::style::TextOverflow;
 use crate::style::TextStyle;
 use kui_types::Size;
@@ -18,7 +19,7 @@ use kui_types::Size;
 /// is the visually leftmost cluster only for LTR-base lines; on
 /// RTL-base lines it is the visually RIGHTMOST. Consumers that need
 /// visual positions must direction-flip via `LayoutRun::rtl` (see
-/// [`ShapedText::from_buffer`]).
+/// [`ShapedText::on_face`]).
 ///
 /// A cluster is a maximal run of consecutive glyphs sharing the same
 /// source `start` byte: combining marks and multi-glyph decompositions
@@ -26,7 +27,7 @@ use kui_types::Size;
 /// per cluster, audit F1) never splits a grapheme apart. Glyphs of one
 /// cluster are emitted contiguously in both directions. Both the
 /// measure side ([`cluster_count`] via `measure_buffer`) and the render
-/// side ([`ShapedText::from_buffer`]) derive tracking from this one
+/// side ([`ShapedText::on_face`]) derive tracking from this one
 /// grouping so measured and painted geometry can never disagree.
 pub(crate) fn cluster_indices(
     glyphs: &[LayoutGlyph],
@@ -443,8 +444,13 @@ impl ShapedText {
     /// combining marks share their base's cluster and therefore its
     /// shift — and offsets accumulate in f32 (no per-glyph rounding) so
     /// sub-pixel tracking values stay exact until quad emission.
-    pub(crate) fn from_buffer(buffer: &TextBuffer) -> Self {
+    ///
+    /// Each line stands on the baseline of `face`, the style's primary
+    /// face, whatever faces its glyphs are from; with none, where
+    /// cosmic-text puts it, by the tallest glyphs on it.
+    pub(crate) fn on_face(buffer: &TextBuffer, face: Option<LineFace>) -> Self {
         let letter_spacing = buffer.letter_spacing();
+        let size = buffer.buffer().metrics().font_size;
         // A shape lives as long as its cache entry, so its run list is made
         // at its length: a list grown by `push` holds four runs from the
         // first, 96 bytes spare for a one-line text.
@@ -455,6 +461,9 @@ impl ShapedText {
         for run in buffer.buffer().layout_runs() {
             untracked_width = untracked_width.max(run.line_w);
             rtl |= run.rtl;
+            let line_y = face.map_or(run.line_y, |face| {
+                face.baseline(run.line_top, size, run.line_height)
+            });
             let cluster_count = cluster_count(run.glyphs);
             let glyphs: Vec<PositionedGlyph> = cluster_indices(run.glyphs)
                 .map(|(cluster, glyph)| {
@@ -470,14 +479,14 @@ impl ShapedText {
                     PositionedGlyph::from_layout_glyph_tracked(
                         glyph,
                         letter_spacing * visual_index as f32,
-                        run.line_y,
+                        line_y,
                     )
                 })
                 .collect();
 
             glyph_runs.push(GlyphRun {
                 glyphs,
-                line_y: run.line_y,
+                line_y,
                 tag: 0,
             });
         }
@@ -498,15 +507,22 @@ impl ShapedText {
         };
         Self {
             first_extent: glyph_runs.first().and_then(GlyphRun::extent),
+            first_baseline: glyph_runs.first().map(GlyphRun::line_y),
+            last_baseline: (glyph_runs.iter().take(displayed as usize).next_back())
+                .map(GlyphRun::line_y),
             glyph_runs,
             size: buffer.size(),
-            first_baseline: buffer.first_baseline(),
-            last_baseline: buffer.last_baseline(),
             displayed,
             ink: None,
             color_faces: false,
             fit,
         }
+    }
+
+    /// [`Self::on_face`] with each line where cosmic-text puts it.
+    #[cfg(test)]
+    pub(crate) fn from_buffer(buffer: &TextBuffer) -> Self {
+        Self::on_face(buffer, None)
     }
 
     /// Whether this shape, made without a width, is exactly what shaping

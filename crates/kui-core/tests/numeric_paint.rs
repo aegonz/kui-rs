@@ -430,6 +430,78 @@ fn numeric_matches_unbounded_text_bit_for_bit_at_hidpi_scales() {
     }
 }
 
+/// A payee's name in another script, a Latin one and an amount in one
+/// style stand on one row of pixels, as cells side by side in a table do:
+/// the amount from the numeric table, the names shaped, the Arabic, the
+/// Thai and the one with an emoji in faces of this Mac's.
+#[test]
+fn names_in_other_scripts_stand_on_an_amounts_row() {
+    static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
+    let library = LIB.get_or_init(|| Arc::new(kui_text::testing::plex_sans_over_host()));
+    let mut styles = DeclaredStyles::new();
+    let style = styles.declare(
+        &TextStyle::default()
+            .font_size(13.0)
+            .max_lines(1)
+            .shaping(TextShaping::Numeric),
+    );
+    let names = [
+        "Agnes",
+        "\u{64a}\u{646}\u{627}\u{64a}\u{631}",
+        "\u{e21}\u{e01}\u{e23}\u{e32}\u{e04}\u{e21}",
+        "Lunch \u{1f600}",
+    ];
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let config = Config {
+            nodes: 16,
+            ..Config::default()
+        };
+        let text = TextConfig::new(Arc::clone(library), styles.clone());
+        let mut phases = Phases::new(config.with_text(text), || {}, ());
+        phases.set_viewport(800, 400, scale);
+        wait_for_numeric_table(library, &mut phases, style);
+        let root = phases.root();
+        let amount = NumericLeaf::new(Num::fixed(187.42, 2), style);
+        let mut lease = phases.lease();
+        let amount = lease.mount(Some(root), At::End, seg_spec(false), amount);
+        let amount = amount.expect("a mount");
+        let names = names.map(|name| {
+            let leaf = TextLeaf {
+                text: name.to_owned(),
+                style,
+                at: [0.0, 0.0],
+                align: Align2::LEFT_TOP,
+                paint: Paint::slot(1),
+            };
+            let node = lease.mount(Some(root), At::End, seg_spec(false), leaf);
+            (name, node.expect("a mount"))
+        });
+        let mut delta = FrameDelta::new();
+        phases.frame(true, &mut delta);
+        // The row most of a node's glyphs stand on: an Arabic face lifts or
+        // drops a letter here and there from its baseline.
+        let row = |node: NodeId| -> f32 {
+            let segment = (delta.segments().iter())
+                .find(|segment| segment.id.index() == node.index())
+                .expect("it drew");
+            let rows: Vec<f32> = (delta.runs_of(segment).iter())
+                .filter_map(|run| delta.run_records::<GlyphRec>(run))
+                .flatten()
+                .map(|glyph| glyph.origin[1])
+                .collect();
+            let on = |row: f32| rows.iter().filter(|held| **held == row).count();
+            let most = rows.iter().copied().max_by_key(|row| on(*row));
+            let most = most.expect("it drew glyphs");
+            assert!(2 * on(most) > rows.len(), "most of {rows:?} on one row");
+            most
+        };
+        let amount = row(amount);
+        for (name, node) in names {
+            assert_eq!(row(node), amount, "{name:?} beside an amount at {scale}x");
+        }
+    }
+}
+
 /// At `scale = 1.0` and 13 px (`<= 24 px`), numeric placement snaps every digit
 /// advance to whole device pixels (8 px for IBM Plex Sans 13 px vs 7.8 px
 /// unrounded), puts every digit in subpixel bin 0 (a single slot/raster per

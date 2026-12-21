@@ -118,7 +118,7 @@ pub(crate) struct TextBuffer {
     ///
     /// cosmic-text has no per-cluster tracking, so spacing is applied
     /// POST-shape: `measure_buffer` folds it into the measured width and
-    /// `ShapedText::from_buffer` shifts each painted cluster by
+    /// `ShapedText::on_face` shifts each painted cluster by
     /// `letter_spacing x visual_cluster_index` — counted from the line's
     /// visual left edge, direction-aware for RTL-base lines (audit F1).
     /// Stored here so the shape made from this buffer places its glyphs
@@ -385,6 +385,7 @@ impl TextBuffer {
     /// so a soft-wrapped logical line contributes one count per wrap.
     /// (`run.line_i` is the *source* line index — every wrapped segment of
     /// one logical line shares it, so it must not drive the cap.)
+    #[cfg(test)]
     pub fn last_baseline(&self) -> Option<f32> {
         let cap = if self.max_lines > 0 {
             usize::try_from(self.max_lines).unwrap_or(usize::MAX)
@@ -926,7 +927,7 @@ fn ellipsize_unbounded(text: &str, max_lines: u32, out: &mut String) -> bool {
 /// `letter_spacing` is applied POST-shape (audit F1): each line widens by
 /// `letter_spacing x (cluster_count - 1)` — one tracking gap between each
 /// pair of visually adjacent clusters, none after the last. This mirrors
-/// exactly the per-cluster shifts `ShapedText::from_buffer` applies at
+/// exactly the per-cluster shifts `ShapedText::on_face` applies at
 /// paint time (visual-order indexing, direction-aware for RTL-base
 /// lines), so measure == paint in both directions: the widening equals
 /// the visually-rightmost cluster's paint shift regardless of which end

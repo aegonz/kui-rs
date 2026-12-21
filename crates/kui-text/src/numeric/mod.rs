@@ -64,6 +64,7 @@ use std::time::Duration;
 use cosmic_text::{CacheKey, CacheKeyFlags};
 
 use crate::glyph_key::{GlyphKey, NO_FACE};
+use crate::line_face::LineFace;
 use crate::raster::FaceKey;
 
 pub(crate) use pitch::{pitched_span, snap_shape};
@@ -573,17 +574,16 @@ impl NumericFace {
     }
 
     /// The baseline of a placed line from its top, for text at `size`
-    /// pixels in lines `line_height` pixels tall: cosmic-text's `line_y`
-    /// (`cosmic-text-0.19.0/src/buffer.rs`, `LayoutRunIter::next`) for a
-    /// line of this face's glyphs.
+    /// pixels in lines `line_height` pixels tall: the row every line of
+    /// this face's styles stands on (`LineFace::baseline`).
     #[must_use]
     pub fn baseline(&self, size: f32, line_height: f32) -> f32 {
-        let max_ascent = 0.0_f32.max(size * self.ascent);
-        let max_descent = 0.0_f32.max(size * self.descent);
+        let face = LineFace {
+            ascent: self.ascent,
+            descent: self.descent,
+        };
         // cosmic-text's line top less its vertical scroll: both 0 for a
         // placed line.
-        let line_top = 0.0_f32;
-        let centering_offset = (line_height - (max_ascent + max_descent)) / 2.0;
-        line_top + centering_offset + max_ascent
+        face.baseline(0.0, size, line_height)
     }
 }

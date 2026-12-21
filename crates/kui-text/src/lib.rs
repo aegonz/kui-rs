@@ -48,6 +48,7 @@ mod glyph_bounds;
 mod glyph_key;
 mod icons;
 mod library;
+mod line_face;
 mod match_ledger;
 #[cfg(test)]
 mod nearest_weight;

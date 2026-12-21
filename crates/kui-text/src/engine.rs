@@ -36,6 +36,7 @@ use crate::family::FontFamily;
 use crate::glyph_bounds::GlyphBounds;
 use crate::glyph_key::NO_FACE;
 use crate::library::{FamilyStatus, FontLibrary, family_status};
+use crate::line_face::LineFace;
 use crate::match_ledger::FontMatchLedger;
 use crate::numeric::table::NumericTables;
 use crate::numeric::{
@@ -277,10 +278,8 @@ pub struct LineBox {
     /// [`ShapedText::size`] height.
     pub height: f32,
     /// The baseline from the line's top: the
-    /// [`ShapedText::first_baseline`] of a one-line shape of the prewarm
-    /// sample (`"Ag 0123456789.,-+%:()"`) in the style. A face that lacks one of
-    /// its characters brings a fallback face into that line, whose ascent
-    /// can move the baseline off the one the style's own text draws on.
+    /// [`ShapedText::first_baseline`] of any text in the style. Its primary
+    /// face places it, whatever faces the text's characters are drawn in.
     pub baseline: f32,
 }
 
@@ -393,6 +392,9 @@ pub struct TextEngine {
     /// its sample shape drew in that face: the ASCII template's face, and
     /// glyphs it adds to the cmap's ([`Self::prewarm_glyphs`]).
     primaries: Vec<(FontSpec, FaceKey, Vec<u16>)>,
+    /// What places the lines of each primary face a shape was asked in, by
+    /// what a style asks a face with ([`Self::line_face`]).
+    line_faces: Vec<(FontSpec, Option<LineFace>)>,
     /// Whether [`Self::prewarm`] has run: from then on, a scan inside a
     /// shape is an undeclared style's.
     prewarmed: bool,
@@ -440,6 +442,23 @@ pub struct TextEngine {
     not_sync: PhantomData<Cell<()>>,
 }
 
+/// The face prewarm finds for `style` in `fonts`, its primary one: its
+/// family's, else the first the fallback lists give.
+fn primary_font(fonts: &mut CosmicFontSystem, style: &TextStyle) -> Option<Arc<cosmic_text::Font>> {
+    let attrs = text_style_to_attrs(style);
+    let matches = fonts.get_font_matches(&attrs);
+    let families = [&attrs.family];
+    FontFallbackIter::new(
+        fonts,
+        &matches,
+        &families,
+        &[],
+        PREWARM_SAMPLE,
+        attrs.weight,
+    )
+    .next()
+}
+
 impl TextEngine {
     /// An engine over a clone of `library`'s fonts, whose face ids are the
     /// library's.
@@ -462,6 +481,7 @@ impl TextEngine {
             faces: Vec::new(),
             face_classes: Vec::new(),
             primaries: Vec::new(),
+            line_faces: Vec::new(),
             prewarmed: false,
             declared: 0,
             prewarm_icons: Vec::new(),
@@ -920,11 +940,12 @@ impl TextEngine {
     /// shape in that style lays them out. `None` for an id past the table
     /// (counted).
     ///
-    /// Made from a shape of a short sample (`"Ag 0123456789.,-+%:()"`, the
-    /// prewarm's) outside the shape cache and kept on the style for the
-    /// last scale asked, so later calls at that scale read the style
-    /// table: no hash, no probe, no allocation. Another scale replaces it
-    /// (one engine serves one window's scale).
+    /// Its height comes from a shape of a short sample
+    /// (`"Ag 0123456789.,-+%:()"`, the prewarm's) outside the shape cache,
+    /// its baseline from the style's primary face. Both are kept on the
+    /// style for the last scale asked, so later calls at that scale read
+    /// the style table: no hash, no probe, no allocation. Another scale
+    /// replaces them (one engine serves one window's scale).
     pub fn line_box(&mut self, id: StyleId, scale: f32) -> Option<LineBox> {
         self.owner.check();
         let resolved = self.resolved(id)?;
@@ -950,10 +971,14 @@ impl TextEngine {
         );
         self.shape_invocations += 1;
         let height = buffer.size().height;
-        let line = LineBox {
-            height,
-            baseline: buffer.first_baseline().unwrap_or(height),
-        };
+        let baseline = self.line_face(&scaled).map_or_else(
+            || buffer.first_baseline().unwrap_or(height),
+            |face| {
+                let metrics = buffer.buffer().metrics();
+                face.baseline(0.0, metrics.font_size, metrics.line_height)
+            },
+        );
+        let line = LineBox { height, baseline };
         self.keep_scratch(buffer.into_buffer());
         self.styles[id.index()].line_box = Some((scale.to_bits(), line));
         line
@@ -1034,22 +1059,23 @@ impl TextEngine {
 
     /// `style`'s decoration metrics from the face prewarm finds for it.
     fn metrics_of(&mut self, style: &TextStyle) -> DecorationMetrics {
-        let attrs = text_style_to_attrs(style);
         self.note_match(style);
-        let matches = self.fonts.get_font_matches(&attrs);
-        let face = FontFallbackIter::new(
-            &mut self.fonts,
-            &matches,
-            &[&attrs.family],
-            &[],
-            PREWARM_SAMPLE,
-            attrs.weight,
-        )
-        .next();
-        face.map_or_else(
+        primary_font(&mut self.fonts, style).map_or_else(
             || DecorationMetrics::without_face(style.font_size),
             |font| DecorationMetrics::of_face(font.as_swash(), style.font_size),
         )
+    }
+
+    /// What places the lines of `style`: its primary face's ascent and
+    /// descent, looked up once for each family, weight and slant asked.
+    fn line_face(&mut self, style: &TextStyle) -> Option<LineFace> {
+        let ask = FontSpec::of(style);
+        if let Some((_, face)) = self.line_faces.iter().find(|(held, _)| *held == ask) {
+            return *face;
+        }
+        let face = primary_font(&mut self.fonts, style).and_then(|font| LineFace::of(&font));
+        self.line_faces.push((ask, face));
+        face
     }
 
     /// The decoration lines of `text` in the style registered as `id`, as
@@ -1491,7 +1517,8 @@ impl TextEngine {
         );
         self.ellipsis_scratch.trim_to_bound(SCRATCH_MAX_TEXT);
         self.shape_invocations += 1;
-        let mut shaped = ShapedText::from_buffer(&buffer);
+        let face = self.line_face(&scaled);
+        let mut shaped = ShapedText::on_face(&buffer, face);
         // An ellipsized style's shape takes the pitch only whole (a cut
         // shape is not simple) and only where the pitch keeps it inside its
         // width: there the table's figure is too wide too, and falls back
@@ -1586,7 +1613,9 @@ impl TextEngine {
                     .is_err()
             })
         });
-        let mut shaped = ShapedText::from_buffer(&buffer);
+        // Kept here, so no shape in a frame looks the style's face up.
+        let line_face = self.line_face(&style);
+        let mut shaped = ShapedText::on_face(&buffer, line_face);
         self.note_faces(&buffer, &mut shaped);
         if let Some(face) = face
             && !self.primaries.iter().any(|(known, ..)| known == spec)
@@ -2147,7 +2176,8 @@ pub(crate) mod tests {
         let scaled = at_scale(style, scale);
         let hinting = crate::raster::hinting(scale, scaled.font_size);
         let buffer = TextBuffer::with_flags(fonts, text, &scaled, width, hinting);
-        let mut shaped = ShapedText::from_buffer(&buffer);
+        let face = primary_font(fonts, &scaled).and_then(|font| LineFace::of(&font));
+        let mut shaped = ShapedText::on_face(&buffer, face);
         for (run, cosmic_run) in shaped
             .glyph_runs
             .iter_mut()
@@ -3053,6 +3083,109 @@ pub(crate) mod tests {
         assert_eq!(shapes(&engine), before + 1, "replaced by the last scale");
         assert_eq!(engine.line_box(id, 1.0), again);
         assert_eq!(shapes(&engine), before + 1, "kept again");
+    }
+
+    /// Text drawn in Plex Sans and in other faces of this Mac's: each text,
+    /// and whether Plex has every character of it.
+    const IN_OTHER_FACES: [(&str, bool); 8] = [
+        ("Ag 09", true),
+        ("\u{64a}\u{646}\u{627}\u{64a}\u{631}", false),
+        ("\u{661}\u{662}\u{663}", false),
+        ("\u{64a}\u{646}\u{627}\u{64a}\u{631} 2026", false),
+        ("Lunch \u{1f600}", false),
+        ("\u{6708}", false),
+        ("\u{e21}\u{e01}\u{e23}\u{e32}\u{e04}\u{e21}", false),
+        ("\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}", false),
+    ];
+
+    /// Plex Sans, the default family, over this Mac's fonts.
+    fn plex_over_host() -> FontLibrary {
+        FontLibrary::builder()
+            .font_data(PLEX)
+            .default_family("IBM Plex Sans")
+            .build()
+    }
+
+    /// An engine over Plex Sans and this Mac's fonts, and Plex's place in
+    /// its face table.
+    fn over_this_macs_fonts(library: &FontLibrary) -> (TextEngine, u16) {
+        let mut engine = TextEngine::new(library);
+        let latin = engine.shape_style("Ag", &TextStyle::default(), None, 1.0);
+        let plex = latin.glyph_runs[0].glyphs()[0].face();
+        (engine, plex)
+    }
+
+    /// A line stands on its style's baseline whatever faces draw it: a
+    /// Latin word, an Arabic or Hindi name, an emoji and a figure in one
+    /// style lie on one pixel row, the row of an empty label and of the
+    /// numeric table. Every text but the first is checked to be drawn in
+    /// another face, with no missing glyph, so a machine without the faces
+    /// fails here. A style twice the size stands elsewhere.
+    #[test]
+    fn a_line_stands_on_its_styles_baseline_whatever_faces_draw_it() {
+        let library = plex_over_host();
+        let (mut engine, plex) = over_this_macs_fonts(&library);
+        let mut moved = Vec::new();
+        for size in [13.0, 16.0, 48.0] {
+            let style = TextStyle::default().font_size(size);
+            let id = engine.style(&style);
+            for scale in [1.0, 1.5, 2.0] {
+                let line = engine.line_box(id, scale).expect("registered");
+                for (text, latin) in IN_OTHER_FACES {
+                    let what = format!("{text:?} at {size} pt, {scale}x");
+                    let shaped = engine.shape_style(text, &style, None, scale);
+                    let glyphs = shaped.glyph_runs[0].glyphs();
+                    assert!(
+                        glyphs.iter().all(|glyph| glyph.place().0.glyph_id() != 0),
+                        "{what}: a missing glyph"
+                    );
+                    let others = glyphs.iter().any(|glyph| glyph.face() != plex);
+                    assert_eq!(others, !latin, "{what}: drawn in another face");
+                    assert_eq!(shaped.size.height, line.height, "{what}: its height");
+                    if shaped.first_baseline != Some(line.baseline) {
+                        moved.push(format!(
+                            "{what}: {:?}, not {}",
+                            shaped.first_baseline, line.baseline
+                        ));
+                    }
+                }
+                let twice = style.font_size(2.0 * size);
+                let shaped = engine.shape_style("Ag 09", &twice, None, scale);
+                assert_ne!(shaped.first_baseline, Some(line.baseline), "the control");
+            }
+        }
+        assert!(moved.is_empty(), "off the style's baseline: {moved:#?}");
+    }
+
+    /// Every line of a text stands one line height under the one before,
+    /// whatever faces each is drawn in, and the last baseline is the last
+    /// shown line's.
+    #[test]
+    fn lines_in_other_faces_stand_a_line_height_apart() {
+        let library = plex_over_host();
+        let (mut engine, _) = over_this_macs_fonts(&library);
+        let text = IN_OTHER_FACES.map(|(text, _)| text).join("\n");
+        let style = TextStyle::default().font_size(13.0);
+        let id = engine.style(&style);
+        for scale in [1.0, 1.5, 2.0] {
+            let first = engine.line_box(id, scale).expect("registered").baseline;
+            let height = 13.0 * scale * style.shape.line_height;
+            let shaped = engine.shape_style(&text, &style, None, scale);
+            assert_eq!(shaped.glyph_runs.len(), IN_OTHER_FACES.len());
+            for (at, run) in shaped.glyph_runs.iter().enumerate() {
+                let want = (at as f32).mul_add(height, first);
+                let off = (run.line_y() - want).abs();
+                assert!(off < 0.01, "line {at} at {scale}x: {off} px off");
+            }
+            let last = shaped.glyph_runs.last().map(GlyphRun::line_y);
+            assert_eq!(shaped.last_baseline(), last);
+            let capped = engine.shape_style(&text, &style.max_lines(3), None, scale);
+            assert_eq!(
+                capped.last_baseline(),
+                Some(capped.glyph_runs[2].line_y()),
+                "the last shown line's"
+            );
+        }
     }
 
     #[test]
