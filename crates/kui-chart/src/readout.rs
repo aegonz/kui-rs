@@ -23,11 +23,11 @@
 //! along the value axis, past the bars' far end or before them. Where that
 //! has no room either, it lists fewer stacks, counts the rest under `+n` and
 //! still sums every shown one: an upright chart's card to fit past the bars,
-//! a horizontal one's to fit beside the slot. A horizontal chart's card
-//! keeps at least half its stacks and its total ([`Lines::halves`]): with
-//! less room than that it stays whole, over the end of the bars. A short plot
-//! lists as many as it holds, one shorter than a row lights its slot and
-//! shows no card, and a category with no bar has its card over its slot.
+//! a horizontal one's to fit beside the slot. It keeps at least half its
+//! stacks and its total ([`Lines::halves`]): with less room than that it
+//! stays whole, over the end of the bars. A short plot lists as many as it
+//! holds, one shorter than a row lights its slot and shows no card, and a
+//! category with no bar has its card over its slot.
 //! It is laid out by sums: the names' column, the held category
 //! labels' width and the figures' advances are measured in its Measure.
 //! The Measure reads first whether a hover is held, and measures nothing
@@ -441,7 +441,7 @@ impl<S: State> Body for ReadoutBody<S> {
                     loc,
                     rows,
                 );
-                if props.horizontal && !lines.halves(&short) {
+                if !lines.halves(&short) {
                     return None;
                 }
                 lines = short;

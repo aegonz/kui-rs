@@ -805,36 +805,46 @@ fn a_hidden_stack_leaves_the_card_and_the_pick() {
 }
 
 /// On a narrow plot where the card fits beside a middle slot on neither side,
-/// the card sits along the value axis inside the plot and never covers the
-/// hovered category's bars.
+/// the card sits along the value axis inside the plot, clear of the hovered
+/// category's bars, with fewer stacks where it must. Where that would leave
+/// it less than half of them it is whole, over the bars' end.
 #[test]
-fn a_narrow_plot_places_the_card_without_covering_the_bar() {
-    let shape = Shape {
-        size: (260, 240),
-        ..Shape::bars(6, 8)
-    };
-    let data = board_cats(6, 8);
-    let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
-    for cat in 0..shape.cats {
-        load.hover_on(cat);
-        let (card, [w, h]) = load.card(0);
-        let [x0, y0, x1, y1] = card.unwrap_or_else(|| panic!("cat {cat}: no card"));
-        assert!(
-            x0 >= 0.0 && y0 >= 0.0 && x1 <= w + 0.01 && y1 <= h + 0.01,
-            "cat {cat}: card {card:?} outside {w}x{h}"
-        );
-        let bars = bars_in(&load, cat);
-        assert!(!bars.is_empty(), "cat {cat}: no bars");
-        for bar in &bars {
-            let [bx0, by0, bx1, by1] = bar.rect;
-            let overlaps = x0 < bx1 && x1 > bx0 && y0 < by1 && y1 > by0;
+fn a_narrow_plot_s_card_clears_the_bars_or_keeps_every_stack() {
+    let mut shortened = 0;
+    for height in [240, 320] {
+        let shape = Shape {
+            size: (260, height),
+            fill: true,
+            ..Shape::bars(6, 8)
+        };
+        let data = board_cats(6, 8);
+        let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
+        for cat in 0..shape.cats {
+            load.hover_on(cat);
+            let (card, [w, h]) = load.card(0);
+            let [x0, y0, x1, y1] = card.unwrap_or_else(|| panic!("cat {cat}: no card"));
             assert!(
-                !overlaps,
-                "cat {cat}: card {card:?} overlaps bar {:?} in {w}x{h}",
-                bar.rect
+                x0 >= 0.0 && y0 >= 0.0 && x1 <= w + 0.01 && y1 <= h + 0.01,
+                "cat {cat}: card {card:?} outside {w}x{h}"
             );
+            let bars = bars_in(&load, cat);
+            assert!(!bars.is_empty(), "cat {cat}: no bars");
+            let covers = bars.iter().any(|bar| {
+                let [bx0, by0, bx1, by1] = bar.rect;
+                x0 < bx1 && x1 > bx0 && y0 < by1 && y1 > by0
+            });
+            let listed = (shapes_of(&load, READOUT).0.iter())
+                .filter(|q| swatch(q))
+                .count();
+            assert!(listed >= 4, "cat {cat} in {w}x{h}: {listed} of 8 stacks");
+            assert!(
+                !covers || listed == 8,
+                "cat {cat} in {w}x{h}: card {card:?} covers its bars and lists {listed}"
+            );
+            shortened += usize::from(listed < 8);
         }
     }
+    assert!(shortened > 0, "a card is shortened to clear its bars");
 }
 
 /// On a horizontal chart a card that fits neither under nor over its
