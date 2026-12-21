@@ -2239,7 +2239,7 @@ fn typed_then<S: FieldSource>(
     ([typed, changed], text)
 }
 
-/// Two rows.
+/// Two rows; a [`Detail`] shows the first.
 fn two_rows(lease: &mut Lease<'_>) -> StateId<Rows> {
     lease.insert_state(|cx| Rows {
         rows: Box::new([
@@ -2248,6 +2248,59 @@ fn two_rows(lease: &mut Lease<'_>) -> StateId<Rows> {
         ]),
         ids: cx.local(vec![0]),
     })
+}
+
+/// An entry field over the row the first of [`Rows::ids`] names.
+#[derive(PartialEq)]
+struct Detail {
+    rows: StateId<Rows>,
+    style: StyleId,
+}
+
+impl Component for Detail {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let rows = self.rows;
+        let at = ui.read(&ui.state(rows).ids)[0] as u32;
+        let source = LensAtMut::new(rows, row, row_mut, at);
+        ui.add(TextField::of(source, self.style).entry(true));
+    }
+}
+
+/// An entry field bound to another row while it has the focus forgets the
+/// text it took from the first, which Escape and a blur put back: neither
+/// writes it over the row it shows now.
+#[test]
+fn an_entry_field_bound_to_another_state_never_writes_the_old_text_there() {
+    for escape in [false, true] {
+        let mut shown = None;
+        let mut window = Window::new(|lease, style| {
+            let rows = two_rows(lease);
+            shown = Some(rows);
+            Detail { rows, style }
+        });
+        let rows = shown.expect("made with the window");
+        window
+            .phases
+            .lease()
+            .update(rows, |rows, marks| {
+                rows.ids.edit(marks, |ids| ids[0] = 1);
+            })
+            .expect("the rows");
+        window.turn();
+        assert_eq!(
+            window.phases.focused(),
+            Some(window.field),
+            "the same field"
+        );
+        if escape {
+            window.key(Key::Named(NamedKey::Escape), "");
+        }
+        window.focus(None);
+        let lease = window.phases.lease();
+        let state = lease.state(rows).expect("the rows");
+        let texts = [0, 1].map(|at: usize| state.rows[at].text(&lease).to_owned());
+        assert_eq!(texts, ["first", "second"], "escape: {escape}");
+    }
 }
 
 /// A field bound through its own state, or through an index lens, reports

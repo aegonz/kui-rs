@@ -3094,6 +3094,11 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction, OnBlur: FieldActi
             self.history.rebound();
             self.typing.rebound();
             report = Some(TextUndo::default());
+            // An entry field's copy of its text at focus is the other
+            // state's too: Escape or a blur must not write it over this
+            // one's.
+            self.has_entry_snapshot = false;
+            let_go(&mut self.entry_snapshot);
         }
         // A field that turns into a password field drops its history here,
         // as it is laid out, not at its next event: a show-password button
