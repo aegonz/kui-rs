@@ -7,7 +7,7 @@ use std::fmt;
 use super::civil::CivilDateTime;
 use super::pattern::{Cycle, Op, Width, month_list, weekday_list};
 use crate::facts::Locale;
-use crate::figure::{AFFIX_MAX, BODY_MAX, DigitSystem, Figure, codes};
+use crate::figure::{AFFIX_MAX, BODY_MAX, DigitSystem, Figure, codes, digit_byte_with};
 
 /// The most UTF-8 bytes [`DateText`] holds.
 pub const DATE_TEXT_MAX: usize = 128;
@@ -272,7 +272,7 @@ pub(crate) fn figure(ops: &[Op], arena: &str, at: CivilDateTime, loc: &Locale) -
             body = rest;
         }
     }
-    let mut out = Figure::empty(digits);
+    let mut out = Figure::empty(digit_byte_with(digits, loc.figure_digits()));
     let mut codes = [0; BODY_MAX];
     let mut len = 0;
     for op in body {

@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::MAX_SCALE;
 use crate::date::{self, DateForm, Dates};
-use crate::figure::{AFFIX_MAX, DigitSystem, codes};
+use crate::figure::{self, AFFIX_MAX, DigitSystem, codes};
 use crate::raw::{CurrencyFacts, NumberStyle, RawFacts, StyleFacts};
 use crate::samples::{RELATIVE_DAYS, RELATIVE_NAMED};
 
@@ -427,6 +427,9 @@ struct Facts {
     marks: [[u8; 2]; 2],
     minimum_grouping: u8,
     digits: DigitSystem,
+    /// The byte its figures hold: the digit system, and whether anything in
+    /// `text` is right-to-left ([`figure::digit_byte`]).
+    figure_digits: u8,
     /// The minus, plus and percent signs as the locale writes them on
     /// their own (bidi marks included): what a parser takes besides the
     /// common forms.
@@ -638,6 +641,12 @@ impl Locale {
     /// The dates' patterns, names and words.
     pub(crate) const fn dates(&self) -> &Dates {
         &self.facts.dates
+    }
+
+    /// The digit byte its figures hold ([`figure::digit_byte`]).
+    #[inline]
+    pub(crate) const fn figure_digits(&self) -> u8 {
+        self.facts.figure_digits
     }
 
     /// The text every span points into.
@@ -1090,6 +1099,7 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         marks,
         minimum_grouping: raw.minimum_grouping_digits.max(1),
         digits,
+        figure_digits: figure::digit_byte(digits, &text),
         signs,
         sign_chars,
         styles,

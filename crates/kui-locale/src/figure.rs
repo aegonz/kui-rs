@@ -103,6 +103,30 @@ const ZEROS: [char; 26] = [
 /// grouping marks (U+066B, U+066C) when a figure is written out.
 const ARABIC_MARKS: u8 = 0x80;
 
+/// The bit of a figure's digit byte that says its locale writes some
+/// right-to-left text ([`digit_byte`]): without it no affix holds any, and
+/// none is scanned. It travels in a byte each figure copies from its locale
+/// anyway, so it costs formatting nothing.
+const WRITES_RTL: u8 = 0x40;
+const _: () = assert!(
+    ZEROS.len() <= WRITES_RTL as usize && WRITES_RTL & ARABIC_MARKS == 0,
+    "a digit system's id leaves the bit free"
+);
+
+/// The digit byte the figures of a locale hold: its digit system, and
+/// whether `text`, everything the locale writes, holds right-to-left text.
+/// Read once, as the locale is derived.
+pub(crate) fn digit_byte(digits: DigitSystem, text: &str) -> u8 {
+    let rtl = holds_rtl(text.as_bytes(), text.len());
+    digits.0 | if rtl { WRITES_RTL } else { 0 }
+}
+
+/// [`digit_byte`] for `digits` in place of the system in `byte`, a locale's:
+/// a date's figures write its digits without the Arabic marks.
+pub(crate) const fn digit_byte_with(digits: DigitSystem, byte: u8) -> u8 {
+    digits.0 | (byte & WRITES_RTL)
+}
+
 /// N'Ko's index in [`ZEROS`]: the one system whose digits are strong
 /// right-to-left ([`DigitSystem::is_rtl`]).
 const NKO: u8 = 3;
@@ -192,7 +216,8 @@ pub struct Figure {
     body_len: u8,
     prefix_len: u8,
     suffix_len: u8,
-    digits: DigitSystem,
+    /// The digit system's id, and [`WRITES_RTL`].
+    digits: u8,
     decimal: u8,
 }
 
@@ -226,7 +251,7 @@ const fn in_marks(bytes: &[u8; AFFIX_MAX], len: usize) -> bool {
 }
 
 /// The byte at `at` of `bytes[..len]`, 0 past its end.
-const fn byte_at(bytes: &[u8; AFFIX_MAX], len: usize, at: usize) -> u8 {
+const fn byte_at(bytes: &[u8], len: usize, at: usize) -> u8 {
     if at < len { bytes[at] } else { 0 }
 }
 
@@ -240,8 +265,8 @@ const fn byte_at(bytes: &[u8; AFFIX_MAX], len: usize, at: usize) -> u8 {
 /// of the lead bytes it looks for. A few code points of those blocks are
 /// not strong right-to-left characters (Hebrew points, Arabic-Indic
 /// digits); counting them costs a shape, never a wrong order.
-const fn holds_rtl(bytes: &[u8; AFFIX_MAX], len: usize) -> bool {
-    let len = if len < AFFIX_MAX { len } else { AFFIX_MAX };
+const fn holds_rtl(bytes: &[u8], len: usize) -> bool {
+    let len = if len < bytes.len() { len } else { bytes.len() };
     let mut i = 0;
     while i < len {
         let (b1, b2) = (byte_at(bytes, len, i + 1), byte_at(bytes, len, i + 2));
@@ -287,13 +312,14 @@ impl Figure {
             body_len: 2,
             prefix_len: 0,
             suffix_len: 0,
-            digits: DigitSystem::LATIN,
+            digits: DigitSystem::LATIN.0,
             decimal: 2,
         }
     };
 
-    /// An empty figure the formatter fills.
-    pub(crate) const fn empty(digits: DigitSystem) -> Self {
+    /// An empty figure the formatter fills, holding its locale's `digits`
+    /// ([`digit_byte`]).
+    pub(crate) const fn empty(digits: u8) -> Self {
         Self {
             body: [0; BODY_MAX],
             prefix: [0; AFFIX_MAX],
@@ -366,9 +392,19 @@ impl Figure {
     /// sign and currency left of them), so what draws it shapes it whole
     /// rather than its parts apart. An affix that [`Self::joins`] is
     /// written in marks, never right-to-left.
+    ///
+    /// A figure of a locale that writes no right-to-left text at all
+    /// answers with one bit test; only another's affixes are scanned.
     #[inline]
     #[must_use]
     pub const fn has_rtl_affix(&self) -> bool {
+        self.digits & WRITES_RTL != 0 && self.scan_affixes()
+    }
+
+    /// Whether an affix's bytes hold right-to-left text.
+    #[cold]
+    #[inline(never)]
+    const fn scan_affixes(&self) -> bool {
         holds_rtl(&self.prefix, self.prefix_len as usize)
             || holds_rtl(&self.suffix, self.suffix_len as usize)
     }
@@ -376,7 +412,7 @@ impl Figure {
     /// The digit system the body's codes are written in.
     #[must_use]
     pub const fn digits(&self) -> DigitSystem {
-        self.digits
+        DigitSystem(self.digits & !WRITES_RTL)
     }
 
     /// The index of the decimal mark in the body, or the body's length when
@@ -393,7 +429,7 @@ impl Figure {
         let before = &self.body()[..self.decimal_at().min(self.body().len())];
         let body: usize = before
             .iter()
-            .map(|&code| self.digits.char(code).len_utf8())
+            .map(|&code| self.digits().char(code).len_utf8())
             .sum();
         self.prefix_bytes().len() + body
     }
@@ -406,7 +442,7 @@ impl Figure {
         out[..prefix.len()].copy_from_slice(prefix);
         len += prefix.len();
         for &code in self.body() {
-            len += self.digits.char(code).encode_utf8(&mut out[len..]).len();
+            len += self.digits().char(code).encode_utf8(&mut out[len..]).len();
         }
         let suffix = self.suffix_bytes();
         out[len..len + suffix.len()].copy_from_slice(suffix);
@@ -438,7 +474,7 @@ impl PartialEq for Figure {
         self.body() == other.body()
             && self.prefix_bytes() == other.prefix_bytes()
             && self.suffix_bytes() == other.suffix_bytes()
-            && self.digits == other.digits
+            && self.digits() == other.digits()
             && self.decimal == other.decimal
     }
 }
@@ -450,7 +486,7 @@ impl std::hash::Hash for Figure {
         self.body().hash(state);
         self.prefix_bytes().hash(state);
         self.suffix_bytes().hash(state);
-        self.digits.hash(state);
+        self.digits().hash(state);
         self.decimal.hash(state);
     }
 }
@@ -479,7 +515,7 @@ mod tests {
 
     #[test]
     fn an_affix_joins_when_it_is_written_in_marks() {
-        let mut figure = Figure::empty(DigitSystem::LATIN);
+        let mut figure = Figure::empty(DigitSystem::LATIN.0);
         assert_eq!(figure.joins(), [true, true]);
         for (prefix, suffix, joins) in [
             ("-", "", [true, true]),
@@ -614,6 +650,30 @@ mod tests {
             }
         }
         assert!(!Figure::PLACEHOLDER.has_rtl_affix());
+    }
+
+    /// Only a locale that writes right-to-left text has its figures'
+    /// affixes scanned: every other's answer with one bit, which is all a
+    /// frame of their amounts pays. The bit changes neither what the figure
+    /// says of its digits nor what it equals.
+    #[test]
+    fn only_a_right_to_left_locale_has_its_affixes_scanned() {
+        use crate::testing::{FIXTURE_IDS, fixture};
+        use crate::{Fixed, Fmt, Locale};
+        for id in FIXTURE_IDS {
+            let loc = Locale::from_raw(&fixture(id).raw).0;
+            let figure = Fmt::money(Fixed::new(123_456, 2), loc.currency()).figure(&loc);
+            assert_eq!(
+                figure.digits & WRITES_RTL != 0,
+                id.starts_with("ar_"),
+                "{id}"
+            );
+            assert_eq!(figure.digits(), loc.digits(), "{id}");
+            let mut other = figure;
+            other.digits ^= WRITES_RTL;
+            assert_eq!(figure, other, "{id}: the bit is no part of the text");
+        }
+        assert_eq!(Locale::ascii().figure_digits(), 0);
     }
 
     /// The digit zeros whose Bidi_Class is R or AL (UnicodeData.txt): N'Ko

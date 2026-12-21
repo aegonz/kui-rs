@@ -288,7 +288,7 @@ impl Fmt {
 
         let s = locale.style(style);
         let money = matches!(style, NumberStyle::Currency | NumberStyle::Accounting);
-        let mut figure = Figure::empty(locale.digits());
+        let mut figure = Figure::empty(locale.figure_digits());
         // A value that rounds to zero is not negative.
         let affixes = match (self.sign, signed < 0) {
             (Sign::Never, _) => &s.positive,
