@@ -124,6 +124,7 @@
 //!     _: (Popup<Counter, ()>, PopupState, Dismissed, PopupNode<'_, '_, Counter, ()>, popup::Reason),
 //!     _: (Popover, Alert<Counter, ()>, Sheet<Counter, ()>, DialogText, Tip, TipHost, Step),
 //!     _: (Toast<u32>, Toasts<u32>, ToastId, ToastHost<Counter, u32, Counter, ()>),
+//!     _: (Checkbox, Change<bool>, To<Action<Counter, (), bool>>),
 //!     _: (SessionOptions, RememberKey, Remembered),
 //! ) {
 //! }
@@ -466,8 +467,8 @@ pub mod prelude {
     // there, too general a name for every app's scope).
     pub use kui_widgets::{Request, RequestView, StatusAt};
     // A form control's value: a checkbox, bound to a cell or handing each
-    // change to the app (kui-widgets).
-    pub use kui_widgets::{Change, Checkbox};
+    // change to the app, whole or as the value alone (kui-widgets).
+    pub use kui_widgets::{Change, Checkbox, To};
     // An icon: one of a set's ([`IconId`](kui_types::icon::IconId); the
     // default theme's set is `kui::icons`, a constant per icon) or the
     // feel's glyph for a role, at a step size (kui-widgets, kui-types).
