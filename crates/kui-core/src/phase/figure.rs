@@ -74,6 +74,12 @@ const _: () = assert!(
     "a figure's two affixes fit in a cleared list (`Affixes::pair`)"
 );
 const _: () = assert!(kui_locale::AFFIX_MAX <= 24, "an affix's key holds 24 bytes");
+// `Parts::join` would otherwise stop a longer body short in a release
+// build, and the figure would be written with digits missing.
+const _: () = assert!(
+    kui_locale::BODY_MAX <= MAX_NUM_BYTES,
+    "a figure's body fits a placed line"
+);
 
 /// The UTF-8 the shaper draws for a figure at most: a body of
 /// [`MAX_NUM_BYTES`] codes, three bytes each, or a whole figure as the
