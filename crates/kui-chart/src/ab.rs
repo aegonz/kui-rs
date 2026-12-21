@@ -237,8 +237,10 @@ pub struct Shape {
     pub stack: Stack,
     /// The value axis.
     pub axis: ValueAxis,
-    /// The window's size, in points at scale 1.
+    /// The window's size, in points.
     pub size: (u32, u32),
+    /// Device pixels a point ([`Self::at`]).
+    pub scale: f32,
     /// The board cell each chart takes its targets from, if any.
     pub target: Option<u8>,
     /// Over and under in their own colours.
@@ -267,7 +269,7 @@ pub struct Shape {
 
 impl Shape {
     /// One chart of `cats` months by `stacks` groups, stacked, in dollars,
-    /// in a 640 by 240 window.
+    /// in a 640 by 240 window at 1x.
     #[must_use]
     pub const fn bars(cats: usize, stacks: usize) -> Self {
         Self {
@@ -277,6 +279,7 @@ impl Shape {
             stack: Stack::Stacked,
             axis: ValueAxis::money(Currency::code(*b"USD")),
             size: (640, 240),
+            scale: 1.0,
             target: None,
             over_under: false,
             horizontal: false,
@@ -290,6 +293,12 @@ impl Shape {
         }
     }
 
+    /// The same charts on a display of `scale` device pixels a point.
+    #[must_use]
+    pub const fn at(self, scale: f32) -> Self {
+        Self { scale, ..self }
+    }
+
     /// `charts` charts of 12 months by 8 groups, one under another.
     #[must_use]
     pub const fn board(charts: usize) -> Self {
@@ -299,6 +308,21 @@ impl Shape {
             ..Self::bars(12, 8)
         }
     }
+}
+
+/// Runs `check` at 1x and at 2x: text is laid out on whole device pixels,
+/// and digits on their own pitch at 1x alone, so a layout that holds at one
+/// scale may not at the other.
+pub fn each_scale(check: fn(f32)) {
+    for scale in [1.0, 2.0] {
+        eprintln!("at {scale}x");
+        check(scale);
+    }
+}
+
+/// `size` points as device pixels at `scale`.
+fn device(size: (u32, u32), scale: f32) -> [u32; 2] {
+    [size.0, size.1].map(|v| (v as f32 * scale).round() as u32)
 }
 
 /// The charts, one under another (in a scroll with [`Shape::scroll`]);
@@ -486,7 +510,8 @@ impl ChartLoad {
         };
         let locales = [Arc::new(locale("en_US")), Arc::new(locale("de_DE"))];
         let mut unrooted = Phases::unrooted(config, || {}, |_| {});
-        unrooted.set_viewport(shape.size.0, shape.size.1, 1.0);
+        let [w, h] = device(shape.size, shape.scale);
+        unrooted.set_viewport(w, h, shape.scale);
         let (themes, scheme, board, scroll) = {
             let mut lease = unrooted.lease();
             let themes = theme.install_with(&mut lease, &[&crate::CATALOG]);
@@ -764,6 +789,13 @@ impl ChartLoad {
         body.placed().widened
     }
 
+    /// Gives the window `width` by `height` points, at its scale; no
+    /// frame.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let [w, h] = device((width, height), self.shape.scale);
+        self.phases.set_viewport(w, h, self.shape.scale);
+    }
+
     /// The window.
     #[must_use]
     pub const fn phases(&self) -> &Phases {
@@ -986,7 +1018,7 @@ impl ChartLoad {
         } else {
             self.width - by
         };
-        self.phases.set_viewport(self.width, self.shape.size.1, 1.0);
+        self.resize(self.width, self.shape.size.1);
         let visits = self.frame();
         let charts = self.shape.charts as u64;
         assert_eq!(

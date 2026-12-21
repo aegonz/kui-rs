@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use kui_chart::ab::{ChartLoad, Shape, amount, board_cats};
+use kui_chart::ab::{ChartLoad, Shape, amount, board_cats, each_scale};
 use kui_chart::labels;
 use kui_chart::locale::{CivilDate, DateForm};
 use kui_chart::{CatLabel, Cats, MAX_X_LABELS, Stack, X_LABEL_GAP};
@@ -137,6 +137,10 @@ fn a_change_of_the_ticks_repaints_the_value_axis() {
 /// 1,000,000 to 900 is a fresh mount's over the same data.
 #[test]
 fn the_axis_width_after_a_fall_equals_a_fresh_mount() {
+    each_scale(the_axis_width_after_a_fall_equals_a_fresh_mount_at);
+}
+
+fn the_axis_width_after_a_fall_equals_a_fresh_mount_at(scale: f32) {
     let one = Cats::with_capacity(3, 2);
     let mut big = one;
     let names = [
@@ -158,7 +162,7 @@ fn the_axis_width_after_a_fall_equals_a_fresh_mount() {
         &[45_000, 45_000, 30_000, 20_000, 100, 100],
         2,
     );
-    let shape = Shape::bars(3, 2);
+    let shape = Shape::bars(3, 2).at(scale);
     let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &big);
     let wide = drawn(&load);
     write(&mut load, &small);
@@ -262,6 +266,10 @@ fn a_locale_switch_re_records_each_axis_once() {
 /// "Jan 1, 2026", "Jan 2", "Jan 3" in en-US.
 #[test]
 fn a_daily_axis_writes_the_year_where_it_changes() {
+    each_scale(a_daily_axis_writes_the_year_where_it_changes_at);
+}
+
+fn a_daily_axis_writes_the_year_where_it_changes_at(scale: f32) {
     let days: Vec<CatLabel> = [
         (2025, 12, 30),
         (2025, 12, 31),
@@ -279,7 +287,7 @@ fn a_daily_axis_writes_the_year_where_it_changes() {
         &[100, 200, 300, 400, 500],
         0,
     );
-    let mut load = ChartLoad::with_data(&THEME, fonts(), Shape::bars(5, 1), None, &data);
+    let mut load = ChartLoad::with_data(&THEME, fonts(), Shape::bars(5, 1).at(scale), None, &data);
     let us = Arc::clone(&load.locales()[0]);
     let expected: usize = days
         .iter()
@@ -295,7 +303,7 @@ fn a_daily_axis_writes_the_year_where_it_changes() {
         .sum();
     // Redraw the category axis alone, by a width change that keeps every
     // label shown.
-    load.phases_mut().set_viewport(700, 240, 1.0);
+    load.resize(700, 240);
     load.frame();
     let axis_glyphs: Vec<usize> = (load.delta().segments().iter())
         .map(|w| {
@@ -315,19 +323,23 @@ fn a_daily_axis_writes_the_year_where_it_changes() {
 /// switches, the chart draws what a fresh mount of the final state draws.
 #[test]
 fn any_history_draws_as_a_fresh_mount() {
-    let shape = Shape::bars(12, 8);
+    each_scale(any_history_draws_as_a_fresh_mount_at);
+}
+
+fn any_history_draws_as_a_fresh_mount_at(scale: f32) {
+    let shape = Shape::bars(12, 8).at(scale);
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
     let base = board_cats(12, 8);
     let [us, de] = load.locales().clone();
     write(&mut load, &scaled(&base, 40, 0));
     load.frame();
-    load.phases_mut().set_viewport(900, 300, 1.0);
+    load.resize(900, 300);
     load.frame();
     load.pin(de);
     write(&mut load, &scaled(&base, 2, 30_000));
     load.frame();
     load.pin(us);
-    load.phases_mut().set_viewport(640, 240, 1.0);
+    load.resize(640, 240);
     let last = scaled(&base, 1, 20_000);
     write(&mut load, &last);
     load.frame();
@@ -337,7 +349,7 @@ fn any_history_draws_as_a_fresh_mount() {
     for _ in 0..30 {
         load.resize_step();
     }
-    load.phases_mut().set_viewport(640, 240, 1.0);
+    load.resize(640, 240);
     load.frame();
     assert_eq!(drawn(&load), drawn(&fresh));
     let v = load.frame();
@@ -390,11 +402,16 @@ fn days(n: usize) -> Cats {
 /// carries the year, so it is the widest and always shifts).
 #[test]
 fn category_labels_clear_one_another_at_every_width() {
+    each_scale(category_labels_clear_one_another_at_every_width_at);
+}
+
+fn category_labels_clear_one_another_at_every_width_at(scale: f32) {
     for data in [board_cats(12, 1), days(365)] {
         let n = data.cats().len();
-        let mut load = ChartLoad::with_data(&THEME, fonts(), Shape::bars(n, 1), None, &data);
+        let mut load =
+            ChartLoad::with_data(&THEME, fonts(), Shape::bars(n, 1).at(scale), None, &data);
         for width in (120..=1_400).step_by(9) {
-            load.phases_mut().set_viewport(width, 240, 1.0);
+            load.resize(width, 240);
             load.frame();
             let (axis, shown) = load.x_labels(0);
             assert!(
@@ -425,8 +442,12 @@ fn category_labels_clear_one_another_at_every_width() {
 /// fresh mount.
 #[test]
 fn a_year_of_days_draws_as_a_fresh_mount() {
+    each_scale(a_year_of_days_draws_as_a_fresh_mount_at);
+}
+
+fn a_year_of_days_draws_as_a_fresh_mount_at(scale: f32) {
     let data = days(365);
-    let shape = Shape::bars(365, 1);
+    let shape = Shape::bars(365, 1).at(scale);
     let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
     assert!(load.x_labels(0).1.len() <= MAX_X_LABELS);
     for _ in 0..4 {
@@ -437,9 +458,9 @@ fn a_year_of_days_draws_as_a_fresh_mount() {
     load.frame();
     let fresh = ChartLoad::with_data(&THEME, fonts(), shape, None, &changed);
     assert_eq!(drawn(&load), drawn(&fresh));
-    load.phases_mut().set_viewport(900, 300, 1.0);
+    load.resize(900, 300);
     load.frame();
-    load.phases_mut().set_viewport(640, 240, 1.0);
+    load.resize(640, 240);
     load.frame();
     assert_eq!(drawn(&load), drawn(&fresh));
     assert_eq!(load.x_labels(0).1, fresh.x_labels(0).1);
@@ -472,6 +493,10 @@ fn a_cent_s_change_paints_the_plot_and_writes_nothing() {
 /// a fresh mount over the same data.
 #[test]
 fn edge_data_draws_as_a_fresh_mount() {
+    each_scale(edge_data_draws_as_a_fresh_mount_at);
+}
+
+fn edge_data_draws_as_a_fresh_mount_at(scale: f32) {
     let base = board_cats(12, 2);
     let edges = [
         ("empty", Cats::with_capacity(12, 2)),
@@ -479,7 +504,7 @@ fn edge_data_draws_as_a_fresh_mount() {
         ("all zeros", scaled(&base, 0, 0)),
         ("all negatives", scaled(&base, -1, 0)),
     ];
-    let shape = Shape::bars(12, 2);
+    let shape = Shape::bars(12, 2).at(scale);
     for (name, data) in &edges {
         let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
         write(&mut load, data);
@@ -489,12 +514,12 @@ fn edge_data_draws_as_a_fresh_mount() {
     }
     // A window 0 points tall, written to, then given its height back.
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
-    load.phases_mut().set_viewport(640, 0, 1.0);
+    load.resize(640, 0);
     load.frame();
     let last = scaled(&base, 3, 0);
     write(&mut load, &last);
     load.frame();
-    load.phases_mut().set_viewport(640, 240, 1.0);
+    load.resize(640, 240);
     load.frame();
     let fresh = ChartLoad::with_data(&THEME, fonts(), shape, None, &last);
     assert_eq!(drawn(&load), drawn(&fresh), "after a 0-point height");

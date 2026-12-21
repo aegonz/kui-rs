@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use kui_chart::ab::{Board, ChartLoad, Shape, amount, board_cats};
+use kui_chart::ab::{Board, ChartLoad, Shape, amount, board_cats, each_scale};
 use kui_chart::{CatLabel, Cats, Hit, Hover, Legend, Pick, Stack};
 use kui_core::cells::Local;
 use kui_core::node::CatalogId;
@@ -128,7 +128,12 @@ fn a_hover_repaints_the_readout_alone() {
 /// nothing.
 #[test]
 fn the_card_holds_a_label_the_axis_does_not() {
+    each_scale(the_card_holds_a_label_the_axis_does_not_at);
+}
+
+fn the_card_holds_a_label_the_axis_does_not_at(scale: f32) {
     let (shape, data) = dense();
+    let shape = shape.at(scale);
     let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
     load.hover_on(4);
     let narrow = load.card(0).0.expect("a card");
@@ -172,7 +177,12 @@ fn dense() -> (Shape, Cats) {
 /// one it does.
 #[test]
 fn a_dense_hover_history_draws_as_a_fresh_mount() {
+    each_scale(a_dense_hover_history_draws_as_a_fresh_mount_at);
+}
+
+fn a_dense_hover_history_draws_as_a_fresh_mount_at(scale: f32) {
     let (shape, data) = dense();
+    let shape = shape.at(scale);
     for (before, at) in [(5, 7), (5, 4)] {
         let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
         load.hover_on(before);
@@ -204,7 +214,11 @@ fn a_chart_never_hovered_measures_no_card() {
 /// the card holds the new label.
 #[test]
 fn a_chart_left_measures_nothing_until_the_pointer_comes_back() {
-    let mut load = ChartLoad::new(&THEME, fonts(), Shape::bars(12, 8), None);
+    each_scale(a_chart_left_measures_nothing_until_the_pointer_comes_back_at);
+}
+
+fn a_chart_left_measures_nothing_until_the_pointer_comes_back_at(scale: f32) {
+    let mut load = ChartLoad::new(&THEME, fonts(), Shape::bars(12, 8).at(scale), None);
     load.hover_on(3);
     load.leave();
     load.frame();
@@ -288,17 +302,21 @@ fn a_move_inside_one_bar_writes_no_cell() {
 /// tall and empty categories and a narrow plot.
 #[test]
 fn the_card_stays_inside_the_plot() {
+    each_scale(the_card_stays_inside_the_plot_at);
+}
+
+fn the_card_stays_inside_the_plot_at(scale: f32) {
     let mut empty_first = board_cats(12, 8);
     for k in 0..8 {
         empty_first.set_one(0, k, 0);
     }
     let shapes = [
-        (Shape::bars(12, 8), board_cats(12, 8)),
-        (Shape::bars(12, 8), empty_first),
+        (Shape::bars(12, 8).at(scale), board_cats(12, 8)),
+        (Shape::bars(12, 8).at(scale), empty_first),
         (
             Shape {
                 horizontal: true,
-                ..Shape::bars(12, 8)
+                ..Shape::bars(12, 8).at(scale)
             },
             board_cats(12, 8),
         ),
@@ -306,7 +324,7 @@ fn the_card_stays_inside_the_plot() {
             // A narrow plot: a card wider than half of it.
             Shape {
                 size: (260, 240),
-                ..Shape::bars(6, 8)
+                ..Shape::bars(6, 8).at(scale)
             },
             board_cats(6, 8),
         ),
@@ -429,6 +447,10 @@ fn a_value_change_under_a_still_pointer_shows_in_the_card() {
 /// stands inside it.
 #[test]
 fn the_card_holds_its_longest_label() {
+    each_scale(the_card_holds_its_longest_label_at);
+}
+
+fn the_card_holds_its_longest_label_at(scale: f32) {
     // Short names and small amounts: the label sets the card's width.
     let names: Vec<CatLabel> = (1..=12)
         .map(|i| CatLabel::text(&format!("A long category name {i}")))
@@ -439,7 +461,7 @@ fn the_card_holds_its_longest_label() {
     let minor: Vec<i64> = (0..12 * 8).map(|i| 100 + i).collect();
     let mut data = Cats::with_capacity(12, 8);
     data.set_from(&names, &stacks, &minor, 2);
-    let shape = Shape::bars(12, 8);
+    let shape = Shape::bars(12, 8).at(scale);
     let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
     for cat in 0..12 {
         load.hover_on(cat);
@@ -516,7 +538,11 @@ fn an_idle_chart_wants_no_frame() {
 /// category draws.
 #[test]
 fn a_hovered_history_draws_as_a_fresh_mount() {
-    let shape = Shape::bars(12, 8);
+    each_scale(a_hovered_history_draws_as_a_fresh_mount_at);
+}
+
+fn a_hovered_history_draws_as_a_fresh_mount_at(scale: f32) {
+    let shape = Shape::bars(12, 8).at(scale);
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
     load.hover_on(0);
     for _ in 0..5 {
@@ -526,9 +552,9 @@ fn a_hovered_history_draws_as_a_fresh_mount() {
     load.frame();
     load.write(0, |c| c.set_one(4, 1, 99_000));
     load.frame();
-    load.phases_mut().set_viewport(900, 300, 1.0);
+    load.resize(900, 300);
     load.frame();
-    load.phases_mut().set_viewport(640, 240, 1.0);
+    load.resize(640, 240);
     load.frame();
     load.hover_on(4);
     let mut data = board_cats(12, 8);
@@ -701,7 +727,7 @@ fn a_shared_hover_hides_on_charts_measured_dry_first() {
         load.hover_on(3);
         shown_on_both(&load);
         change(&mut load, 0);
-        load.phases_mut().set_viewport(400, 590, 1.0);
+        load.resize(400, 590);
         let visits = load.frame();
         assert!(visits.dry_runs() > 0, "a dry run came first");
         hidden_on_both(&mut load);
@@ -755,7 +781,7 @@ fn a_shared_hover_stays_while_its_plot_is_as_it_was() {
 #[test]
 fn a_shared_hover_made_before_a_resize_s_frame_hides_on_every_chart() {
     let mut load = shared_board(|s| s);
-    load.phases_mut().set_viewport(700, 480, 1.0);
+    load.resize(700, 480);
     load.move_to(load.over(3));
     load.frame();
     hidden_on_both(&mut load);
@@ -816,7 +842,7 @@ fn a_shared_hover_shows_on_charts_of_another_size() {
     );
     assert!(load.band_records(1) > 0);
     // A resize under the still pointer.
-    load.phases_mut().set_viewport(700, 480, 1.0);
+    load.resize(700, 480);
     load.frame();
     hidden_on_both(&mut load);
 }
@@ -909,7 +935,11 @@ fn a_one_stack_over_under_card_shows_the_bar_s_colour() {
 /// and the total of every shown stack.
 #[test]
 fn more_than_eight_stacks_show_how_many_more() {
-    let shape = Shape::bars(12, 10);
+    each_scale(more_than_eight_stacks_show_how_many_more_at);
+}
+
+fn more_than_eight_stacks_show_how_many_more_at(scale: f32) {
+    let shape = Shape::bars(12, 10).at(scale);
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
     load.hover_on(2);
     load.hover_on(3);
@@ -944,13 +974,17 @@ fn more_than_eight_stacks_show_how_many_more() {
 /// slot picks nothing.
 #[test]
 fn a_hidden_stack_leaves_the_card_and_the_pick() {
+    each_scale(a_hidden_stack_leaves_the_card_and_the_pick_at);
+}
+
+fn a_hidden_stack_leaves_the_card_and_the_pick_at(scale: f32) {
     // Tall enough for a 2-row wrapped 8-stack legend plus all 7 remaining card lines.
     let shape = Shape {
         pick: true,
         legend: Some(Legend::toggles()),
         size: (640, 300),
         fill: true,
-        ..Shape::bars(12, 8)
+        ..Shape::bars(12, 8).at(scale)
     };
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
     load.hover_on(3);
@@ -1002,12 +1036,16 @@ fn a_hidden_stack_leaves_the_card_and_the_pick() {
 /// it less than half of them it is whole, over the bars' end.
 #[test]
 fn a_narrow_plot_s_card_clears_the_bars_or_keeps_every_stack() {
+    each_scale(a_narrow_plot_s_card_clears_the_bars_or_keeps_every_stack_at);
+}
+
+fn a_narrow_plot_s_card_clears_the_bars_or_keeps_every_stack_at(scale: f32) {
     let mut shortened = 0;
     for height in [240, 320] {
         let shape = Shape {
             size: (260, height),
             fill: true,
-            ..Shape::bars(6, 8)
+            ..Shape::bars(6, 8).at(scale)
         };
         let data = board_cats(6, 8);
         let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
@@ -1045,9 +1083,13 @@ fn a_narrow_plot_s_card_clears_the_bars_or_keeps_every_stack() {
 /// is inside the plot and covers none of its bars.
 #[test]
 fn a_horizontal_chart_s_card_covers_no_bar() {
+    each_scale(a_horizontal_chart_s_card_covers_no_bar_at);
+}
+
+fn a_horizontal_chart_s_card_covers_no_bar_at(scale: f32) {
     let shape = Shape {
         horizontal: true,
-        ..Shape::bars(12, 8)
+        ..Shape::bars(12, 8).at(scale)
     };
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
     let mut shortened = 0;
@@ -1083,9 +1125,13 @@ fn a_horizontal_chart_s_card_covers_no_bar() {
 /// still shows each amount and their total.
 #[test]
 fn a_horizontal_card_keeps_its_stacks_where_there_is_little_room() {
+    each_scale(a_horizontal_card_keeps_its_stacks_where_there_is_little_room_at);
+}
+
+fn a_horizontal_card_keeps_its_stacks_where_there_is_little_room_at(scale: f32) {
     let shape = Shape {
         horizontal: true,
-        ..Shape::bars(3, 2)
+        ..Shape::bars(3, 2).at(scale)
     };
     let mut data = board_cats(3, 2);
     for k in 0..2 {
@@ -1113,10 +1159,14 @@ fn a_horizontal_card_keeps_its_stacks_where_there_is_little_room() {
 /// it.)
 #[test]
 fn a_category_with_no_bar_keeps_every_line_of_its_card() {
+    each_scale(a_category_with_no_bar_keeps_every_line_of_its_card_at);
+}
+
+fn a_category_with_no_bar_keeps_every_line_of_its_card_at(scale: f32) {
     let shape = Shape {
         size: (260, 320),
         fill: true,
-        ..Shape::bars(6, 8)
+        ..Shape::bars(6, 8).at(scale)
     };
     let mut data = board_cats(6, 8);
     for k in 0..8 {
@@ -1134,10 +1184,14 @@ fn a_category_with_no_bar_keeps_every_line_of_its_card() {
 /// no card.
 #[test]
 fn a_plot_shorter_than_a_row_lights_its_slot_alone() {
+    each_scale(a_plot_shorter_than_a_row_lights_its_slot_alone_at);
+}
+
+fn a_plot_shorter_than_a_row_lights_its_slot_alone_at(scale: f32) {
     let shape = Shape {
         size: (640, 40),
         fill: true,
-        ..Shape::bars(12, 2)
+        ..Shape::bars(12, 2).at(scale)
     };
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
     load.hover_on(3);
@@ -1152,10 +1206,14 @@ fn a_plot_shorter_than_a_row_lights_its_slot_alone() {
 /// the omitted stacks above the rule, and keeps the total below it.
 #[test]
 fn a_short_plot_caps_card_lines_and_counts_the_rest() {
+    each_scale(a_short_plot_caps_card_lines_and_counts_the_rest_at);
+}
+
+fn a_short_plot_caps_card_lines_and_counts_the_rest_at(scale: f32) {
     let shape = Shape {
         size: (640, 150),
         fill: true,
-        ..Shape::bars(12, 8)
+        ..Shape::bars(12, 8).at(scale)
     };
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
     for cat in 0..shape.cats {
@@ -1216,6 +1274,10 @@ fn a_short_plot_caps_card_lines_and_counts_the_rest() {
 /// line.
 #[test]
 fn an_all_negative_category_centres_the_card_on_its_bars_far_end() {
+    each_scale(an_all_negative_category_centres_the_card_on_its_bars_far_end_at);
+}
+
+fn an_all_negative_category_centres_the_card_on_its_bars_far_end_at(scale: f32) {
     let cats: Vec<CatLabel> = (1..=6)
         .map(|m| CatLabel::Month(kui_chart::Month::new(2026, m).unwrap()))
         .collect();
@@ -1238,7 +1300,7 @@ fn an_all_negative_category_centres_the_card_on_its_bars_far_end() {
             horizontal,
             size: (640, 320),
             fill: true,
-            ..Shape::bars(6, 2)
+            ..Shape::bars(6, 2).at(scale)
         };
         let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
         load.hover_on(2);

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use kui_chart::ab::{ChartLoad, Shape, board_cats};
+use kui_chart::ab::{ChartLoad, Shape, board_cats, each_scale};
 use kui_chart::{CatLabel, Cats, Legend, Stack};
 use kui_core::node::CatalogId;
 use kui_core::phase::PAINT;
@@ -120,11 +120,15 @@ fn targets(minor: &[i64]) -> Cats {
 /// equal a chart whose data holds zeros there (stacked and grouped).
 #[test]
 fn a_hidden_stack_draws_as_a_zeroed_one() {
+    each_scale(a_hidden_stack_draws_as_a_zeroed_one_at);
+}
+
+fn a_hidden_stack_draws_as_a_zeroed_one_at(scale: f32) {
     for stack in [Stack::Stacked, Stack::Grouped] {
         let shape = Shape {
             stack,
             legend: Some(Legend::toggles()),
-            ..Shape::bars(12, 4)
+            ..Shape::bars(12, 4).at(scale)
         };
         let mut hidden = ChartLoad::new(&THEME, fonts(), shape, None);
         let toggles = hidden.toggles();
@@ -263,9 +267,13 @@ fn a_legend_of_names_holds_no_toggle() {
 /// target past every amount widens the ticks to take it in.
 #[test]
 fn targets_are_dashed_lines_one_a_category_inside_the_plot() {
+    each_scale(targets_are_dashed_lines_one_a_category_inside_the_plot_at);
+}
+
+fn targets_are_dashed_lines_one_a_category_inside_the_plot_at(scale: f32) {
     let shape = Shape {
         target: Some(1),
-        ..Shape::bars(12, 4)
+        ..Shape::bars(12, 4).at(scale)
     };
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
     // Among the stacked sums ($466 to $2,094).
@@ -458,9 +466,13 @@ fn only_the_drawn_targets_widen_the_value_axis() {
 /// from the top.
 #[test]
 fn horizontal_bars_grow_rightward_from_the_left() {
+    each_scale(horizontal_bars_grow_rightward_from_the_left_at);
+}
+
+fn horizontal_bars_grow_rightward_from_the_left_at(scale: f32) {
     let shape = Shape {
         horizontal: true,
-        ..Shape::bars(6, 1)
+        ..Shape::bars(6, 1).at(scale)
     };
     let load = ChartLoad::new(&THEME, fonts(), shape, None);
     let (quads, _) = plot(&load);
@@ -480,12 +492,16 @@ fn horizontal_bars_grow_rightward_from_the_left() {
 /// chart draws what a fresh mount of the final state draws.
 #[test]
 fn a_horizontal_chart_s_history_draws_as_a_fresh_mount() {
+    each_scale(a_horizontal_chart_s_history_draws_as_a_fresh_mount_at);
+}
+
+fn a_horizontal_chart_s_history_draws_as_a_fresh_mount_at(scale: f32) {
     let shape = Shape {
         horizontal: true,
         target: Some(1),
         over_under: true,
         legend: Some(Legend::toggles()),
-        ..Shape::bars(12, 4)
+        ..Shape::bars(12, 4).at(scale)
     };
     let base = board_cats(12, 4);
     let goals: Vec<i64> = (0..12).map(|c| 60_000 + 5_000 * c).collect();
@@ -497,13 +513,13 @@ fn a_horizontal_chart_s_history_draws_as_a_fresh_mount() {
     load.frame();
     write_cell(&mut load, 0, &zeroed(&base, 1));
     load.frame();
-    load.phases_mut().set_viewport(900, 300, 1.0);
+    load.resize(900, 300);
     load.frame();
     // The legend moved with the resize.
     let at = load.toggles()[3];
     load.click(at);
     load.frame();
-    load.phases_mut().set_viewport(640, 240, 1.0);
+    load.resize(640, 240);
     load.frame();
     write_cell(&mut load, 0, &base);
     load.frame();
@@ -522,13 +538,17 @@ fn a_horizontal_chart_s_history_draws_as_a_fresh_mount() {
 /// included, and each is inside the axis: a height sweep over 60 months.
 #[test]
 fn horizontal_category_labels_clear_one_another() {
+    each_scale(horizontal_category_labels_clear_one_another_at);
+}
+
+fn horizontal_category_labels_clear_one_another_at(scale: f32) {
     let shape = Shape {
         horizontal: true,
-        ..Shape::bars(60, 1)
+        ..Shape::bars(60, 1).at(scale)
     };
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
     for height in (120..=900).step_by(13) {
-        load.phases_mut().set_viewport(640, height, 1.0);
+        load.resize(640, height);
         load.frame();
         let (axis, shown) = load.x_labels(0);
         assert!(!shown.is_empty(), "at {height}");
@@ -550,13 +570,17 @@ fn horizontal_category_labels_clear_one_another() {
 /// the readout repaint, and one node above the chart that writes nothing.
 #[test]
 fn a_width_only_resize_of_a_horizontal_chart_runs_no_category_axis() {
+    each_scale(a_width_only_resize_of_a_horizontal_chart_runs_no_category_axis_at);
+}
+
+fn a_width_only_resize_of_a_horizontal_chart_runs_no_category_axis_at(scale: f32) {
     let shape = Shape {
         horizontal: true,
-        ..Shape::bars(12, 2)
+        ..Shape::bars(12, 2).at(scale)
     };
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
     for width in (644..=800).step_by(4) {
-        load.phases_mut().set_viewport(width, 240, 1.0);
+        load.resize(width, 240);
         let visits = load.frame();
         assert_eq!(
             visits.lane(PAINT),
@@ -576,12 +600,16 @@ fn a_width_only_resize_of_a_horizontal_chart_runs_no_category_axis() {
 /// entries past the first row), and the plot shrinks by the added legend rows.
 #[test]
 fn a_wide_legend_wraps_into_rows_inside_the_chart() {
+    each_scale(a_wide_legend_wraps_into_rows_inside_the_chart_at);
+}
+
+fn a_wide_legend_wraps_into_rows_inside_the_chart_at(scale: f32) {
     let single = ChartLoad::new(
         &THEME,
         fonts(),
         Shape {
             legend: Some(Legend::toggles()),
-            ..Shape::bars(12, 2)
+            ..Shape::bars(12, 2).at(scale)
         },
         None,
     );
@@ -590,7 +618,7 @@ fn a_wide_legend_wraps_into_rows_inside_the_chart() {
     for (stacks, min_rows) in [(8, 2_usize), (16, 3_usize)] {
         let shape = Shape {
             legend: Some(Legend::toggles()),
-            ..Shape::bars(12, stacks)
+            ..Shape::bars(12, stacks).at(scale)
         };
         let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
         let toggles = load.toggles();

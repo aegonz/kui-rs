@@ -322,7 +322,7 @@ fn a_legend_width_change_rewraps_without_allocating() {
     let widths = [960, 480, 320, 720, 640];
     let mut distinct_rows = Vec::new();
     for width in widths {
-        load.phases_mut().set_viewport(width, 240, 1.0);
+        load.resize(width, 240);
         load.frame();
         distinct_rows.push(row_count(&load));
     }
@@ -334,7 +334,7 @@ fn a_legend_width_change_rewraps_without_allocating() {
     );
     let n = allocs(|| {
         for width in widths {
-            load.phases_mut().set_viewport(width, 240, 1.0);
+            load.resize(width, 240);
             load.frame();
         }
     });
