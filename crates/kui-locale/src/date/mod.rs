@@ -19,7 +19,7 @@ pub use parse::{
     parse_date,
 };
 pub use parts::{DATE_PARTS_MAX, DateNameKind, DateNames, DatePart, DateParts, date_parts};
-pub use range::range;
+pub use range::date_range;
 
 use crate::facts::{Fallbacks, Locale, Span};
 use crate::figure::{DigitSystem, Figure};

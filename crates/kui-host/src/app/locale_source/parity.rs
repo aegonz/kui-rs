@@ -21,7 +21,7 @@ use kui_locale::samples;
 use kui_locale::testing::reported;
 use kui_locale::{
     CivilDate, CivilDateTime, Currency, DateForm, Fallbacks, Fixed, Fmt, Locale, NumberStyle, date,
-    range,
+    date_range,
 };
 use objc2_06::rc::{Retained, autoreleasepool};
 use objc2_foundation_03::{NSDate, NSDateFormatter, NSNumberFormatter, NSString};
@@ -301,7 +301,7 @@ fn ranges(reader: &Reader, locale: &Locale, taken: Fallbacks, rng: &mut Rng, rep
         let mut check_pair = |a: samples::Civil, b: samples::Civil| {
             let ca = CivilDate::new(a.year, a.month, a.day).expect("a day in every month");
             let cb = CivilDate::new(b.year, b.month, b.day).expect("a day in every month");
-            let kui = range(ca, cb, form, locale);
+            let kui = date_range(ca, cb, form, locale);
             let os = text_of(&f.stringFromDate_toDate(&super::date(a), &super::date(b)));
             report.compare(
                 Kind::Ranges,

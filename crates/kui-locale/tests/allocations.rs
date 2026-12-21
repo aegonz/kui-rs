@@ -15,7 +15,7 @@ use kui_locale::testing::{FIXTURE_IDS, fixture};
 use kui_locale::{
     CivilDate, CivilDateTime, Currency, CurrencyDisplay, DateForm, DateParse, DatePart, Fixed, Fmt,
     Locale, NumberParse, Round, Sign, UTF8_MAX, check_partial, date, date_figure, date_parts,
-    parse_date, parse_number, range, relative_day,
+    date_range, parse_date, parse_number, relative_day,
 };
 
 #[global_allocator]
@@ -293,7 +293,7 @@ fn dates_allocate_nothing() {
         } else {
             (at.date(), other)
         };
-        let r = range(a, b, form, range_loc);
+        let r = date_range(a, b, form, range_loc);
         ranges += 1;
         written += std::hint::black_box(&r).len();
     }
@@ -307,7 +307,8 @@ fn dates_allocate_nothing() {
         written += std::hint::black_box(date(at, DateForm::ALL[i % 12], locale)).len();
         written += names(at, DateForm::ALL[i % 12], locale);
         let b = CivilDate::new(year, 10, 5).unwrap();
-        written += std::hint::black_box(range(at.date(), b, DateForm::ALL[i % 12], locale)).len();
+        written +=
+            std::hint::black_box(date_range(at.date(), b, DateForm::ALL[i % 12], locale)).len();
     }
     let counts = Snapshot::now().since(start);
     assert!(

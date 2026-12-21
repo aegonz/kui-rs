@@ -959,7 +959,7 @@ fn fallback(
 /// to [`DateForm::Medium`] across years) rather than silently swapping
 /// endpoints.
 #[must_use]
-pub fn range(a: CivilDate, b: CivilDate, form: DateForm, loc: &Locale) -> DateText {
+pub fn date_range(a: CivilDate, b: CivilDate, form: DateForm, loc: &Locale) -> DateText {
     let dates = loc.dates();
     let ranges = &dates.ranges;
 
@@ -1049,28 +1049,31 @@ mod tests {
         let a = day(2026, 3, 2);
         let b = day(2026, 3, 9);
         let c = day(2027, 1, 15);
-        assert_eq!(range(a, a, DateForm::Medium, &ascii).as_str(), "2 Mar 2026");
         assert_eq!(
-            range(a, b, DateForm::Medium, &ascii).as_str(),
+            date_range(a, a, DateForm::Medium, &ascii).as_str(),
+            "2 Mar 2026"
+        );
+        assert_eq!(
+            date_range(a, b, DateForm::Medium, &ascii).as_str(),
             "2 Mar \u{2013} 9 Mar 2026"
         );
         assert_eq!(
-            range(a, c, DateForm::MonthDay, &ascii).as_str(),
+            date_range(a, c, DateForm::MonthDay, &ascii).as_str(),
             "2 Mar 2026 \u{2013} 15 Jan 2027"
         );
         // Reversed: preserves caller order, no elision.
         assert_eq!(
-            range(b, a, DateForm::Medium, &ascii).as_str(),
+            date_range(b, a, DateForm::Medium, &ascii).as_str(),
             "9 Mar 2026 \u{2013} 2 Mar 2026"
         );
         assert_eq!(
-            range(c, a, DateForm::MonthDay, &ascii).as_str(),
+            date_range(c, a, DateForm::MonthDay, &ascii).as_str(),
             "15 Jan 2027 \u{2013} 2 Mar 2026"
         );
         // Year form: single year when shared, joined when different.
-        assert_eq!(range(a, b, DateForm::Year, &ascii).as_str(), "2026");
+        assert_eq!(date_range(a, b, DateForm::Year, &ascii).as_str(), "2026");
         assert_eq!(
-            range(a, c, DateForm::Year, &ascii).as_str(),
+            date_range(a, c, DateForm::Year, &ascii).as_str(),
             "2026 \u{2013} 2027"
         );
     }

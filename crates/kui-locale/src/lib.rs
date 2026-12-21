@@ -36,7 +36,7 @@
 //! [`date_parts`] gives any form's numbers, names and text in the locale's
 //! order, for a caller that draws each piece (each name list shaped once);
 //! [`relative_day`] names a day from today (`Yesterday`, `In 3 days`);
-//! [`range`] formats a date interval (`Mar 2 – 9, 2026`, `2.–9. März 2026`).
+//! [`date_range`] formats a date interval (`Mar 2 – 9, 2026`, `2.–9. März 2026`).
 //! The patterns are the OS's, compiled once when the locale is made.
 //! [`parse_date`] reads a date back (`9.12.2026`, `Dec 9, 2026`, ISO
 //! 8601), in time linear in the text's length, and [`detect_order`] picks
@@ -94,8 +94,8 @@ pub mod testing;
 pub use date::{
     CivilDate, CivilDateTime, DATE_PARTS_MAX, DATE_TEXT_MAX, DATE_TOKENS_MAX, DATE_WORD_MAX,
     DateError, DateForm, DateNameKind, DateNames, DateOrder, DateParse, DatePart, DateParts,
-    DateText, MAX_YEAR, ParsedDate, Weekday, date, date_figure, date_parts, detect_order,
-    parse_date, range, relative_day,
+    DateText, MAX_YEAR, ParsedDate, Weekday, date, date_figure, date_parts, date_range,
+    detect_order, parse_date, relative_day,
 };
 pub use facts::{Currency, CurrencyInfo, Fallbacks, Locale, LocaleBuilder};
 pub use figure::{AFFIX_MAX, BODY_MAX, DigitSystem, Figure, UTF8_MAX, codes};
