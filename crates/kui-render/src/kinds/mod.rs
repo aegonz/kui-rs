@@ -600,7 +600,7 @@ fn fs_series_cover(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
 /// The series pipelines from one module, by index ([`PIPE_GENERAL`],
 /// [`PIPE_LINE`], [`PIPE_AREA`]), each with the override value it was made
 /// with. All are slim: the full one comes with gradients. With `cover`
-/// (`series-cover`) they count fragments ([`SERIES_COVER_WGSL`]); the vertex
+/// (`series-cover`) they count fragments (`SERIES_COVER_WGSL`); the vertex
 /// shaders are the same.
 fn series_pipelines(
     device: &wgpu::Device,

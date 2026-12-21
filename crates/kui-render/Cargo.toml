@@ -29,8 +29,10 @@ readback-diagnostics = []
 # The series pipelines count fragments in place of drawing
 # (`DeviceOptions::series_cover`), so a test reads which pixels a series'
 # strip reaches. Turned on only by kui-render's dev-dependency on itself,
-# like `readback-diagnostics`: no other build (the timing check's, the
-# reference app's, a product's) carries its code or its shader.
+# like `readback-diagnostics`: no build of another crate alone (`-p`: the
+# timing check's, the reference app's, a product's) carries its code or its
+# shader. A `--workspace` test or clippy build unifies it into the shared
+# kui-render, where it stays off (`false` by default).
 series-cover = ["testing"]
 
 [dependencies]
