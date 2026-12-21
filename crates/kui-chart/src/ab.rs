@@ -252,6 +252,11 @@ pub struct Shape {
     pub shared: bool,
     /// The charts stand in a vertical scroll.
     pub scroll: bool,
+    /// One chart, mounted straight under the window, so it takes the
+    /// window's size: a short or tall plot. Else the charts stand in a
+    /// column, where a lone chart takes its default height; the `chart/`
+    /// workloads keep that tree.
+    pub fill: bool,
 }
 
 impl Shape {
@@ -273,6 +278,7 @@ impl Shape {
             pick: false,
             shared: false,
             scroll: false,
+            fill: false,
         }
     }
 
@@ -340,11 +346,15 @@ impl Screen {
         });
     }
 
-    /// The charts, in a column (a lone chart at a non-default height takes the
-    /// window's height directly rather than the column's unbounded height).
+    /// The charts, in a column, or the one chart alone with
+    /// [`Shape::fill`].
     fn charts(&self, ui: &mut Ui<'_>) {
         let pick = usize::from(*ui.read(&ui.state(self.board).pick));
-        if self.shape.charts == 1 && !self.shape.scroll && self.shape.size.1 != 240 {
+        if self.shape.fill {
+            assert!(
+                self.shape.charts == 1 && !self.shape.scroll,
+                "a shape that fills the window holds one chart, with no scroll"
+            );
             self.add_chart(ui, 0, pick);
             return;
         }

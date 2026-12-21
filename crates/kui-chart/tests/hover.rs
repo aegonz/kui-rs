@@ -757,6 +757,7 @@ fn a_hidden_stack_leaves_the_card_and_the_pick() {
         pick: true,
         legend: Some(Legend::toggles()),
         size: (640, 300),
+        fill: true,
         ..Shape::bars(12, 8)
     };
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
@@ -843,6 +844,7 @@ fn a_narrow_plot_places_the_card_without_covering_the_bar() {
 fn a_short_plot_caps_card_lines_and_counts_the_rest() {
     let shape = Shape {
         size: (640, 150),
+        fill: true,
         ..Shape::bars(12, 8)
     };
     let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
@@ -921,6 +923,7 @@ fn an_all_negative_category_centres_the_card_on_its_bars_far_end() {
         let shape = Shape {
             horizontal,
             size: (640, 320),
+            fill: true,
             ..Shape::bars(6, 2)
         };
         let mut load = ChartLoad::with_data(&THEME, fonts(), shape, None, &data);
