@@ -1120,7 +1120,8 @@ kui_core::state! {
     ///
     /// One state backs one mounted table: a second table mounted over it
     /// would share its scroll, its sideways offset and a column drag's
-    /// hold, and a fresh mount clears a hold the other one still owns.
+    /// hold, and a fresh mount clears a hold the other one still owns, and,
+    /// if it comes out whole, what the other one's panes scroll over.
     pub struct TableState {
         slots: Box<[Local<Slot>]>,
         looks: Box<[Local<SlotLook>]>,
@@ -1178,9 +1179,8 @@ kui_core::state! {
         // A table that pins its first column: where its other columns are
         // scrolled sideways. Only the three panes' ports read it, in Props.
         hscroll: HScroll,
-        // Whether a resize drag holds the head: the table keeps its tree's
-        // shape (whole or split) until the drag ends. Only a pinned
-        // table's Measure reads it.
+        // Whether a resize drag holds the head: a split table stays split
+        // until the drag ends. Only a split table's Measure reads it.
         dragging: Local<bool>,
         book: Untracked<Book>,
     }
@@ -2467,10 +2467,12 @@ impl TableState {
     /// panes' three ports run (their Props): no Paint. A table whose
     /// columns fit holds the offset at `0`: on a whole table (or one that
     /// pins nothing) this stores nothing and returns false, and one whose
-    /// columns come back inside it returns to `0`. So does a table that
-    /// has not been placed yet: an app that reopens a table scrolled
-    /// sideways sets the offset after its first frame. Returns whether the
-    /// offset asked for changed.
+    /// columns come back inside it returns to `0`. A state no split table
+    /// has shown yet stores nothing either: an app that opens a table
+    /// scrolled sideways sets the offset after its first frame. A split
+    /// table that unmounts keeps the offset for its next mount, which shows
+    /// it if it splits too and returns to `0` if its columns fit. Returns
+    /// whether the offset asked for changed.
     pub fn set_sideways(&mut self, marks: &mut Marks, x: f32) -> bool {
         self.hscroll.set_x(marks, x)
     }
@@ -2493,7 +2495,7 @@ impl TableState {
         &mut self.hscroll
     }
 
-    /// Whether a resize drag holds the head (a pinned table's Measure).
+    /// Whether a resize drag holds the head (a split table's Measure).
     pub(crate) const fn dragging_local(&self) -> &Local<bool> {
         &self.dragging
     }

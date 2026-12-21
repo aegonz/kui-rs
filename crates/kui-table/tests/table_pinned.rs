@@ -11,14 +11,15 @@ use std::time::{Duration, Instant};
 
 use kui_core::cells::Local;
 use kui_core::input::{
-    Button, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text, WheelPhase,
+    Button, CursorIcon, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
+    Text, WheelPhase,
 };
-use kui_core::layout::Align;
-use kui_core::node::{NodeFlags, NodeId};
+use kui_core::layout::{Align, Size};
+use kui_core::node::{CatalogId, MountSpec, NodeFlags, NodeId, NodeKind};
 use kui_core::numeric::{MAX_NUM_BYTES, Num};
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId,
-    TextConfig, lane,
+    Action, ActionCx, BUILD, Body, BuildCx, Config, EventCx, MEASURE, MeasureCx, PAINT, PLACE,
+    PROPS, Phases, PlaceCx, Rd, StateId, TextConfig, lane,
 };
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta, QuadRec};
@@ -29,7 +30,7 @@ use kui_table::{
 };
 use kui_text::testing::{PLEX_SANS, PLEX_SANS_FAMILY};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, SystemFonts, TextStyle};
-use kui_widgets::{Component, Finish, Ui};
+use kui_widgets::{Component, Finish, Ui, Widget, WidgetInput, WidgetProps};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -67,6 +68,14 @@ kui_core::state! {
         pin: Local<Option<u8>>,
         // Its empty text: a change rebinds it.
         empty: Local<&'static str>,
+        // Another table's state over the same rows, and whether the screen
+        // shows it in the table's place (the same node takes it).
+        other: TableState,
+        swapped: Local<bool>,
+        // The [`Outer`] the table stands in, if one, and the wheels it left
+        // to that.
+        outer: Local<Option<Wrap>>,
+        left: Local<u32>,
     }
 }
 
@@ -179,22 +188,126 @@ impl Component for Screen {
             return;
         };
         let empty = *ui.read(&ui.state(self.st).empty);
-        let source = Source::keyed(Shelf::table(self.st), item_row);
-        ui.add(
-            Table::new(&COLS, source, item_cell, item_ink)
-                .styles(self.figures, self.text)
-                .empty(empty)
-                .row_actions(&ACTIONS)
-                .resizable(true)
-                .keys(NavKeys::ARROWS)
-                .enter(true)
-                .totals(TOTALS)
-                .pinned(pinned)
-                .on_pick(Action::new(self.st, (), on_pick))
-                .on_activate(Action::new(self.st, (), on_activate))
-                .on_action(Action::new(self.st, (), on_action))
-                .on_resize(Action::new(self.st, (), on_resize)),
-        );
+        let state = if *ui.read(&ui.state(self.st).swapped) {
+            Shelf::other(self.st)
+        } else {
+            Shelf::table(self.st)
+        };
+        let table = Table::new(&COLS, Source::keyed(state, item_row), item_cell, item_ink)
+            .styles(self.figures, self.text)
+            .empty(empty)
+            .row_actions(&ACTIONS)
+            .resizable(true)
+            .keys(NavKeys::ARROWS)
+            .enter(true)
+            .totals(TOTALS)
+            .pinned(pinned)
+            .on_pick(Action::new(self.st, (), on_pick))
+            .on_activate(Action::new(self.st, (), on_activate))
+            .on_action(Action::new(self.st, (), on_action))
+            .on_resize(Action::new(self.st, (), on_resize));
+        if let Some(wrap) = *ui.read(&ui.state(self.st).outer) {
+            ui.add(Outer {
+                st: self.st,
+                wrap,
+                first: table.pinned(0),
+                table,
+            });
+        } else {
+            ui.add(table);
+        }
+    }
+}
+
+/// How an [`Outer`] shows its table.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Wrap {
+    /// As large as itself.
+    Shown,
+    /// Not measured: mounted, and hidden.
+    Hidden,
+    /// Mounted as one that pins nothing, then built again as the table in
+    /// the same frame, before its first Measure: a container that picks
+    /// what it shows by its size. The table has built twice by then, so the
+    /// Build its own Measure asks for is refused until the next frame.
+    Twice,
+}
+
+/// An outer sideways scroll's stand-in around the table: it takes the
+/// wheels the table leaves, and counts them in the shelf.
+#[derive(Clone, Copy, PartialEq)]
+struct Outer<W> {
+    st: StateId<Shelf>,
+    wrap: Wrap,
+    /// What [`Wrap::Twice`] names first.
+    first: W,
+    table: W,
+}
+
+struct OuterBody<W> {
+    asked: std::cell::Cell<bool>,
+    _table: std::marker::PhantomData<fn(W)>,
+}
+
+impl<W: Widget + Copy> Widget for Outer<W> {
+    type Body = OuterBody<W>;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            flags: NodeFlags::POINTER | NodeFlags::SCROLLS_X,
+            ..MountSpec::new(NodeKind::of(CatalogId::TEST, 210))
+        }
+    }
+
+    fn make() -> OuterBody<W> {
+        OuterBody {
+            asked: std::cell::Cell::new(false),
+            _table: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<W: Widget + Copy> Body for OuterBody<W> {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let outer = rd.widget::<Outer<W>>();
+        let mut ui = Ui::new(cx.kids(), rd, outer.look);
+        // One call site: the same node takes both.
+        ui.add(if outer.wrap == Wrap::Twice && !self.asked.get() {
+            outer.first
+        } else {
+            outer.table
+        });
+    }
+
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let c = cx.constraints();
+        let wrap = rd.widget::<Outer<W>>().wrap;
+        if wrap == Wrap::Twice && !self.asked.get() {
+            self.asked.set(true);
+            assert!(cx.request_build(), "the frame's first round grants it");
+            return c.max;
+        }
+        if wrap != Wrap::Hidden
+            && let Some(table) = cx.first_child()
+        {
+            let _ = cx.measure(table, c);
+        }
+        c.max
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if let Some(table) = cx.first_child() {
+            cx.place(table, 0.0, 0.0);
+        }
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        let Event::Wheel { .. } = event else {
+            return Handled::No;
+        };
+        let st = cx.widget::<Outer<W>>().expect("the outer node").st;
+        cx.update(st, |s, marks| s.left.edit(marks, |left| *left += 1));
+        Handled::Yes
     }
 }
 
@@ -288,9 +401,14 @@ impl Win {
                 resized: cx.local((0, None)),
                 pin: cx.local(Some(pinned)),
                 empty: cx.local("Nothing"),
+                other: TableState::new(cx, 16, ROW_H),
+                swapped: cx.local(false),
+                outer: cx.local(None),
+                left: cx.local(0),
             });
             lease.update(st, |s, marks| {
                 s.table.set_rows(marks, (0..rows).map(Slot::row));
+                s.other.set_rows(marks, (0..rows).map(Slot::row));
                 s.table.set_totals(marks, {
                     let mut sums = [0; MAX_TOTALS];
                     sums[0] = 5;
@@ -640,6 +758,25 @@ impl Win {
         self.frame();
     }
 
+    /// The table over the shelf's other table state (`true`) or its own,
+    /// then a frame.
+    fn swap(&mut self, other: bool) {
+        self.update(|s, marks| s.swapped.set(marks, other));
+        self.frame();
+    }
+
+    /// The table in an [`Outer`], then a frame.
+    fn wrap(&mut self, wrap: Wrap) {
+        self.update(|s, marks| s.outer.set(marks, Some(wrap)));
+        self.frame();
+    }
+
+    /// The wheels the table left to the [`Outer`].
+    fn left(&mut self) -> u32 {
+        let lease = self.phases.lease();
+        *lease.state(self.st).expect("shelf").left.get(&lease)
+    }
+
     /// The table's empty text `text` (a rebind), then a frame.
     fn set_empty(&mut self, text: &'static str) {
         self.update(|s, marks| s.empty.set(marks, text));
@@ -750,11 +887,11 @@ fn pinned_column_stays() {
 }
 
 /// While its columns fit, a pinned table is one that pins nothing: the
-/// same nodes, reading the same cells, but for its Measure's read of
-/// whether a resize drag holds it; a tick repaints one node.
+/// same nodes, reading the same cells in every lane; a tick repaints one
+/// node.
 ///
 /// Breaks if a table whose columns fit mounts or reads anything for the
-/// panes.
+/// panes, whether a resize drag holds them among it.
 #[test]
 fn fits_mounts_no_panes() {
     let mut plain = Win::mount(WIDE, 0);
@@ -764,20 +901,18 @@ fn fits_mounts_no_panes() {
     let a = plain.all();
     let b = pinned.all();
     assert_eq!(a.len(), b.len(), "the same nodes");
-    let table = pinned.table();
     for (&x, &y) in a.iter().zip(&b) {
         for lane in [BUILD, MEASURE, PLACE, PAINT, PROPS] {
             let rx: Vec<u32> = plain.phases.reads(x, lane).collect();
-            let mut ry: Vec<u32> = pinned.phases.reads(y, lane).collect();
-            if y == table && lane == MEASURE {
-                // The drag's hold, read once.
-                assert_eq!(ry.len(), rx.len() + 1, "one read more");
-                let extra = ry.iter().position(|r| !rx.contains(r)).expect("a new read");
-                ry.remove(extra);
-            }
+            let ry: Vec<u32> = pinned.phases.reads(y, lane).collect();
             assert_eq!(rx, ry, "a node's reads in lane {lane}");
         }
     }
+    // Control: split, its Measure reads the hold.
+    let measure_reads = |win: &Win| win.phases.reads(win.table(), MEASURE).count();
+    let whole = measure_reads(&pinned);
+    let split = Win::split();
+    assert_eq!(measure_reads(&split), whole + 1, "the drag's hold");
     for win in [&mut plain, &mut pinned] {
         let before = win.phases.visits();
         win.update(|s, marks| {
@@ -1345,37 +1480,52 @@ fn split_resize_window_bounded() {
     assert!(few.iter().all(|c| c.1 < 2 * 16 + 32), "measures {few:?}");
 }
 
-/// A drag that takes a table's columns past its width keeps it whole
-/// until the pointer goes up, the head holding the pointer; it splits then,
-/// in one rebuild. One that brings a split table's columns back inside
-/// keeps it split until then too.
+/// A drag that takes a whole table's columns past its width splits it as
+/// they overflow, during the drag and in one rebuild, so no column is
+/// pushed under the action keys: the head that holds the pointer stays (it
+/// lays out the pinned column now), the moves after go on writing the
+/// dragged column's width, and the up fires once. One that brings a split
+/// table's columns back inside keeps it split until the pointer goes up
+/// (the scrolled head that holds the pointer would go with the panes).
 ///
-/// Breaks if a drag does not hold the table's shape.
+/// Breaks if a drag holds a whole table whole, or lets a split one go
+/// whole before its up.
 #[test]
-fn a_drag_holds_the_shape_until_up() {
+fn a_drag_splits_as_it_overflows_and_holds_a_split_until_up() {
     let natural = natural_width();
     let mut win = Win::mount_at(WIDE, 1.0, FEW, 1);
     win.resize(natural + 8.0);
     assert!(!win.is_split());
     let (head, _) = win.heads();
-    let edge = win.head_box(head, 2).expect("column 2")[1];
+    let [x0, edge] = win.head_box(head, 2).expect("column 2");
+    let start = (edge - x0).ceil() as u16;
     let y = 0.5 * ROW_H;
     win.move_to(Point::new(edge, y));
     win.down(Point::new(edge, y));
     win.move_to(Point::new(edge + 60.0, y));
+    let before = win.phases.visits();
     win.frame();
-    win.frame();
-    assert!(!win.is_split(), "whole while the drag holds it");
+    assert!(win.is_split(), "split as the columns overflow");
+    assert_eq!(win.phases.visits().since(before).rounds(), 1, "one rebuild");
     assert_eq!(
         win.phases.captor(),
         Some(head),
         "the head holds the pointer"
     );
-    win.up(Point::new(edge + 60.0, y));
-    let before = win.phases.visits();
+    assert_eq!(win.heads().0, head, "and lays out the pinned column");
+    assert_eq!(win.width(2), start + 60, "control: the drag wrote it");
+    win.move_to(Point::new(edge + 70.0, y));
     win.frame();
-    assert!(win.is_split(), "split at the pointer's up");
-    assert_eq!(win.phases.visits().since(before).rounds(), 1, "one rebuild");
+    assert_eq!(win.width(2), start + 70, "the moves after write it too");
+    assert_eq!(win.resized().0, 0, "a move fires nothing");
+    win.up(Point::new(edge + 70.0, y));
+    win.frame();
+    assert!(win.is_split(), "split after the up");
+    let fired = Resized {
+        col: 2,
+        width: Some(start + 70),
+    };
+    assert_eq!(win.resized(), (1, Some(fired)), "the up fires once");
 
     // Back: the column narrows past the slack.
     let (_, main_head) = win.heads();
@@ -1383,11 +1533,11 @@ fn a_drag_holds_the_shape_until_up() {
     let edge = win.origin(main_head)[0] + win.head_box(main_head, 2).expect("column 2")[1];
     win.move_to(Point::new(edge, y));
     win.down(Point::new(edge, y));
-    win.move_to(Point::new(edge - 60.0, y));
+    win.move_to(Point::new(edge - 70.0, y));
     win.frame();
     win.frame();
     assert!(win.is_split(), "split while the drag holds it");
-    win.up(Point::new(edge - 60.0, y));
+    win.up(Point::new(edge - 70.0, y));
     win.frame();
     assert!(!win.is_split(), "whole at the pointer's up");
 }
@@ -1477,57 +1627,300 @@ fn a_pinned_tables_drags_fire_on_resize() {
     assert_eq!(win.resized(), (2, Some(fired)), "the pinned head");
 }
 
-/// A table unmounted while a resize drag holds its shape drops the hold
-/// when it mounts again (no Up or Cancel reaches a head that is gone): it
-/// splits and goes back to whole across the edge.
+/// A table unmounted while a resize drag holds it split drops the hold
+/// when it mounts again (no Up or Cancel reaches a head that is gone):
+/// its narrower columns fit, and it splits and goes back to whole across
+/// the edge.
 ///
 /// Breaks if a fresh table body keeps its state's hold.
 #[test]
 fn a_remount_drops_a_held_drag() {
     let natural = natural_width();
     let mut win = Win::mount_at(WIDE, 1.0, FEW, 1);
-    win.resize(natural + 8.0);
-    let (head, _) = win.heads();
-    let edge = win.head_box(head, 2).expect("column 2")[1];
+    win.resize(natural - 8.0);
+    assert!(win.is_split());
+    let (_, head) = win.heads();
+    let head = head.expect("the scrolled head");
+    let edge = win.origin(head)[0] + win.head_box(head, 2).expect("column 2")[1];
     let y = 0.5 * ROW_H;
     win.move_to(Point::new(edge, y));
     win.down(Point::new(edge, y));
-    win.move_to(Point::new(edge + 60.0, y));
+    win.move_to(Point::new(edge - 30.0, y));
     win.frame();
-    assert!(!win.is_split(), "held whole");
+    assert!(win.is_split(), "held split");
     win.show(None);
-    win.up(Point::new(edge + 60.0, y));
+    win.up(Point::new(edge - 30.0, y));
     win.frame();
     win.show(Some(1));
-    assert!(win.is_split(), "mounted again, its wider columns split it");
-    win.resize(WIDE);
-    assert!(!win.is_split(), "and fit again, whole");
+    assert!(!win.is_split(), "mounted again, its narrower columns fit");
     win.resize(360.0);
     assert!(win.is_split(), "split across the edge");
+    win.resize(WIDE);
+    assert!(!win.is_split(), "and whole again");
 }
 
-/// A table that stops pinning while a resize drag holds its shape drops
-/// the hold at the pointer's up: pinning again, it splits.
+/// A table that stops pinning while a resize drag on its pinned column
+/// holds it split drops the hold: the head that holds the pointer stays
+/// (it lays out every column now) and ends the drag at the up. Pinned
+/// again, it splits, and goes back to whole across the edge.
 ///
-/// Breaks if the up clears the hold only while the table pins.
+/// Breaks if the hold outlives the table's pinning: neither the panes'
+/// going nor the up ends it.
 #[test]
 fn an_unpinned_drag_drops_its_hold() {
+    let mut win = Win::split();
+    let (head, _) = win.heads();
+    let edge = win.origin(head)[0] + win.head_box(head, 0).expect("column 0")[1] - 1.0;
+    let y = 0.5 * ROW_H;
+    win.move_to(Point::new(edge, y));
+    win.down(Point::new(edge, y));
+    win.move_to(Point::new(edge - 4.0, y));
+    win.frame();
+    assert!(win.is_split(), "held split");
+    win.show(Some(0));
+    assert!(!win.is_split());
+    assert_eq!(win.phases.captor(), Some(head), "the head stays");
+    win.up(Point::new(edge - 4.0, y));
+    win.frame();
+    win.show(Some(1));
+    assert!(win.is_split(), "pinned again at 360 points, it splits");
+    win.resize(WIDE);
+    assert!(!win.is_split(), "and fits again, whole");
+}
+
+/// The same on a whole table, which has no panes to go: the up of a drag
+/// that began while the table pinned ends its hold, though the table pins
+/// nothing by then. Pinned again, it splits, and goes back to whole across
+/// the edge.
+///
+/// Breaks if an up ends the hold only on a table that pins.
+#[test]
+fn an_up_after_unpinning_ends_a_whole_tables_hold() {
     let natural = natural_width();
     let mut win = Win::mount_at(WIDE, 1.0, FEW, 1);
     win.resize(natural + 8.0);
+    assert!(!win.is_split());
     let (head, _) = win.heads();
     let edge = win.head_box(head, 2).expect("column 2")[1];
     let y = 0.5 * ROW_H;
     win.move_to(Point::new(edge, y));
     win.down(Point::new(edge, y));
-    win.move_to(Point::new(edge + 60.0, y));
+    win.move_to(Point::new(edge - 10.0, y));
     win.frame();
-    assert!(!win.is_split(), "held whole");
+    assert!(win.width(2) > 0, "control: the drag wrote a width");
+    assert!(!win.is_split(), "narrower, it stays whole");
     win.show(Some(0));
-    win.up(Point::new(edge + 60.0, y));
+    win.up(Point::new(edge - 10.0, y));
     win.frame();
     win.show(Some(1));
-    assert!(win.is_split(), "pinned again, its wider columns split it");
+    win.resize(360.0);
+    assert!(win.is_split(), "pinned again, it splits");
+    win.resize(WIDE);
+    assert!(!win.is_split(), "and fits again, whole");
+}
+
+/// A drag on the scrolled head of a split table whose app stops pinning
+/// midway drops its hold with the panes: their head, which held the
+/// pointer, is gone and hears no up. Pinned again, the table splits, and
+/// goes back to whole across the edge.
+///
+/// Breaks if the hold outlives the head that set it.
+#[test]
+fn a_drag_on_the_scrolled_head_drops_its_hold_with_the_panes() {
+    let mut win = Win::split();
+    let (_, head) = win.heads();
+    let head = head.expect("the scrolled head");
+    let edge = win.origin(head)[0] + win.head_box(head, 3).expect("column 3")[1];
+    let y = 0.5 * ROW_H;
+    win.move_to(Point::new(edge, y));
+    win.down(Point::new(edge, y));
+    win.move_to(Point::new(edge + 10.0, y));
+    win.frame();
+    assert_eq!(
+        win.phases.captor(),
+        Some(head),
+        "control: the scrolled head holds the pointer"
+    );
+    win.show(Some(0));
+    assert!(!win.is_split(), "control: the panes went");
+    win.up(Point::new(edge + 10.0, y));
+    win.frame();
+    win.show(Some(1));
+    assert!(win.is_split(), "pinned again at 360 points, it splits");
+    win.resize(WIDE);
+    assert!(!win.is_split(), "and fits again, whole");
+}
+
+/// A split table scrolled sideways that unmounts and mounts again whole
+/// has nothing to scroll that way: it shows no offset and stores none, a
+/// sideways wheel over it goes on to an outer scroll, and split again it
+/// starts at the start, as a table that never unmounted does.
+///
+/// Breaks if a table mounted again whole keeps the offset or the extent
+/// its last panes left.
+#[test]
+fn a_table_mounted_again_whole_has_nothing_to_scroll_sideways() {
+    let mut win = Win::split();
+    win.wrap(Wrap::Shown);
+    assert!(win.is_split(), "control: split in the outer node");
+    assert!(win.set_sideways(40.0));
+    win.frame();
+    assert_eq!(win.sideways(), 40.0, "control: scrolled");
+    win.move_to(Point::new(200.0, win.row_y(2)));
+    win.wheel(-5.0, 0.0, WheelPhase::None);
+    win.frame();
+    assert_eq!(
+        (win.sideways(), win.left()),
+        (45.0, 0),
+        "control: split, the table takes the wheel"
+    );
+    let remount_whole = |win: &mut Win| {
+        win.show(None);
+        win.resize(WIDE);
+        win.show(Some(1));
+        assert!(!win.is_split(), "control: mounted again, whole");
+    };
+    remount_whole(&mut win);
+    assert_eq!(win.sideways(), 0.0, "whole: no offset shows");
+    // Before any wheel, which would store the start itself.
+    win.resize(360.0);
+    assert!(win.is_split(), "control: split again");
+    assert_eq!(win.sideways(), 0.0, "from the start");
+    assert_eq!(win.phases.child_offset(win.ports()[1]), [0.0, 0.0]);
+
+    assert!(win.set_sideways(40.0));
+    win.frame();
+    remount_whole(&mut win);
+    assert!(!win.set_sideways(10.0), "whole: none is stored");
+    win.move_to(Point::new(200.0, win.row_y(2)));
+    win.wheel(-25.0, 0.0, WheelPhase::None);
+    win.frame();
+    assert_eq!(win.left(), 1, "the wheel goes on to the outer node");
+    assert_eq!(win.sideways(), 0.0, "and moves nothing here");
+}
+
+/// A split table scrolled sideways that unmounts and mounts again split
+/// shows the offset it had, in its first frame: a tab left and come back
+/// to.
+///
+/// Breaks if a fresh table body drops its state's offset whatever its
+/// shape.
+#[test]
+fn a_table_mounted_again_split_keeps_its_sideways_offset() {
+    let mut win = Win::split();
+    assert!(win.set_sideways(40.0));
+    win.frame();
+    win.show(None);
+    win.show(Some(1));
+    assert!(win.is_split(), "control: mounted again, split");
+    assert_eq!(win.sideways(), 40.0);
+    assert_eq!(win.phases.child_offset(win.ports()[1]), [-40.0, 0.0]);
+}
+
+/// So does one that mounts hidden and shows later, and one whose split
+/// waits a frame, since it built twice in the frame that mounted it: it
+/// is placed before it knows its shape.
+///
+/// Breaks if a table drops the offset before a Measure laid out the shape
+/// it wants.
+#[test]
+fn a_table_that_splits_after_its_first_place_keeps_its_offset() {
+    for wrap in [Wrap::Hidden, Wrap::Twice] {
+        let mut win = Win::split();
+        assert!(win.set_sideways(40.0));
+        win.frame();
+        win.show(None);
+        win.update(|s, marks| s.outer.set(marks, Some(wrap)));
+        win.show(Some(1));
+        assert!(!win.is_split(), "control: not split in its first frame");
+        if wrap == Wrap::Hidden {
+            win.wrap(Wrap::Shown);
+        } else {
+            win.frame();
+        }
+        assert!(win.is_split(), "control: split now ({wrap:?})");
+        assert_eq!(win.sideways(), 40.0, "{wrap:?}");
+        assert_eq!(win.phases.child_offset(win.ports()[1]), [-40.0, 0.0]);
+    }
+}
+
+/// A whole table given another table state, one whose panes left it
+/// scrolled sideways, drops that offset too, though nothing it lays out
+/// changes: split, it starts at the start.
+///
+/// Breaks if only a mount drops the offset, or a swap waits for a Place
+/// that a layout left as it was never runs.
+#[test]
+fn a_whole_table_given_a_scrolled_state_starts_at_the_start() {
+    let mut win = Win::split();
+    assert!(win.set_sideways(40.0));
+    win.frame();
+    win.swap(true);
+    win.resize(WIDE);
+    assert!(!win.is_split(), "control: whole, over the other state");
+    let table = win.table();
+    win.swap(false);
+    assert_eq!(win.table(), table, "control: the same node");
+    assert!(!win.is_split(), "control: whole, over its own again");
+    assert_eq!(win.sideways(), 0.0, "whole: no offset shows");
+    win.resize(360.0);
+    assert!(win.is_split());
+    assert_eq!(win.sideways(), 0.0, "split from the start");
+}
+
+/// The pinned column's edge resizes from either side, as a whole table's
+/// edges do, scrolled or not: a press within 3 points right of it, over
+/// the sideways port, grips it (not a scrolled column whose edge the port
+/// hides there, within 3 points too), and the cursor there shows the
+/// resize.
+///
+/// Breaks if the scrolled head takes a press at its left edge for its
+/// own columns.
+#[test]
+fn the_pinned_columns_edge_grips_from_the_port_side() {
+    for scrolled in [false, true] {
+        let mut win = Win::split();
+        let (pinned, head) = win.heads();
+        let head = head.expect("the scrolled head");
+        // Unscrolled, 2 points into the port. Scrolled, column 1's right
+        // edge is a point left of the port's left edge (within half a point
+        // of that: the port draws on whole pixels), and the press a point
+        // right of it: both edges are in reach, the pinned one nearer.
+        let into = if scrolled { 1.0 } else { 2.0 };
+        if scrolled {
+            let x1 = win.head_box(head, 1).expect("column 1")[1];
+            assert!(win.set_sideways(x1 + 1.0));
+            win.frame();
+            assert_eq!(win.sideways(), x1 + 1.0, "control: scrolled past it");
+        }
+        let [p0, p1] = win.head_box(pinned, 0).expect("column 0");
+        let seam = win.origin(pinned)[0] + p1;
+        let y = 0.5 * ROW_H;
+        let at = Point::new(seam + into, y);
+        win.move_to(at);
+        assert_eq!(
+            win.phases.take_cursor(),
+            Some(CursorIcon::ColResize),
+            "the cursor (scrolled: {scrolled})"
+        );
+        win.down(at);
+        win.move_to(Point::new(seam + into - 4.0, y));
+        win.frame();
+        win.up(Point::new(seam + into - 4.0, y));
+        win.frame();
+        let width = (p1 - p0).ceil() as u16 - 4;
+        assert_eq!(
+            win.width(0),
+            width,
+            "the pinned column (scrolled: {scrolled})"
+        );
+        assert_eq!(win.width(1), 0, "column 1 keeps its own");
+        let fired = Resized {
+            col: 0,
+            width: Some(width),
+        };
+        assert_eq!(win.resized(), (1, Some(fired)));
+    }
 }
 
 /// `Enter` on a split table activates the cursor's row, as on a whole one:

@@ -11,20 +11,22 @@
 use std::marker::PhantomData;
 
 use kui_core::cells::Local;
+use kui_core::input::CursorIcon;
 use kui_core::layout::{Axis, Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
 use kui_core::phase::{
-    Body, BuildCx, Lens, Marks, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, State, StateCx, StateId,
-    lane,
+    Body, BuildCx, CursorCx, Lens, Marks, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, State, StateCx,
+    StateId, lane,
 };
 use kui_records::{RowIndex, RowKind, RowLocal};
 use kui_widgets::{
     Placed, ScrollAt, ScrollAxes, ScrollExtent, ScrollModel, ScrollReads, Shown, Ui, Widget,
-    WidgetProps,
+    WidgetInput, WidgetProps,
 };
 
 use crate::kinds;
 use crate::state::TableState;
+use crate::table::RESIZE_REACH;
 
 kui_core::state! {
     /// Where a pinned table's other columns are scrolled sideways: the
@@ -34,7 +36,9 @@ kui_core::state! {
         // The asked offset in points, finite and `>= 0`; drawn clamped to
         // what the placed extent leaves to scroll.
         x: Local<f32>,
-        // Written by the rows' port in Place, read in Props.
+        // Written by the rows' port in Place, read in Props. Only its
+        // widths mean anything: the rows' port is as tall as the rows'
+        // body, which the vertical scroll above it clips.
         placed: Local<Placed>,
     }
 }
@@ -178,6 +182,12 @@ pub(crate) struct XPortNode<S, W> {
     /// Whether this port publishes what it scrolls over: the rows' port
     /// alone does.
     pub(crate) publishes: bool,
+    /// Whether this port shows the resize cursor within [`RESIZE_REACH`]
+    /// of its left edge, where the pinned column's edge is: the head's
+    /// port of a resizable table. The scrolled head under it grips that
+    /// edge there, but its cursor query sees only its own content's x, not
+    /// the port's offset, so the port answers the cursor.
+    pub(crate) grip: bool,
     pub(crate) child: W,
 }
 
@@ -191,7 +201,10 @@ impl<S, W: Copy> Copy for XPortNode<S, W> {}
 
 impl<S, W: PartialEq> PartialEq for XPortNode<S, W> {
     fn eq(&self, other: &Self) -> bool {
-        self.at == other.at && self.publishes == other.publishes && self.child == other.child
+        self.at == other.at
+            && self.publishes == other.publishes
+            && self.grip == other.grip
+            && self.child == other.child
     }
 }
 
@@ -199,8 +212,15 @@ impl<S: State, W: Widget + Copy> Widget for XPortNode<S, W> {
     type Body = XPortBody<S, W>;
 
     fn spec(&self) -> MountSpec {
+        // The head's port of a resizable table answers the cursor query,
+        // which asks the pointer's nodes alone.
+        let flags = if self.grip {
+            NodeFlags::POINTER | NodeFlags::CURSOR
+        } else {
+            NodeFlags::NONE
+        };
         MountSpec {
-            flags: NodeFlags::NONE,
+            flags,
             reserve: RecordReserve::NONE,
             rows: 1,
             ..MountSpec::new(kinds::XPORT)
@@ -312,6 +332,13 @@ impl<S: State, W: Widget + Copy> Body for XPortBody<S, W> {
         }
     }
 
+    // Over its left edge, the pinned column's edge's right half: the
+    // scrolled head under the pointer answers first, with its own edges.
+    fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
+        let port = cx.widget::<XPortNode<S, W>>()?;
+        (port.grip && cx.local().x <= RESIZE_REACH).then_some(CursorIcon::ColResize)
+    }
+
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let port = rd.widget::<XPortNode<S, W>>();
         let model = port.at.get(rd.state(port.at.state()));
@@ -326,8 +353,9 @@ impl<S: State, W: Widget + Copy> Body for XPortBody<S, W> {
             let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
             let mut row = RowLocal::new(parent, RowKind::Scroll).with_translation(tx, 0.0);
             // Hidden while the rows' port has placed nothing; else each
-            // port clips to its own box (the head's and the totals row's
-            // are a row tall, the rows' is the viewport).
+            // port clips to its own box: the head's and the totals row's
+            // are a row tall, and the rows' is as tall as the rows' body,
+            // which the vertical scroll above it clips to the viewport.
             let clip = self.clip;
             if viewport.width <= 0.0 || clip.width <= 0.0 || clip.height <= 0.0 {
                 row.opacity = 0.0;

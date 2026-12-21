@@ -791,6 +791,45 @@ fn a_cancel_after_a_reorder_puts_the_width_back_by_id() {
     assert_eq!(w.fired().count, 0);
 }
 
+/// A drag the system takes back puts the width back only while the drag's
+/// own write stands. A write the app makes while the button is down, on
+/// a press that never moved or after the drag's last move, is the app's:
+/// the cancel keeps it, and fires nothing.
+///
+/// Breaks if a cancel puts the width back whatever the drag wrote.
+#[test]
+fn a_cancel_keeps_an_app_write_made_during_the_press() {
+    let mut w = Win::new(600);
+    let cancel = |w: &mut Win| {
+        let stamp = w.stamp();
+        w.send(Input::Cancel { stamp });
+        w.frame();
+    };
+    // A press on the edge with no move, the app's write, the cancel.
+    let x = w.col_box(0)[1];
+    w.press_and_move(x, &[]);
+    assert!(w.update(|s, marks| s.table.set_column_width(marks, 10, Some(90))));
+    w.frame();
+    cancel(&mut w);
+    assert_eq!(w.width(10), Some(90), "no move: the app's width stays");
+    // A move, then the app's write, the cancel.
+    let x = w.col_box(0)[1];
+    w.press_and_move(x, &[20.0]);
+    assert_eq!(w.width(10), Some(110), "control: the drag wrote it");
+    assert!(w.update(|s, marks| s.table.set_column_width(marks, 10, Some(70))));
+    w.frame();
+    cancel(&mut w);
+    assert_eq!(w.width(10), Some(70), "after a move: the app's width stays");
+    // Control: with the drag's own write in force, the cancel puts back
+    // the width the drag began from.
+    let x = w.col_box(0)[1];
+    w.press_and_move(x, &[15.0]);
+    assert_eq!(w.width(10), Some(85), "control: the drag wrote it");
+    cancel(&mut w);
+    assert_eq!(w.width(10), Some(70), "control: put back");
+    assert_eq!(w.fired().count, 0, "a cancel fires nothing");
+}
+
 /// A pinned table splits and places its panes by the widths' ids too: a
 /// column widened at the end of the row splits the table, and once the
 /// app moves it first, the pinned pane lays it out at that width and the

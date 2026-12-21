@@ -11,9 +11,10 @@ use kui_core::input::{
     Stamp, WheelPhase,
 };
 use kui_core::layout::{Align, Align2, Axis, Constraints, Size};
-use kui_core::node::{MountSpec, NodeFlags, NodeId, RecordReserve, SegmentSpec};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, RecordReserve, SegmentSpec};
 use kui_core::phase::{
-    Body, BuildCx, CursorCx, EventCx, Lease, Lens, MeasureCx, PaintCx, PlaceCx, Rd, State, lane,
+    Body, BuildCx, CursorCx, EventCx, Lease, Lens, MeasureCx, PLACE, PaintCx, PlaceCx, Rd, State,
+    lane,
 };
 use kui_data::{Dir, SortSpec};
 
@@ -629,11 +630,13 @@ impl<S, R, P, A, RA, SO, SE, RZ> Table<S, R, P, A, RA, SO, SE, RZ> {
     /// points, at least the head's least and at most what still fits before
     /// the action keys, so a drag never hides a column; one that ends where
     /// it began leaves the width as it was. [`Self::on_resize`] hears when
-    /// a drag ends. Each frame of it builds nothing and lays out the
-    /// table, its head, its rows and the realized slots only. A text that
-    /// fits keeps its one shape at any width; one a new width cuts (a
-    /// title, a word, a text cell too long for its column) is shaped again,
-    /// so a drag frame that cuts texts at widths not seen before allocates.
+    /// a drag ends. Each frame of it builds nothing (but the one in which
+    /// a drag splits a table that pins a column, [`Self::pinned`]) and lays
+    /// out the table, its head, its rows and the realized slots only. A
+    /// text that fits keeps its one shape at any width; one a new width
+    /// cuts (a title, a word, a text cell too long for its column) is
+    /// shaped again, so a drag frame that cuts texts at widths not seen
+    /// before allocates.
     #[must_use]
     pub const fn resizable(mut self, on: bool) -> Self {
         self.resizable = on;
@@ -679,10 +682,12 @@ impl<S, R, P, A, RA, SO, SE, RZ> Table<S, R, P, A, RA, SO, SE, RZ> {
     /// others in a sideways port, which the head and the totals row share.
     /// A tick then repaints both halves of its row; a sideways scroll moves
     /// three ports and repaints nothing. The table changes between the two
-    /// once a crossing (2 points short of fitting before it goes back),
-    /// and not during a resize drag: the drag keeps the shape it began
-    /// with until the pointer goes up. Going back to whole scrolls back to
-    /// the start.
+    /// once a crossing (2 points short of fitting before it goes back). A
+    /// resize drag that takes a whole table's columns past its width splits
+    /// it as they overflow, so none is pushed under the action keys; a
+    /// split table stays split through a drag until the pointer goes up.
+    /// Going back to whole scrolls back to the start. A split table that
+    /// unmounts and mounts again split shows the offset it had.
     ///
     /// Each half of a row takes its own presses: a press binds the row
     /// either way, but a double click whose two clicks land on different
@@ -748,6 +753,7 @@ where
             split: Split::whole(),
             wheel: WheelLock::OPEN,
             held_for: None,
+            unplaced: false,
             _marker: PhantomData,
         }
     }
@@ -832,6 +838,9 @@ pub struct TableBody<S, R, P = (), A = (), RA = (), SO = (), SE = (), RZ = ()> {
     /// The table state whose resize hold the last Build cleared: none
     /// before the first.
     held_for: Option<Lens<S, TableState>>,
+    /// Whether this body has yet to place that state: a table that comes
+    /// out whole then drops the sideways scroll the state's last panes left.
+    unplaced: bool,
     _marker: TableBodyMarker<S, R, P, A, RA, SO, SE, RZ>,
 }
 
@@ -842,6 +851,11 @@ struct Split {
     built: StdCell<bool>,
     /// Whether the last Measure asked for a split.
     desired: StdCell<bool>,
+    /// Whether the last Measure of the state shown laid out the shape it
+    /// wants: not before its first, nor when the Build it asked for was
+    /// refused, which leaves the change to the next frame. (A granted one's
+    /// Measure writes it.) A table that pins nothing has one shape, whole.
+    settled: StdCell<bool>,
     /// The pinned column's box width, as the last Measure laid it out:
     /// where Place puts the head's and the totals row's ports.
     pinned_w: StdCell<f32>,
@@ -856,6 +870,7 @@ impl Split {
         Self {
             built: StdCell::new(false),
             desired: StdCell::new(false),
+            settled: StdCell::new(false),
             pinned_w: StdCell::new(0.0),
             head_port: None,
             totals_port: None,
@@ -967,8 +982,9 @@ where
 
     /// What a Build owes the table's state and node for its shape: a hold
     /// its head can no longer end goes, a split table that goes back to
-    /// whole drops its sideways scroll, and a pinned table scrolls sideways
-    /// (`SCROLLS_X`) only while `split`.
+    /// whole drops its sideways scroll (as does a fresh body that comes out
+    /// whole, in Place), and a pinned table scrolls sideways (`SCROLLS_X`)
+    /// only while `split`.
     fn settle_shape(
         &mut self,
         cx: &mut BuildCx<'_>,
@@ -985,12 +1001,26 @@ where
             cx.update(lens.state(), move |s, marks| {
                 lens.get_mut(s).set_dragging(marks, false);
             });
+            // The state's last panes left what they scrolled over, and how
+            // far. Only a Measure tells whether this body is split, so the
+            // Place after it settles that; a swap that leaves the layout as
+            // it was runs no Place of its own.
+            self.unplaced = true;
+            self.split.settled.set(false);
+            let node = cx.node();
+            cx.dirty(node, LaneBits::from_bits(1 << PLACE));
         }
         if self.split.built.replace(split) && !split {
             // Back to whole: the panes go, and the sideways scroll goes
-            // back to its start with nothing to scroll.
+            // back to its start with nothing to scroll. A held table stays
+            // split while it pins, so it goes whole under a drag only when
+            // the app stops pinning: the scrolled head that may hold the
+            // pointer goes with the panes, and hears no Up or Cancel, so
+            // its hold goes too.
             cx.update(lens.state(), move |s, marks| {
-                lens.get_mut(s).sideways_mut().reset(marks);
+                let st = lens.get_mut(s);
+                st.set_dragging(marks, false);
+                st.sideways_mut().reset(marks);
             });
         }
         if pinned {
@@ -1256,6 +1286,7 @@ where
             ui.add(XPortNode {
                 at: TableXScroll(lens),
                 publishes: false,
+                grip: table.resizable,
                 child: TableHeadNode {
                     pane: Pane::Main,
                     ..head
@@ -1321,6 +1352,7 @@ where
                 self.split.totals_port = ui.add(XPortNode {
                     at: TableXScroll(lens),
                     publishes: false,
+                    grip: false,
                     child: TotalsNode {
                         pane: Pane::Main,
                         ..row
@@ -1379,11 +1411,14 @@ where
                 self.desired_mask.set(desired);
                 return asked();
             }
+            self.split.settled.set(true);
         } else {
-            // A pinned table splits while its columns overflow it, and
-            // keeps its shape through a resize drag. Held whole, a row cuts
-            // only its last column to the room, so a widened column pushes
-            // the others under the action keys until the pointer goes up.
+            // A pinned table splits while its columns overflow it. A resize
+            // drag keeps a split table split until its up: the scrolled
+            // head that may hold the pointer would go with the panes. A
+            // whole one splits as a drag takes its columns past its width
+            // (its head, which holds the pointer, stays, laying out the
+            // pinned column), so no column is pushed under the action keys.
             let fit = pinned_fit(
                 cx,
                 table.cols,
@@ -1394,8 +1429,8 @@ where
                 gutter,
             );
             let built = self.split.built.get();
-            let want = if *rd.local(st.dragging_local()) {
-                built
+            let want = if built && *rd.local(st.dragging_local()) {
+                true
             } else {
                 c.max.width.is_finite()
                     && table.cols.len() > 1
@@ -1405,6 +1440,7 @@ where
                 self.split.desired.set(want);
                 return asked();
             }
+            self.split.settled.set(want == built);
             self.split
                 .pinned_w
                 .set(fit.pinned.min(fit.room(c.max.width)));
@@ -1466,6 +1502,22 @@ where
     }
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        // The first Place of a fresh body's state with its shape settled:
+        // whole, the table has nothing to scroll sideways, whatever the
+        // state's last panes left (an outer scroll keeps a sideways wheel,
+        // and the next split starts at the start). Split, it shows the
+        // offset asked before. A table mounted hidden, or one whose split
+        // waits for the next frame, is not settled yet.
+        if self.unplaced && self.split.settled.get() {
+            self.unplaced = false;
+            if !self.split.built.get()
+                && let Some(lens) = self.held_for
+            {
+                cx.update(lens.state(), move |s, marks| {
+                    lens.get_mut(s).sideways_mut().reset(marks);
+                });
+            }
+        }
         // A split table's ports sit past its pinned column, which a resize
         // moves: its Place reads the widths too.
         if self.split.built.get() {
@@ -1634,8 +1686,10 @@ fn whole_points(v: f32) -> u16 {
 }
 
 /// How far from a column's right edge, either side, a press resizes it:
-/// a strip 6 points wide.
-const RESIZE_REACH: f32 = 3.0;
+/// a strip 6 points wide. A split table's pinned column ends where the
+/// sideways port begins: the strip's right half is over the port
+/// ([`XPortNode::grip`]).
+pub(crate) const RESIZE_REACH: f32 = 3.0;
 
 impl<S: State, SO: TableAction<SortSpec>, RZ: TableAction<Resized>> Widget
     for TableHeadNode<S, SO, RZ>
@@ -1717,7 +1771,8 @@ enum HeadPress {
     /// width from `start`, at most to `most` ([`TableHeadBody::drag_from`]).
     /// `wrote` is the width its last move wrote (`None` before one): the
     /// up reports that, so a write the app makes while the button is
-    /// down is not taken for the drag's.
+    /// down is not taken for the drag's, and a cancel puts `was` back only
+    /// while that write stands.
     /// The drag holds the column by its id, so it writes that column's
     /// width wherever the app's columns put it during the drag. `start`
     /// and `most` stay as the press measured them: a column set that
@@ -1781,8 +1836,8 @@ impl<S, SO, RZ> TableHeadBody<S, SO, RZ> {
     }
 
     /// The track whose right edge is within [`RESIZE_REACH`] of `x`, the
-    /// nearest, as its place in the table's columns.
-    fn edge_at(&self, x: f32) -> Option<u8> {
+    /// nearest, as its place in the table's columns, and how far.
+    fn edge_at(&self, x: f32) -> Option<(u8, f32)> {
         let tracks = self.tracks.borrow();
         let mut best: Option<(u8, f32)> = None;
         for track in tracks.as_slice() {
@@ -1791,7 +1846,7 @@ impl<S, SO, RZ> TableHeadBody<S, SO, RZ> {
                 best = Some((track.col_idx, off));
             }
         }
-        best.map(|(place, _)| place)
+        best
     }
 
     /// Where a resize drag of the column at `place`, whose width of its
@@ -1845,6 +1900,63 @@ impl<S, SO, RZ> TableHeadBody<S, SO, RZ> {
 }
 
 impl<S: State, SO: TableAction<SortSpec>, RZ: TableAction<Resized>> TableHeadBody<S, SO, RZ> {
+    /// The column whose right edge a press at `x` grips: its id, its width
+    /// of its own (`0` for none) and where a drag of it moves from and to
+    /// ([`Self::drag_from`]). It is the nearest edge within
+    /// [`RESIZE_REACH`]. On the scrolled head of a split table, the pinned
+    /// column's edge, where the sideways port begins, is one: a press
+    /// within reach right of it grips it, as on a whole table, from the
+    /// pinned head's layout (it wins a tie, as the earlier edge does on a
+    /// head's own), never a scrolled column the pinned pane hides there.
+    fn grip_at(
+        &self,
+        cx: &mut EventCx<'_>,
+        head: &TableHeadNode<S, SO, RZ>,
+        x: f32,
+    ) -> Option<(u8, u16, (u16, u16))> {
+        let own = self.edge_at(x);
+        if head.pane == Pane::Main
+            && let Some((port, seam)) = Self::seam_off(cx, x)
+            && own.is_none_or(|(_, off)| seam <= off)
+            && let Some(pinned) = Self::pinned_grip(cx, head, port)
+        {
+            return Some(pinned);
+        }
+        let (place, _) = own?;
+        let id = head.cols.get(usize::from(place))?.id;
+        let was = Self::width_of(cx, head, id);
+        Some((id, was, self.drag_from(place, was, head.pinned)?))
+    }
+
+    /// [`Self::grip_at`] of the pinned column's edge, from the pinned
+    /// head's layout: the first child of the table that holds the scrolled
+    /// head's `port`.
+    fn pinned_grip(
+        cx: &mut EventCx<'_>,
+        head: &TableHeadNode<S, SO, RZ>,
+        port: NodeId,
+    ) -> Option<(u8, u16, (u16, u16))> {
+        let id = head.cols.first()?.id;
+        let was = Self::width_of(cx, head, id);
+        let lease = cx.lease();
+        let table = lease.nodes().node(port)?.parent()?;
+        let pinned = lease.nodes().children(table)?.first()?;
+        let drag = lease.body::<Self>(pinned)?.drag_from(0, was, true)?;
+        Some((id, was, drag))
+    }
+
+    /// The scrolled head's port, and how far right of its left edge (the
+    /// pinned column's right edge) the head's `x` is, while within
+    /// [`RESIZE_REACH`]: the head's `x` is in its content, which the port
+    /// translates by the sideways offset.
+    fn seam_off(cx: &mut EventCx<'_>, x: f32) -> Option<(NodeId, f32)> {
+        let node = cx.node();
+        let lease = cx.lease();
+        let port = lease.nodes().node(node)?.parent()?;
+        let off = x + lease.child_offset(port)[0];
+        (off <= RESIZE_REACH).then_some((port, off))
+    }
+
     /// Write `width` (points, `0` for the column's own) as the width of the
     /// column whose id is `id`.
     fn set_width(cx: &mut EventCx<'_>, head: &TableHeadNode<S, SO, RZ>, id: u8, width: u16) {
@@ -1855,8 +1967,8 @@ impl<S: State, SO: TableAction<SortSpec>, RZ: TableAction<Resized>> TableHeadBod
         });
     }
 
-    /// A resize drag on a pinned table's head began (`on`) or ended: the
-    /// table keeps its shape while one holds the head. An end clears the
+    /// A resize drag on a pinned table's head began (`on`) or ended: a
+    /// split table stays split while one holds the head. An end clears the
     /// hold whatever the table pins now (it may have stopped pinning since
     /// the drag began); a write of the same value marks nothing.
     fn set_dragging(cx: &mut EventCx<'_>, head: &TableHeadNode<S, SO, RZ>, on: bool) {
@@ -2084,24 +2196,19 @@ impl<S: State, SO: TableAction<SortSpec>, RZ: TableAction<Resized>> Body
                 ..
             } => {
                 if head.resizable
-                    && let Some(place) = self.edge_at(at.x)
-                    && let Some(col) = head.cols.get(usize::from(place))
+                    && let Some((id, was, (start, most))) = self.grip_at(cx, &head, at.x)
                 {
-                    let id = col.id;
-                    let was = Self::width_of(cx, &head, id);
-                    if let Some((start, most)) = self.drag_from(place, was, head.pinned) {
-                        self.press = HeadPress::Resize {
-                            id,
-                            x: at.x + cx.origin().x,
-                            start,
-                            most,
-                            was,
-                            wrote: None,
-                        };
-                        Self::set_dragging(cx, &head, true);
-                        cx.capture();
-                        return Handled::Yes;
-                    }
+                    self.press = HeadPress::Resize {
+                        id,
+                        x: at.x + cx.origin().x,
+                        start,
+                        most,
+                        was,
+                        wrote: None,
+                    };
+                    Self::set_dragging(cx, &head, true);
+                    cx.capture();
+                    return Handled::Yes;
                 }
                 match self.title_at(at.x) {
                     Some(place) if SO::SET => {
@@ -2174,11 +2281,15 @@ impl<S: State, SO: TableAction<SortSpec>, RZ: TableAction<Resized>> Body
             {
                 Handled::Yes
             }
-            // A drag the system took back leaves the column as it began,
-            // and fires nothing.
+            // A drag the system took back puts the column's width back
+            // while the drag's own write stands, and fires nothing: a write
+            // the app made while the button was down (on a press with no
+            // move, or after the last move) is the app's, and stays.
             Event::Cancel => {
-                if let HeadPress::Resize { id, was, .. } = self.press {
-                    Self::set_width(cx, &head, id, was);
+                if let HeadPress::Resize { id, was, wrote, .. } = self.press {
+                    if wrote.is_some_and(|width| width == Self::width_of(cx, &head, id)) {
+                        Self::set_width(cx, &head, id, was);
+                    }
                     Self::set_dragging(cx, &head, false);
                 }
                 self.press = HeadPress::None;
@@ -2414,6 +2525,7 @@ where
             ui.add(XPortNode {
                 at: TableXScroll(rows.source.table),
                 publishes: true,
+                grip: false,
                 child: MainPaneNode {
                     slots: rows.slots,
                     row: SlotRow {
