@@ -28,7 +28,9 @@
 //! it counts (`kui_widgets::ab::FieldTypeLoad`). `widgets/field_group_2k`
 //! types "x" and a Backspace in turn, each a group of its own at the
 //! history's bound, and `widgets/field_undo_2k` undoes and redoes a run of
-//! Backspaces (`kui_widgets::ab::FieldStep`).
+//! Backspaces (`kui_widgets::ab::FieldStep`). `widgets/field_history_2k`
+//! runs that history's own steps with no window: a group typed, one
+//! deleted, an Undo and a Redo (`kui_widgets::ab::HistoryStepLoad`).
 //!
 //! `widgets/owned_state_churn_100` replaces 100 rows, each a component with
 //! a state of its own, in every frame (`kui_widgets::ab::OwnedChurnLoad`).
@@ -57,7 +59,7 @@ use kui_widgets::ab::{
     BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, IconPaintLoad,
     OwnedChurnLoad, RebindLoad, RebindStep, SpinnerLoad,
 };
-use kui_widgets::ab::{FieldStep, FieldTypeLoad};
+use kui_widgets::ab::{FieldStep, FieldTypeLoad, HistoryStepLoad};
 use kui_widgets::menu::ab::MenuHoverLoad;
 
 #[global_allocator]
@@ -193,6 +195,12 @@ fn widgets_alloc(c: &mut Criterion) {
         let field = move || FieldTypeLoad::of(step, Arc::new(kui_text::testing::plex_sans()));
         row(&mut group, name, field, FieldTypeLoad::frame);
     }
+    row(
+        &mut group,
+        "field_history_2k",
+        HistoryStepLoad::new,
+        HistoryStepLoad::frame,
+    );
     group.finish();
 }
 

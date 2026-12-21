@@ -904,6 +904,7 @@ mod tests {
         "widgets/field_group_2k",
         "widgets/field_type_2k",
         "widgets/field_undo_2k",
+        "widgets/field_history_2k",
         "widgets/icon_paint_1k",
         "widgets/menu_hover_40",
         "widgets/menu_hover_256",

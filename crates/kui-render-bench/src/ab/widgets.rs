@@ -55,7 +55,12 @@
 //!   the costliest plain keystroke. Its bar (design 2.1 §5.2): at most
 //!   twice `widgets/field_type_2k`'s instructions, 0 allocations.
 //! - `widgets/field_undo_2k`: the same field, each frame the Edit menu's
-//!   Undo or Redo, in turn, of a run of 16 Backspaces.
+//!   Undo or Redo, in turn, of a run of 16 Backspaces. Its bar: at most
+//!   `widgets/field_type_2k`'s instructions and 3 %, 0 allocations.
+//! - `widgets/field_history_2k`: that field's undo history alone, on its
+//!   words with no window: each frame a group typed and one deleted (each
+//!   dropping the oldest of 256), then Undo and Redo of the second. The
+//!   history's own cost, with a row near its size (design 2.1 §5.2).
 //! - `widgets/icon_paint_1k`: a thousand icon widgets at 2x in five
 //!   sizes, bound to one cell; each frame it flips to another icon: one
 //!   Paint and one glyph written for each, and nothing else.
@@ -80,8 +85,8 @@ use std::sync::Arc;
 use kui_widgets::ab::{
     AppRootInputLoad, BuilderLoad, BusyBarLoad, CHART_SHAPE, ColourArm, ColourPaintLoad,
     DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, FieldStep, FieldTypeLoad,
-    IconPaintLoad, ReleaseEaseLoad, RoomPaintLoad, SchemeFadeLoad, SchemeFadeStep, SpinnerLoad,
-    ThemeLoad, ThemeStep,
+    HistoryStepLoad, IconPaintLoad, ReleaseEaseLoad, RoomPaintLoad, SchemeFadeLoad, SchemeFadeStep,
+    SpinnerLoad, ThemeLoad, ThemeStep,
 };
 use kui_widgets::list::ab::{ListLoad, ListStep};
 use kui_widgets::menu::ab::MenuHoverLoad;
@@ -157,6 +162,9 @@ const FIELDS: &[(&str, FieldStep)] = &[
     ("widgets/field_type_2k", FieldStep::Type),
     ("widgets/field_undo_2k", FieldStep::Undo),
 ];
+/// A text field's undo history alone, on its words with no window
+/// ([`HistoryStepLoad`]).
+const FIELD_HISTORY: &str = "widgets/field_history_2k";
 /// A menu's hover step at 40 and 256 rows ([`MenuHoverLoad`]): name and
 /// rows.
 const MENUS: &[(&str, u32)] = &[
@@ -207,6 +215,7 @@ pub const NAMES: &[&str] = &[
     FIELDS[0].0,
     FIELDS[1].0,
     FIELDS[2].0,
+    FIELD_HISTORY,
     ICON_PAINT,
     MENUS[0].0,
     MENUS[1].0,
@@ -273,6 +282,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if let Some(&(_, step)) = FIELDS.iter().find(|workload| workload.0 == name) {
         let mut load = FieldTypeLoad::of(step, Arc::new(kui_text::testing::plex_sans()));
+        return measure(name, advisory, |_| {
+            black_box(load.frame());
+        });
+    }
+    if name == FIELD_HISTORY {
+        let mut load = HistoryStepLoad::new();
         return measure(name, advisory, |_| {
             black_box(load.frame());
         });

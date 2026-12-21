@@ -1,8 +1,9 @@
 //! The frames of `kui-render-bench ab`'s and perfcheck's
 //! `widgets/field_type_2k`, `widgets/field_group_2k` and
 //! `widgets/field_undo_2k` (design 2.1 §5.2): a keystroke, or an Undo and a
-//! Redo, in a focused text field with its undo history at its bound. Not
-//! API.
+//! Redo, in a focused text field with its undo history at its bound; and
+//! of `widgets/field_history_2k`, that history's own steps with no window
+//! ([`HistoryStepLoad`]). Not API.
 //!
 //! A single-line field holds 2,048 bytes of words, with the focus and its
 //! caret at the end. Each frame is one step ([`FieldStep`]), so the text is
@@ -28,10 +29,10 @@
 //! that cost is not in this row.
 //!
 //! [`FieldTypeLoad::of`] types [`WARM_CYCLES`] runs and their deletes (of
-//! one keystroke each for `field_group_2k`) before the row counts, twice the groups an undo history keeps, so a
-//! history is at its bound, dropping its oldest group in place, with its
-//! storage at its high-water mark (design 2.1 §5.1): the row's frames
-//! allocate nothing.
+//! one keystroke each for `field_group_2k`) before the row counts, twice
+//! the groups an undo history keeps, so a history is at its bound,
+//! dropping its oldest group in place, with its storage at its high-water
+//! mark (design 2.1 §5.1): the row's frames allocate nothing.
 //!
 //! The keystrokes go in as key events carrying their text, a plain field's
 //! path today. When plain fields take their text from the host's text
@@ -52,7 +53,11 @@ use kui_core::node::{NodeFlags, NodeId};
 use kui_core::phase::{BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId, TextConfig};
 use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta};
+use kui_text::edit::{
+    Edit, EditBuffer, HistoryLimits, PlainLine, Recording, TextHistory, UndoKind,
+};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
+use kui_types::{EditDirection, EditUnit};
 
 use super::{FieldState, TextField};
 use crate::{Component, Ui};
@@ -410,6 +415,94 @@ impl FieldTypeLoad {
     }
 }
 
+/// `widgets/field_history_2k`'s frames: a text field's undo history alone.
+///
+/// It works on [`FieldTypeLoad`]'s 2,048 bytes of words, its caret at the
+/// end, with no window, layout or paint, so the history's own cost has a
+/// row near its size (design 2.1 §5.2: at most 0.5 µs a keystroke for the
+/// history). Each frame is four steps: "x" typed and a Backspace, each a
+/// group of its own that takes the next stamp and drops the history's
+/// oldest (the history is at its bound of 256, warmed with 512 groups),
+/// then Undo of the Backspace and its Redo. Every step is checked, and the text is the words again after
+/// each frame. Not API.
+#[derive(Debug)]
+pub struct HistoryStepLoad {
+    buffer: EditBuffer,
+    history: TextHistory,
+    /// The newest stamp taken, as a window's.
+    stamp: u64,
+}
+
+impl Default for HistoryStepLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HistoryStepLoad {
+    /// The words in a single-line buffer, its history warmed to its bound.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut history = TextHistory::new(HistoryLimits::DEFAULT);
+        history.reserve_first();
+        let mut load = Self {
+            buffer: EditBuffer::with_text(&words(), true),
+            history,
+            stamp: 0,
+        };
+        for _ in 0..WARM_CYCLES {
+            load.frame();
+        }
+        load
+    }
+
+    /// One frame's four steps. The text's length after it, 2,048.
+    ///
+    /// # Panics
+    ///
+    /// When a step did not do what it is for: a run that times less than
+    /// the row says stops instead.
+    pub fn frame(&mut self) -> usize {
+        let typed = Edit::Insert {
+            text: "x",
+            replace: None,
+        };
+        self.record(typed, UndoKind::Typing);
+        let backspace = Edit::Delete {
+            dir: EditDirection::Backward,
+            unit: EditUnit::Grapheme,
+        };
+        self.record(backspace, UndoKind::Delete);
+        let undone = self.history.undo(&mut self.buffer);
+        assert!(
+            undone.is_some_and(|applied| applied.text),
+            "Undo put the x back"
+        );
+        assert_eq!(self.buffer.text().len(), BYTES + 1, "the x back");
+        let redone = self.history.redo(&mut self.buffer);
+        assert!(redone.is_some_and(|applied| applied.text), "Redo took it");
+        let len = self.buffer.text().len();
+        assert_eq!(len, BYTES, "the words again");
+        len
+    }
+
+    /// The user's edit `edit` of `kind`, recorded as a window's field
+    /// records it: with the newest stamp read before it, and a group it
+    /// opens taking the next one.
+    fn record(&mut self, edit: Edit<'_>, kind: UndoKind) {
+        let into = Recording {
+            history: &mut self.history,
+            kind,
+            newest: self.stamp,
+        };
+        let applied = self.buffer.apply_recorded(edit, &PlainLine, into);
+        assert!(applied.text, "{kind:?} changed the text");
+        assert!(self.history.wants_stamp(), "{kind:?} opened a group");
+        self.stamp += 1;
+        self.history.set_stamp(self.stamp);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -417,7 +510,25 @@ mod tests {
     use kui_core::input::{Key, NamedKey};
     use kui_core::phase::PAINT;
 
-    use super::{BYTES, FieldStep, FieldTypeLoad, RUN, WARM_CYCLES, WARM_UNDOS, words};
+    use super::{
+        BYTES, FieldStep, FieldTypeLoad, HistoryStepLoad, RUN, WARM_CYCLES, WARM_UNDOS, words,
+    };
+
+    /// A history step leaves the words, and the history at its bound,
+    /// both groups of a frame its newest (the Backspace's to undo, after
+    /// its Redo).
+    #[test]
+    fn history_steps_leave_the_words() {
+        let mut load = HistoryStepLoad::new();
+        assert_eq!(load.buffer.text(), words(), "warmed by whole frames");
+        for _ in 0..8 {
+            assert_eq!(load.frame(), BYTES);
+            assert_eq!(load.buffer.text(), words());
+            let tops = load.history.tops();
+            assert_eq!(tops.undo.and_then(|top| top.stamp), Some(load.stamp));
+            assert!(tops.redo.is_none(), "redone");
+        }
+    }
 
     /// The words end "mp" ([`FieldTypeLoad::check`] reads it), and are
     /// 2 KiB.
