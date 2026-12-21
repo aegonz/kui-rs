@@ -302,7 +302,9 @@ fn walk<const ACROSS: bool, const ALL: bool>(
 ///
 /// `at` is a point in a plot laid out as [`each_bar`] lays it out; the
 /// category is the one whose slot (its whole pitch, gap included) holds
-/// it, and the bar the last drawn there (where dense bars overlap).
+/// it, and the bar the last of that category's drawn there (where dense
+/// bars overlap): bars held to a device pixel may reach a neighbour's slot,
+/// and are not hit there.
 /// `None` past the categories. Without a map (no ticks), no bar.
 #[must_use]
 pub fn hit(

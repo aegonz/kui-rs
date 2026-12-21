@@ -358,6 +358,17 @@ fn over_and_under_colour_the_bars_by_their_targets() {
     }
 }
 
+/// The palette slot of each quad the plot draws after its background: a
+/// bar, and right after it its soft over part, if any.
+fn inks(load: &ChartLoad) -> Vec<u16> {
+    (plot(load).0[1..].iter())
+        .map(|q| match q.fill_paint() {
+            Some(Paint::Palette { slot, .. }) => slot,
+            other => panic!("a palette colour: {other:?}"),
+        })
+        .collect()
+}
+
 /// `rows` of amounts in cents, a category each, at the board's labels.
 fn amounts(rows: &[&[i64]]) -> Cats {
     let base = board_cats(rows.len(), rows[0].len());
@@ -365,6 +376,56 @@ fn amounts(rows: &[&[i64]]) -> Cats {
     let mut out = Cats::with_capacity(rows.len(), rows[0].len());
     out.set_from(base.cats(), base.stacks(), &minor, 2);
     out
+}
+
+/// Bars below zero against a target below zero: a bar is over when its
+/// amount is, on a chart of one stack and of more. One that ends at or
+/// under the target lays no over part, though it passes the target's line
+/// on its way down; one that ends above it is over whole.
+#[test]
+fn bars_below_zero_are_over_by_their_lower_end() {
+    let shape = |stacks, stack| Shape {
+        target: Some(1),
+        over_under: true,
+        stack,
+        ..Shape::bars(3, stacks)
+    };
+    // Against -$50: under at -$100 and at -$50, over at -$30.
+    let goals = targets(&[-5_000; 3]);
+    let mut one = ChartLoad::new(&THEME, fonts(), shape(1, Stack::Stacked), None);
+    write_cell(&mut one, 0, &amounts(&[&[-10_000], &[-5_000], &[-3_000]]));
+    write_cell(&mut one, 1, &goals);
+    one.frame();
+    let one = inks(&one);
+    assert_eq!(one.len(), 3, "a bar each: {one:?}");
+    let (under, over) = (one[0], one[2]);
+    assert_eq!(one[1], under, "at the target is not over it");
+    assert_ne!(under, over);
+
+    // The same sums in two stacks, the first of each above the target's
+    // line; then the same amounts side by side.
+    let data = amounts(&[&[-4_000, -6_000], &[-2_500, -2_500], &[-1_000, -2_000]]);
+    for (stack, parts) in [
+        // Only the last category's sum is over: both its bars.
+        (Stack::Stacked, [0, 0, 2]),
+        // -$40, both at -$25, and both of the last.
+        (Stack::Grouped, [1, 2, 2]),
+    ] {
+        let mut two = ChartLoad::new(&THEME, fonts(), shape(2, stack), None);
+        write_cell(&mut two, 0, &data);
+        write_cell(&mut two, 1, &goals);
+        two.frame();
+        let quads = plot(&two).0;
+        let mut found = [0; 3];
+        for (quad, &ink) in quads[1..].iter().zip(&inks(&two)) {
+            if ink == over {
+                let [x0, _, x1, _] = quad.rect;
+                let slot = two.plot()[2] / 3.0;
+                found[((x0 + x1) / 2.0 / slot) as usize] += 1;
+            }
+        }
+        assert_eq!(found, parts, "{stack:?}");
+    }
 }
 
 /// The value axis takes in the targets drawn, and no other: neither a

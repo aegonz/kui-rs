@@ -10,7 +10,7 @@
 //! a chart showing one stack draws each bar in the over or the under
 //! colour (above its target or not); one showing more draws its stacks in
 //! the series ramp without those two colours, and lays the over colour,
-//! soft, on the part of each bar past its target.
+//! soft, on the part of each bar over its target ([`over_part`]).
 //!
 //! **The pointer.** The plot takes it when the chart has a readout, a pick
 //! or the app's hover cell. A move tests what is under it against the bars
@@ -19,7 +19,6 @@
 //! to scroll the page); a click on a bar runs the chart's pick.
 
 use std::cell::Cell as StdCell;
-use std::cmp::Ordering;
 use std::marker::PhantomData;
 
 use kui_core::cells::Local;
@@ -159,12 +158,13 @@ pub(crate) fn tick_at(i: u8, count: u8, length: f32, horizontal: bool) -> f32 {
     length * if horizontal { at } else { 1.0 - at }
 }
 
-/// `a` against `b`, exactly, whatever their scales.
-fn cmp_fixed(a: Fixed, b: Fixed) -> Ordering {
-    let s = a.scale.max(b.scale);
+/// Whether amount `raw` at `scale` decimals is over `goal`, exactly,
+/// whatever their scales.
+fn is_over(raw: i128, scale: u8, goal: Fixed) -> bool {
+    let s = scale.max(goal.scale);
     let at =
-        |v: Fixed| i128::from(v.raw).saturating_mul(10_i128.saturating_pow(u32::from(s - v.scale)));
-    at(a).cmp(&at(b))
+        |raw: i128, scale: u8| raw.saturating_mul(10_i128.saturating_pow(u32::from(s - scale)));
+    at(raw, scale) > at(i128::from(goal.raw), goal.scale)
 }
 
 /// Over and under: the target a chart's bars are compared with, and
@@ -206,16 +206,37 @@ pub(crate) fn bar_ink(
     };
     match ou.goal(cat) {
         Some(goal) if ou.one => {
-            let v = data.value(cat, stack).unwrap_or(goal);
-            let role = if cmp_fixed(v, goal) == Ordering::Greater {
-                Role::Over
-            } else {
-                Role::Under
-            };
-            paint(look, role)
+            let over =
+                (data.value(cat, stack)).is_some_and(|v| is_over(i128::from(v.raw), v.scale, goal));
+            paint(look, if over { Role::Over } else { Role::Under })
         }
         _ => series_paint(look, stack as u8, true),
     }
+}
+
+/// The part of `bar` over its category's target `goal`, if any, on a
+/// chart that shows more than one stack.
+///
+/// A bar above zero is over from the target line up. One below zero is at
+/// its amount only at its lower end, so all of it is over or none is, by
+/// that end (a stack's: its negative amounts' sum): the line it passes on
+/// the way down says nothing. So a bar is over here exactly when
+/// [`bar_ink`] gives it the over colour alone.
+fn over_part(data: &Cats, how: Bars, bar: &Bar, map: &Map, goal: Fixed) -> Option<[f32; 4]> {
+    let raw = *data.row(bar.cat).get(bar.stack)?;
+    if raw >= 0 {
+        return past(bar.rect, map.at_of(goal, data.scale())?, how.horizontal);
+    }
+    // No amount below zero is over a target of zero or more.
+    if goal.raw >= 0 {
+        return None;
+    }
+    let end = if how.stacked {
+        data.stack_sums_shown(bar.cat, how.hidden).0
+    } else {
+        i128::from(raw)
+    };
+    is_over(end, data.scale(), goal).then_some(bar.rect)
 }
 
 /// The part of `rect` past the target line at `at` (above it, or right of
@@ -408,14 +429,14 @@ impl<S: State, P: OnPick> Body for PlotBody<S, P> {
             }),
             Some(ou) => {
                 let over = with_alpha(paint(look, Role::Over), SOFT_ALPHA);
-                each_bar(data, how, &map, cross, px, |Bar { rect, cat, stack }| {
-                    cx.fill_rect(rect, bar_ink(look, data, (cat, stack), Some(ou)));
-                    // With more than one stack, the part past the target
+                each_bar(data, how, &map, cross, px, |bar| {
+                    let ink = bar_ink(look, data, (bar.cat, bar.stack), Some(ou));
+                    cx.fill_rect(bar.rect, ink);
+                    // With more than one stack, the part over the target
                     // in the over colour, soft.
                     if !ou.one
-                        && let Some(goal) = ou.goal(cat)
-                        && let Some(at) = map.at_of(goal, data.scale())
-                        && let Some(part) = past(rect, at, horizontal)
+                        && let Some(goal) = ou.goal(bar.cat)
+                        && let Some(part) = over_part(data, how, &bar, &map, goal)
                     {
                         cx.fill_rect(part, over);
                     }
