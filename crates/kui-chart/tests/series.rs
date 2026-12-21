@@ -1085,7 +1085,8 @@ fn unthinned_points(s: &Series, map: &PlotMap) -> Vec<[f32; 2]> {
 /// preserves the series' min and max across:
 /// - 3,650 points on a 300 pt plot at 6 pt stroke (`<= 160` segs/col at 1x & 2x);
 /// - a bursty 8,000-point series fitting the plot's width rule where only the
-///   column-span guard forces thinning (`<= COLUMN_SEGMENTS`);
+///   column-span guard forces thinning (`<= COLUMN_SEGMENTS`), and one that
+///   only its gap markers bring under a column's reach;
 /// - a 100,000-point series under a 120 pt stroke where `cap_bucket` widens
 ///   past 1/16 px (`<= COLUMN_SEGMENTS`).
 #[test]
@@ -1172,6 +1173,32 @@ fn thinning_holds_the_column_limit_and_keeps_extremes() {
         .map(|p| p[1] + base_y)
         .fold(f32::NEG_INFINITY, f32::max);
     assert_eq!((lo, hi), (1.0, 99.0), "bursty spikes survive");
+
+    // A value missing just before a burst: 4,096 points of the series in a
+    // row span 8 units or more, but the marker, at the gap's middle (103.5),
+    // and the 4,095 values after it span 4.5, under a 2 pt line's 6 px.
+    let mut gap = Series::with_capacity(4_200);
+    for i in 0..=50 {
+        gap.push(f(i) * 2.0, 50.0).unwrap();
+    }
+    gap.push(100.001, f64::NAN).unwrap();
+    for i in 0..4_095 {
+        gap.push(107.0 + f(i) / 4_094.0, 50.0).unwrap();
+    }
+    for i in 0..50 {
+        gap.push(116.0 + f(i) * 3.0, 50.0).unwrap();
+    }
+    let k = COLUMN_SEGMENTS as usize;
+    let narrowest = (gap.xs().windows(k))
+        .map(|run| run[k - 1] - run[0])
+        .fold(f64::INFINITY, f64::min);
+    assert!(narrowest >= 7.0, "the series alone passes: {narrowest}");
+    let mut base = Base::new();
+    let map = base.follow([0.0, 0.0, 300.0, 120.0], 0.0..300.0, 0.0..100.0);
+    let mut window = Window::for_series(&gap, 2_000.0);
+    let view = gap.window(&mut window, &map, DRAW_1X);
+    let span = narrowest_span(view.points, k) * f64::from(map.affine().unwrap()[0][0]);
+    assert!(span >= 6.0, "a gap before a burst: {span:.3} px under 6");
 
     // 3. Thick 120 pt stroke on 100,000 points: 1/16 px buckets alone would put
     //    up to 64 * 124 = 7,936 segments in a column; cap_bucket widens the

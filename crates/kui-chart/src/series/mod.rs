@@ -108,10 +108,18 @@ pub struct Series {
     /// it holds while the stamp it was written from stays.
     stamp: u64,
     push_nodes: usize,
-    /// The narrowest x extent of [`COLUMN_SEGMENTS`] consecutive points,
-    /// or infinity while the series holds fewer.
+    /// The narrowest x extent of [`COLUMN_RUN`] consecutive points, or
+    /// infinity while the series holds fewer.
     min_column_span: f64,
 }
+
+/// The points in a row whose narrowest extent [`Series::push`] keeps: 2
+/// fewer than kui-core's check reads ([`COLUMN_SEGMENTS`]). A series sent
+/// whole draws a run of missing values as one marker at the gap's middle,
+/// so of the check's points in a row the first and the last may be markers,
+/// away from the missing points they stand for. The others lie within the
+/// extent of as many points of the series, or more.
+const COLUMN_RUN: usize = COLUMN_SEGMENTS as usize - 2;
 
 impl Default for Series {
     fn default() -> Self {
@@ -169,10 +177,8 @@ impl Series {
         warn_grew("Series", len + 1, self.xs.capacity());
         self.xs.push(x);
         self.ys.push(y);
-        let k = COLUMN_SEGMENTS as usize;
-        if self.xs.len() >= k {
-            let span = x - self.xs[self.xs.len() - k];
-            self.min_column_span = self.min_column_span.min(span);
+        if let Some(first) = self.xs.len().checked_sub(COLUMN_RUN) {
+            self.min_column_span = self.min_column_span.min(x - self.xs[first]);
         }
         self.push_nodes = match (len + 1).cmp(&TREE_MIN) {
             std::cmp::Ordering::Less => 0,
@@ -276,8 +282,9 @@ impl Series {
         self.stamp
     }
 
-    /// The narrowest x extent of [`COLUMN_SEGMENTS`] consecutive points,
-    /// or infinity while the series holds fewer.
+    /// The narrowest x extent of [`COLUMN_RUN`] consecutive points, or
+    /// infinity while the series holds fewer: no [`COLUMN_SEGMENTS`] points
+    /// in a row of the series sent whole lie closer.
     pub(crate) const fn min_column_span(&self) -> f64 {
         self.min_column_span
     }
