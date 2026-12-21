@@ -227,6 +227,8 @@ struct Entry<M> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Toasts<M> {
     places: [Option<Entry<M>>; TOAST_PLACES],
+    /// The toasts waiting for a place, the first first: none while a
+    /// place is free (`settled`).
     waiting: VecDeque<Entry<M>>,
     next: u32,
     dropped: u32,
@@ -260,24 +262,30 @@ impl<M> Toasts<M> {
     pub fn push(&mut self, toast: Toast<M>) -> ToastId {
         let id = ToastId(self.next);
         self.next = self.next.wrapping_add(1);
-        let mut entry = Entry {
+        self.put(Entry {
             id,
             card: id.0,
             toast,
-        };
+        });
+        debug_assert!(self.settled(), "a toast waits only while no place is free");
+        id
+    }
+
+    /// [`Self::push`]'s placing of `entry`.
+    fn put(&mut self, mut entry: Entry<M>) {
         if let Some(key) = entry.toast.key {
             let keyed = |slot: &&mut Entry<M>| slot.toast.key == Some(key);
             let same = self.places.iter_mut().flatten().find(keyed);
             if let Some(slot) = same.or_else(|| self.waiting.iter_mut().find(keyed)) {
                 entry.card = slot.card;
                 *slot = entry;
-                return id;
+                return;
             }
         }
         if let Some(place) = self.places.iter_mut().find(|place| place.is_none()) {
             *place = Some(entry);
             self.stack.open();
-            return id;
+            return;
         }
         self.waiting.push_back(entry);
         if self.waiting.len() > TOAST_WAITING {
@@ -285,7 +293,6 @@ impl<M> Toasts<M> {
             let _ = self.waiting.remove(plain.unwrap_or(0));
             self.dropped = self.dropped.saturating_add(1);
         }
-        id
     }
 
     /// Close toast `id`: its place goes to the first one waiting. Whether
@@ -297,7 +304,8 @@ impl<M> Toasts<M> {
             .find(|place| place.as_ref().is_some_and(|e| e.id == id))
         {
             *place = self.waiting.pop_front();
-            if self.places.iter().all(Option::is_none) {
+            debug_assert!(self.settled(), "a freed place takes the first waiting");
+            if self.is_empty() {
                 self.stack.close();
             }
             return true;
@@ -350,7 +358,13 @@ impl<M> Toasts<M> {
     /// Whether none shows and none waits.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.places.iter().all(Option::is_none)
+        self.places.iter().all(Option::is_none) && self.waiting.is_empty()
+    }
+
+    /// Whether a toast waits only while every place is full, as every
+    /// change keeps it: a place that frees takes the first one waiting.
+    fn settled(&self) -> bool {
+        self.waiting.is_empty() || self.places.iter().all(Option::is_some)
     }
 
     /// The pop-up of `generation` was dismissed: every toast goes, unless
