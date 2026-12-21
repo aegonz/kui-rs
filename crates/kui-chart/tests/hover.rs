@@ -916,11 +916,14 @@ fn a_horizontal_card_keeps_its_stacks_where_there_is_little_room() {
 }
 
 /// A category with no bar, on a plot too narrow for the card beside a slot,
-/// keeps every line: there is no bar to clear.
+/// keeps every line: there is no bar to clear. (Half this plot's height holds
+/// a card of half the stacks, so a bar taken to stand there would shorten
+/// it.)
 #[test]
 fn a_category_with_no_bar_keeps_every_line_of_its_card() {
     let shape = Shape {
-        size: (260, 240),
+        size: (260, 320),
+        fill: true,
         ..Shape::bars(6, 8)
     };
     let mut data = board_cats(6, 8);
