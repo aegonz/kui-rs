@@ -3729,8 +3729,12 @@ impl PropsCx<'_> {
     /// In a debug build, when the node has no row `row`. A release build
     /// counts it ([`RangeStats::misuse`]). Also in a debug build, when the
     /// new map leaves one of the plot's series too dense for its pixel
-    /// columns as its last Paint drew them ([`PaintCx::series_line`]); a
-    /// release build counts that ([`RangeStats::dense`]).
+    /// columns as its last Paint drew them ([`PaintCx::series_line`]),
+    /// with the points the series holds once the frame's Props are done:
+    /// points thinned for the new map and sent in the same Props run, after
+    /// this call, are the ones judged. That check runs after the frame's
+    /// Props pass, not in this call. A release build counts it
+    /// ([`RangeStats::dense`]).
     pub fn set_plot(&mut self, row: usize, map: &PlotMap) -> bool {
         let Some(id) = self.row(row) else {
             self.anim.ranges.misuse(self.node, Misuse::NoRow);

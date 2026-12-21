@@ -1457,6 +1457,48 @@ mod dense {
         counted(&phases, &delta, false);
     }
 
+    /// A map that shows 10 times more x, and the points thinned again for
+    /// it in the same Props run (`set_plot` first, then `set_points`, as
+    /// their docs ask): 4,096 of the new points in a row span 62 x, 6.2
+    /// px under the new map. The old points under the new map (0.62 px)
+    /// are never drawn, so nothing is stopped or counted. The same for a
+    /// zoom in by 10 with the points thinned for it (0.62 x, 6.2 px).
+    #[test]
+    fn a_new_map_and_points_thinned_for_it_in_one_run() {
+        for (extent, span) in [(2000, 62_000), (20, 620)] {
+            let (mut phases, st, mut delta) = drawn(6200, false);
+            phases.lease().update(st, |s, m| {
+                s.extent.set(m, extent);
+                s.span.set(m, span);
+            });
+            frame(&mut phases, false, &mut delta);
+            let counts: Vec<_> = delta.ranges().iter().map(|w| w.count).collect();
+            assert_eq!(counts, vec![POINTS as u32], "the new points went up");
+            assert_eq!(phases.range_stats().dense, 0, "extent {extent}");
+            frame(&mut phases, true, &mut delta);
+            assert_eq!(phases.range_stats().dense, 0, "extent {extent}, full");
+        }
+    }
+
+    /// A map that shows 10 times more x, and points thinned for it that
+    /// are still too dense (4,096 in a row span 58 x, 5.8 px under the
+    /// new map): stopped, and counted once in a release build.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "too dense for its pixel columns")
+    )]
+    fn a_new_map_and_points_still_too_dense_for_it() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| {
+            s.extent.set(m, 2000);
+            s.span.set(m, 58_000);
+        });
+        frame(&mut phases, false, &mut delta);
+        counted(&phases, &delta, true);
+        assert_eq!(phases.range_stats().dense, 1, "one finding, one count");
+    }
+
     /// The same points under a 2.4 px line, whose columns reach 6.4 px:
     /// Paint stops them.
     #[test]
