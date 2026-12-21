@@ -103,7 +103,11 @@ impl<M> Toast<M> {
 
     /// Keyed by `key`: a later toast with the same key takes its place, in
     /// its place, and shows for a whole life again ("3 moved" becomes
-    /// "4 moved"), from the frame that shows it.
+    /// "4 moved"), from the frame that shows it. While its action's label
+    /// stays the same (or it has none) its keys stay too: a press on one
+    /// outlasts the change, and its release acts on the later toast. A
+    /// later toast with another action, or none, comes with keys of its
+    /// own, so a press on the old action never fires the new one.
     #[must_use]
     pub const fn key(mut self, key: u64) -> Self {
         self.key = Some(key);
@@ -164,11 +168,26 @@ pub struct ToastId(u32);
 struct Entry<M> {
     id: ToastId,
     /// The card it shows on: its own id's number when it came, kept by a
-    /// toast keyed like it that takes its place ([`Toast::key`]), so the
-    /// card and its keys stay through the replacement (a press on a key
-    /// stays down) and only what changed runs again.
+    /// toast keyed like it that takes its place with an action labelled
+    /// the same, or none on both ([`Toast::key`]). The card and its keys
+    /// are then not mounted again, a press on a key stays down, and the
+    /// keys' props, which name the card, stay equal: only the text runs
+    /// again.
     card: u32,
     toast: Toast<M>,
+}
+
+impl<M> Entry<M> {
+    /// Whether `next`, keyed like it, keeps its card: its action key says
+    /// the same, by text, or neither has one.
+    fn keeps_card(&self, next: &Toast<M>) -> bool {
+        action_label(&self.toast) == action_label(next)
+    }
+}
+
+/// What `toast`'s action key says, if it has one.
+fn action_label<M>(toast: &Toast<M>) -> Option<&str> {
+    toast.action.as_ref().map(|(label, _)| label.as_str())
 }
 
 /// The toasts a window shows and those waiting: plain data in the app's
@@ -256,9 +275,9 @@ impl<M> Toasts<M> {
         }
     }
 
-    /// Show `toast`: in the place of one keyed like it, on its card, else
-    /// in the free place nearest the corner, else after those waiting. Its
-    /// id.
+    /// Show `toast`: in the place of one keyed like it ([`Toast::key`]),
+    /// else in the free place nearest the corner, else after those
+    /// waiting. Its id.
     pub fn push(&mut self, toast: Toast<M>) -> ToastId {
         let id = ToastId(self.next);
         self.next = self.next.wrapping_add(1);
@@ -277,7 +296,9 @@ impl<M> Toasts<M> {
             let keyed = |slot: &&mut Entry<M>| slot.toast.key == Some(key);
             let same = self.places.iter_mut().flatten().find(keyed);
             if let Some(slot) = same.or_else(|| self.waiting.iter_mut().find(keyed)) {
-                entry.card = slot.card;
+                if slot.keeps_card(&entry.toast) {
+                    entry.card = slot.card;
+                }
                 *slot = entry;
                 return;
             }
@@ -322,6 +343,11 @@ impl<M> Toasts<M> {
         self.places = [None, None, None];
         self.waiting.clear();
         self.stack.close();
+    }
+
+    /// The toast shown on card `card`.
+    fn on_card(&self, card: u32) -> Option<&Entry<M>> {
+        self.places.iter().flatten().find(|e| e.card == card)
     }
 
     /// Toast `id`, shown or waiting.
@@ -876,13 +902,14 @@ fn show_place<S, M, A, Mo>(
             .show(|_| {});
         return;
     };
-    let (id, toast) = (entry.id, &entry.toast);
-    // A key's release acts on the toast shown then: one keyed like the
-    // pressed one may have taken its place on its card.
+    let toast = &entry.toast;
+    // A key names its card, not its toast: its release acts on the toast
+    // shown on the card then, and its props stay equal through a keyed
+    // replacement.
     let click = |act| ToastClick {
         toasts: host.toasts,
         on_action: host.on_action,
-        id,
+        card: entry.card,
         act,
     };
     let notice = Notice::new(toast.tone, toast.text.share(), host.style).bare();
@@ -890,7 +917,8 @@ fn show_place<S, M, A, Mo>(
     // Keyed by the card's number: a toast that takes a freed place gets a
     // card of its own, which the pointer resting there enters afresh, and a
     // press on a key of the toast that went fires nothing on it. One keyed
-    // like the toast it replaces keeps that card and its keys.
+    // like the toast it replaces, its action labelled the same, keeps that
+    // card and its keys.
     ui.toast_card(card).key(u64::from(entry.card)).show(|ui| {
         let close = click(false);
         match &toast.action {
@@ -919,13 +947,14 @@ fn dismissed<S: State, M>(
     });
 }
 
-/// A toast's action key (`act`) or close key: it sends the action's
-/// message, if any, then removes toast `id`. A toast already gone (removed
-/// earlier in the same frame) does nothing.
+/// The action key (`act`) or close key of the toast shown on card `card`:
+/// it sends that toast's action's message, if any, then removes it. A card
+/// whose toast is already gone (removed earlier in the same frame, or
+/// replaced by one with another action) does nothing.
 struct ToastClick<S, M, A, Mo> {
     toasts: Lens<S, Local<Toasts<M>>>,
     on_action: Action<A, Mo, M>,
-    id: ToastId,
+    card: u32,
     act: bool,
 }
 
@@ -941,7 +970,7 @@ impl<S, M, A, Mo: PartialEq> PartialEq for ToastClick<S, M, A, Mo> {
     fn eq(&self, other: &Self) -> bool {
         self.toasts == other.toasts
             && self.on_action == other.on_action
-            && self.id == other.id
+            && self.card == other.card
             && self.act == other.act
     }
 }
@@ -954,15 +983,15 @@ where
     Mo: Copy + PartialEq + Send + 'static,
 {
     fn click(&self, lease: &mut Lease<'_>) {
-        let (toasts, id) = (self.toasts, self.id);
+        let toasts = self.toasts;
         let found = {
             let lease: &Lease<'_> = lease;
             lease
                 .state(toasts.state())
-                .and_then(|state| toasts.get(state).get(lease).get(id))
-                .map(|toast| toast.action.as_ref().map(|(_, message)| *message))
+                .and_then(|state| toasts.get(state).get(lease).on_card(self.card))
+                .map(|e| (e.id, e.toast.action.as_ref().map(|(_, message)| *message)))
         };
-        let Some(message) = found else {
+        let Some((id, message)) = found else {
             return;
         };
         if self.act

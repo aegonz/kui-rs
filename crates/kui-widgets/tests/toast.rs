@@ -477,8 +477,9 @@ impl Window {
         self.run(ms);
     }
 
-    /// The primary button comes up where the pointer is, at `ms`.
-    fn release(&mut self, ms: u64) {
+    /// The primary button comes up where the pointer is, at `ms`, in the
+    /// next dispatch.
+    fn queue_release(&mut self, ms: u64) {
         let stamp = Stamp::at(self.at(ms));
         self.pending.push(Input::Up {
             button: Pointer::Primary,
@@ -486,6 +487,11 @@ impl Window {
             modifiers: Modifiers::NONE,
             stamp,
         });
+    }
+
+    /// The primary button comes up where the pointer is, at `ms`.
+    fn release(&mut self, ms: u64) {
+        self.queue_release(ms);
         self.run(ms);
     }
 
@@ -824,19 +830,21 @@ fn the_action_fires_once_and_removes_its_own_toast() {
 /// A keyed toast replaced between the press and the release of its action
 /// key ("2 of 3 copied" with a Cancel, updated in every frame) keeps its
 /// card and keys: the release acts on the toast shown then, once, and
-/// closes it. The card is the same node through the replacement.
+/// closes it. The card is the same node through the replacement. The two
+/// labels are made apart: they read the same, which is what counts.
 #[test]
 fn a_keyed_toast_replaced_mid_press_keeps_its_action_key() {
     let mut w = Window::new();
+    let cancel = || owned("Cancel".to_owned());
     let first = w.push(
-        Toast::new("1 of 3 copied").key(7).action("Cancel", Msg(1)),
+        Toast::new("1 of 3 copied").key(7).action(cancel(), Msg(1)),
         0,
     );
     assert_eq!(w.shown(), [(0, first)]);
     let (card, key) = (w.card(0), w.in_card(0, BUTTON));
     w.press(w.middle(key), 100);
     let second = w.push(
-        Toast::new("2 of 3 copied").key(7).action("Cancel", Msg(2)),
+        Toast::new("2 of 3 copied").key(7).action(cancel(), Msg(2)),
         120,
     );
     assert_eq!(w.shown(), [(0, second)], "replaced in its place");
@@ -882,10 +890,55 @@ fn a_press_on_a_toast_that_goes_fires_nothing_on_the_next_one() {
     });
     let (place, next) = w.shown()[0];
     assert!(place == 0 && next != a, "the waiting one took its place");
-    assert_ne!(w.card(0), card, "a card of its own");
+    let own = w.card(0) != card;
     w.release(140);
     assert!(w.heard().is_empty(), "nothing fires");
     assert_eq!(w.shown()[0], (0, next), "it stays");
+    assert!(own, "a card of its own");
+}
+
+/// A keyed toast replaced mid-press by one whose action says something
+/// else ("299 of 300 copied" with a Cancel, then "300 copied" with an
+/// Undo) comes with keys of its own: the release fires neither action.
+#[test]
+fn a_keyed_toast_replaced_mid_press_by_another_action_fires_nothing() {
+    let mut w = Window::new();
+    w.push(
+        Toast::new("299 of 300 copied")
+            .key(7)
+            .action("Cancel", Msg(1)),
+        0,
+    );
+    let card = w.card(0);
+    w.press(w.middle(w.in_card(0, BUTTON)), 100);
+    let done = w.push(Toast::new("300 copied").key(7).action("Undo", Msg(2)), 120);
+    assert_eq!(w.shown(), [(0, done)], "replaced in its place");
+    let own = w.card(0) != card;
+    w.release(140);
+    assert!(w.heard().is_empty(), "neither action fires");
+    assert_eq!(w.shown(), [(0, done)], "and it stays");
+    assert!(own, "a card of its own");
+}
+
+/// A release in the dispatch that follows a keyed replacement, before the
+/// frame that shows it (a handler earlier in that dispatch replaced it),
+/// acts on the replacement: a key names its card, which the replacement
+/// kept, not the toast it was built for.
+#[test]
+fn a_release_before_the_frame_that_shows_a_replacement_acts_on_it() {
+    let mut w = Window::new();
+    w.push(
+        Toast::new("1 of 3 copied").key(7).action("Cancel", Msg(1)),
+        0,
+    );
+    w.press(w.middle(w.in_card(0, BUTTON)), 100);
+    w.queue_release(120);
+    w.push(
+        Toast::new("2 of 3 copied").key(7).action("Cancel", Msg(2)),
+        120,
+    );
+    assert_eq!(w.heard(), [2], "the replacement's action, once");
+    assert!(w.shown().is_empty(), "and it closes");
 }
 
 /// E6-7: the stack's panel takes no press: a press between two toasts, or
@@ -956,6 +1009,12 @@ fn a_top_corner_stacks_its_places_downwards() {
 /// stops past 8: the debug run catches an ask per push. A release build
 /// (the floor runs this suite in both) has no such stop and checks the rest.
 fn burst(w: &mut Window, from: u64) -> (ToastId, u64) {
+    // Its card and close key, while a card shows (under a sheet none does).
+    let keys = |w: &Window| {
+        let shows = !w.cards().is_empty();
+        shows.then(|| (w.card(0), w.in_card(0, GLYPH_KEY)))
+    };
+    let mut first = None;
     let mut last = None;
     for frame in 0..300_u64 {
         let text = owned(format!("{frame} of 300 copied"));
@@ -967,7 +1026,11 @@ fn burst(w: &mut Window, from: u64) -> (ToastId, u64) {
             "push {frame} ran {frames} frames"
         );
         assert_eq!(w.shown().len(), 1, "one toast, replaced in its place");
+        if frame == 0 {
+            first = Some(keys(w));
+        }
     }
+    assert_eq!(Some(keys(w)), first, "one card and close key throughout");
     (last.expect("pushed"), from + 299 * 20)
 }
 
