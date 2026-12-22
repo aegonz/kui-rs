@@ -29,7 +29,8 @@ use kui::testing::{Env, Harness, Modifiers, NamedKey, Tapped, fonts_for};
 use kui::theme::{ChromeBlock, Look, Scheme, Srgb, Themes};
 use kui::types::srgb8_to_linear;
 use kui::widgets::AppRoot;
-use kui_reference::{LIST_COUNT, Reference, THEME, WINDOW_SIZE, app};
+use kui_reference::basics::{LIST_COUNT, Reference};
+use kui_reference::{THEME, WINDOW_SIZE, app};
 
 /// Serialize tests that start the shared GPU device's single glyph raster
 /// worker (`Harness::start_glyphs`).

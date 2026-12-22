@@ -17,7 +17,8 @@ use kui::prelude::*;
 use kui::testing::{Env, Harness, Tapped, fonts_for, tap};
 use kui::theme::Themes;
 use kui::widgets::AppRoot;
-use kui_reference::{Keep, Reference, app, format_count};
+use kui_reference::app;
+use kui_reference::basics::{Keep, Reference, format_count};
 
 /// Plain snapshot of `RA0`'s model and scroll state, used to seed a fresh
 /// window for incremental-equals-fresh comparisons.

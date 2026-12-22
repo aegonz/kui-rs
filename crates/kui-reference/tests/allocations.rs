@@ -17,7 +17,8 @@ use kui::testing::{
     counting_allocator, fonts_for,
 };
 use kui::widgets::AppRoot;
-use kui_reference::{Reference, app, format_count};
+use kui_reference::app;
+use kui_reference::basics::{Reference, format_count};
 
 #[global_allocator]
 static ALLOC: Counting = counting_allocator();

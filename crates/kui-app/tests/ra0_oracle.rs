@@ -3,7 +3,7 @@
 //! - Verifies `RA0`'s 1,000 keyed `ListRow` labels cut pixel-exactly at the
 //!   `Scroll` viewport's top and bottom edges against `kui_oracle` under
 //!   `OracleTolerance::EXACT` (`0/0/0`) at both `1x` and `2x`.
-//! - Verifies a 1:1 layout-and-widget mirror of `kui_reference::Reference`
+//! - Verifies a 1:1 layout-and-widget mirror of `kui_reference::basics::Reference`
 //!   on `kui::App`'s root (`AppRoot`'s deck, `Surface::raised`, `Divider`,
 //!   `CounterPanel`, `FormPanel` with `GridLayout` + `TextField` + `Spacer`,
 //!   and `ListPanel` with `Scroll::new(st).chassis(Elevation::Sunken)` + `1,000`
@@ -12,7 +12,7 @@
 //!   outside the scroll viewport.
 //!   (`dependency_gate` isolates `kui-reference` from `kui-oracle` and Cargo
 //!   forbids a cyclic `kui-app -> kui-reference` dev-dependency, so `FullRa0Scene`
-//!   mirrors `kui_reference::Reference`'s exact structure, dimensions, gaps,
+//!   mirrors `kui_reference::basics::Reference`'s exact structure, dimensions, gaps,
 //!   padding, styles, and `kui_theme_rubber::DARK_TITANIUM.layer_background()` clear 1:1
 //!   and asserts structural parity.)
 
@@ -126,7 +126,7 @@ impl Component for SharpListScreen {
     }
 }
 
-/// 1:1 structural and styling mirror of `kui_reference::Reference`.
+/// 1:1 structural and styling mirror of `kui_reference::basics::Reference`.
 #[derive(PartialEq)]
 struct FullRa0Scene {
     form: StateId<FormModel>,

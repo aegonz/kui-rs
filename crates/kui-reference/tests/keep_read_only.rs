@@ -14,7 +14,8 @@ use common::open;
 use kui::app::LastLaunch;
 use kui::persist::{Flushed, flush_all};
 use kui::testing::{Env, Harness, fonts_for};
-use kui_reference::{Kept, Reference, app, format_count};
+use kui_reference::app;
+use kui_reference::basics::{Kept, Reference, format_count};
 
 /// A scratch data folder, removed on drop.
 struct Folder(PathBuf);
