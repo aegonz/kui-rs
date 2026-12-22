@@ -57,7 +57,7 @@ pub(crate) struct Ranges {
     /// single-date template (`tpl.yMMMd`, `tpl.yMd`, `tpl.MMMd`) used when
     /// `a == b`. Non-zero iff the skeleton recovered and its template
     /// compiled; a recovered skeleton without one keeps its arms, and a
-    /// same-day range in it writes [`date`]'s own form for the form.
+    /// same-day range in it writes [`date`]'s own text for the form.
     single: [(u16, u8); SKELETONS],
 }
 
@@ -183,11 +183,13 @@ pub(super) fn derive<'r>(
         };
         // A template that is missing or does not compile leaves the arms in
         // use: they are verified, and a same-day range is one date, which
-        // `date` writes in the form. That is no range fallback: `tpl.MMMd`
-        // is the month-and-day form's own pattern, whose fallback the
-        // locale reports as that form's.
-        if let Some(span) = compile_single_template(raw, skeleton, names, widest, date_ops, push) {
-            single[slot] = span;
+        // `date` writes in the form. Its text can differ from the OS's (a
+        // two-digit year for `tpl.yMd`'s four), so it is reported; but
+        // `tpl.MMMd` is the month-and-day form's own pattern, whose
+        // fallback the locale reports as that form's.
+        match compile_single_template(raw, skeleton, names, widest, date_ops, push) {
+            Some(span) => single[slot] = span,
+            None => any_failed |= skeleton != "MMMd",
         }
         for (k, arm) in placed_arms.into_iter().enumerate() {
             arms[slot][k] = (starts[k], arm.len() as u8);
@@ -309,8 +311,9 @@ fn compile_single_template(
     let single_start = u16::try_from(date_ops.len()).ok()?;
     let (compiled_single, _) = pattern::compile(tpl_pat, names, push).ok()?;
     let single_ops = compiled_single.ops();
+    let len = u8::try_from(single_ops.len()).ok()?;
     date_ops.extend_from_slice(single_ops);
-    Some((single_start, u8::try_from(single_ops.len()).ok()?))
+    Some((single_start, len))
 }
 
 /// Recovers all three arms of `skeleton` jointly using one consistent month
@@ -915,10 +918,12 @@ fn range_form(a: CivilDate, b: CivilDate, form: DateForm) -> DateForm {
     }
 }
 
-/// `{start} – {end}` fallback, dropping the start year when `elide_start_year`
-/// is true; promotes `MonthDay` to `Medium` across years, writes ends that
-/// read the same in the form once (a month and its year, a year), and chains
-/// to `Medium` then ISO 8601 on 128-byte overflow so nothing is ever cut.
+/// `{start} – {end}` fallback for two different days, dropping the start year
+/// when `elide_start_year` is true; promotes `MonthDay` to `Medium` across
+/// years, and writes a range inside the one month or year its form shows
+/// once. Chains to `Medium` then ISO 8601 when the text would not fit (so
+/// nothing is ever cut) or its two ends would read the same: days a century
+/// apart in a form of two-digit years, or an era apart in one with no era.
 fn fallback(
     a: CivilDate,
     b: CivilDate,
@@ -932,28 +937,24 @@ fn fallback(
     } else {
         form
     };
-    let full_start = date(midnight(a), effective, loc);
-    let end = date(midnight(b), effective, loc);
-    // Both ends read the same: the range lies inside what the form shows.
-    if full_start.as_str() == end.as_str() {
-        return end;
+    // Compared as text, not by month and year: where the locale's pattern
+    // fell back, these forms write whole dates, and both ends count.
+    if same_year && matches!(effective, DateForm::Year | DateForm::YearMonth) {
+        let start = date(midnight(a), effective, loc);
+        if start.as_str() == date(midnight(b), effective, loc).as_str() {
+            return start;
+        }
     }
-    let start = if same_year && elide_start_year {
-        start_without_year(a, effective, loc)
-    } else {
-        full_start
-    };
-    if let Some(out) = join_texts(&start, &end) {
-        return out;
-    }
-    if effective != DateForm::Medium {
-        let med_start = if same_year && elide_start_year {
-            start_without_year(a, DateForm::Medium, loc)
+    for form in [effective, DateForm::Medium] {
+        let start = if same_year && elide_start_year {
+            start_without_year(a, form, loc)
         } else {
-            date(midnight(a), DateForm::Medium, loc)
+            date(midnight(a), form, loc)
         };
-        let med_end = date(midnight(b), DateForm::Medium, loc);
-        if let Some(out) = join_texts(&med_start, &med_end) {
+        let end = date(midnight(b), form, loc);
+        if start.as_str() != end.as_str()
+            && let Some(out) = join_texts(&start, &end)
+        {
             return out;
         }
     }
@@ -969,15 +970,19 @@ fn fallback(
 /// [`DateForm::MonthDay`] (`MMMd`), uses the locale's recovered OS interval
 /// pattern (same month, same year, or across years) when recovery verified
 /// byte for byte; when `a == b`, formats `a` with that skeleton's single-date
-/// template so a one-day range matches the surrounding intervals.
+/// template so a one-day range matches the surrounding intervals (as [`date`]
+/// writes it when the locale has no such template).
 ///
 /// For all other forms, and whenever a skeleton fell back
 /// ([`Fallbacks::RANGES`]) or `loc` carries no range samples (such as
 /// [`Locale::ascii`]), writes `{start} – {end}` with the year left off the
 /// start when both share it (promoting [`DateForm::MonthDay`] to
 /// [`DateForm::Medium`] across years so the year is never elided across
-/// years), and once when both ends read the same in the form (`Mar 2026`
-/// for [`DateForm::YearMonth`] within March, `2026` for [`DateForm::Year`]).
+/// years). A range inside the one month or year its form shows is written
+/// once (`Mar 2026` for [`DateForm::YearMonth`] within March, `2026` for
+/// [`DateForm::Year`]), and two days the form would write alike (a century
+/// apart, with two-digit years) take [`DateForm::Medium`]'s text, then ISO
+/// 8601's.
 ///
 /// A range is of days: [`DateForm::Time`], [`DateForm::TimeSeconds`] and
 /// [`DateForm::DateTime`] write the dates as [`DateForm::Medium`] does. A

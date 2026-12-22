@@ -915,51 +915,106 @@ fn range_fallbacks() {
 
 /// A recovered skeleton whose single-date template is missing or does not
 /// compile keeps its arms: a range across days still writes the OS's
-/// interval pattern, and a same-day range writes `date`'s own form. No
-/// range fallback is reported: the arms are verified, and `tpl.yMMMd`
-/// feeds no date form (a refused `tpl.MMMd` is the month-and-day form's
-/// own fallback, as `pattern_fallbacks` pins).
+/// interval pattern, and a same-day range writes `date`'s own form, which
+/// can differ from the OS's text (en_US's `tpl.yMd` writes the whole year,
+/// its short date two digits), so `Fallbacks::RANGES` reports it. A refused
+/// `tpl.MMMd` is the month-and-day form's own fallback and is reported as
+/// that alone.
 #[test]
 fn a_range_skeleton_keeps_its_arms_when_its_template_fails() {
     let en = locale("en_US");
     let (a, b, c) = (day(2026, 3, 2), day(2026, 3, 9), day(2026, 4, 9));
     let midnight = |d: CivilDate| CivilDateTime::new(d, 0, 0, 0, 0).unwrap();
-    for template in [None, Some(""), Some("QQQQ d")] {
-        let mut raw = fixture("en_US").raw;
-        raw.patterns.retain(|(key, _)| key != "tpl.yMMMd");
-        if let Some(template) = template {
-            raw.patterns
-                .push(("tpl.yMMMd".to_owned(), template.to_owned()));
-        }
-        let (loc, taken) = Locale::from_raw(&raw);
-        assert_eq!(taken, Fallbacks::NONE, "{template:?}");
-        for (x, y) in [(a, b), (a, c), (a, day(2027, 1, 15))] {
-            assert_eq!(
-                date_range(x, y, DateForm::Medium, &loc).as_str(),
-                date_range(x, y, DateForm::Medium, &en).as_str(),
-                "{template:?}: {x:?}..{y:?} keeps the OS's arm"
-            );
-        }
-        assert_eq!(
-            date_range(a, a, DateForm::Medium, &loc).as_str(),
-            date(midnight(a), DateForm::Medium, &loc).as_str(),
-            "{template:?}: a same-day range"
-        );
-        // The other skeletons are untouched.
-        for form in [DateForm::Numeric, DateForm::MonthDay] {
-            for (x, y) in [(a, a), (a, b), (a, c)] {
+    let skeletons = [
+        ("tpl.yMMMd", DateForm::Medium, Fallbacks::RANGES),
+        ("tpl.yMd", DateForm::Numeric, Fallbacks::RANGES),
+        (
+            "tpl.MMMd",
+            DateForm::MonthDay,
+            Fallbacks::date(DateForm::MonthDay),
+        ),
+    ];
+    for (key, own, reported) in skeletons {
+        // Missing, empty, refused whole, and holding a field KUI does not
+        // write: the month-and-day form keeps the rest of that last one and
+        // reports the field.
+        for template in [None, Some(""), Some("QQQQ"), Some("QQQQ d")] {
+            let reported = if own == DateForm::MonthDay && template == Some("QQQQ d") {
+                Fallbacks::FIELD
+            } else {
+                reported
+            };
+            let mut raw = fixture("en_US").raw;
+            raw.patterns.retain(|(k, _)| k != key);
+            if let Some(template) = template {
+                raw.patterns.push((key.to_owned(), template.to_owned()));
+            }
+            let (loc, taken) = Locale::from_raw(&raw);
+            assert_eq!(taken, reported, "{key} {template:?}");
+            for (x, y) in [(a, b), (a, c)] {
                 assert_eq!(
-                    date_range(x, y, form, &loc).as_str(),
-                    date_range(x, y, form, &en).as_str(),
-                    "{template:?} {form:?}"
+                    date_range(x, y, own, &loc).as_str(),
+                    date_range(x, y, own, &en).as_str(),
+                    "{key} {template:?}: {x:?}..{y:?} keeps the OS's arm"
                 );
+            }
+            assert_eq!(
+                date_range(a, a, own, &loc).as_str(),
+                date(midnight(a), own, &loc).as_str(),
+                "{key} {template:?}: a same-day range"
+            );
+            // The other skeletons are untouched.
+            for form in [DateForm::Medium, DateForm::Numeric, DateForm::MonthDay] {
+                for (x, y) in [(a, a), (a, b), (a, c)] {
+                    if form != own {
+                        assert_eq!(
+                            date_range(x, y, form, &loc).as_str(),
+                            date_range(x, y, form, &en).as_str(),
+                            "{key} {template:?} {form:?}"
+                        );
+                    }
+                }
             }
         }
     }
+    // What the report is for: the one-day text is not the OS's.
+    let mut raw = fixture("en_US").raw;
+    raw.patterns.retain(|(key, _)| key != "tpl.yMd");
+    let loc = Locale::from_raw(&raw).0;
+    let one_day = |loc: &Locale| date_range(a, a, DateForm::Numeric, loc).as_str().to_owned();
+    assert_eq!([one_day(&en), one_day(&loc)], ["3/2/2026", "3/2/26"]);
 }
 
-/// The forms no skeleton covers: ends that read the same in the form are
-/// written once (a month and its year, a year), whichever comes first; a
+/// Two different days whose texts read the same in a form that shows days
+/// are never written as one, nor as the same text twice: a century apart in
+/// two-digit years takes the medium date's text, and an era apart in a
+/// locale that writes none takes ISO 8601's.
+#[test]
+fn a_range_whose_days_read_alike_takes_a_form_that_tells_them_apart() {
+    let en = locale("en_US");
+    let (now, then) = (day(2026, 3, 2), day(1926, 3, 2));
+    let midnight = |d: CivilDate| CivilDateTime::new(d, 0, 0, 0, 0).unwrap();
+    let text = |d: CivilDate, form, loc: &Locale| date(midnight(d), form, loc).as_str().to_owned();
+    let numeric = DateForm::Numeric;
+    assert_eq!(text(now, numeric, &en), text(then, numeric, &en), "alike");
+    assert_eq!(
+        date_range(now, then, numeric, &en).as_str(),
+        "Mar 2, 2026 \u{2013} Mar 2, 1926"
+    );
+    let ascii = Locale::ascii();
+    let (bc, ad) = (day(-43, 3, 15), day(44, 3, 15));
+    for form in [DateForm::Medium, DateForm::Year] {
+        assert_eq!(text(bc, form, &ascii), text(ad, form, &ascii), "alike");
+        assert_eq!(
+            date_range(bc, ad, form, &ascii).as_str(),
+            "-0043-03-15 \u{2013} 0044-03-15",
+            "{form:?}"
+        );
+    }
+}
+
+/// The forms no skeleton covers: a range inside the one month or year its
+/// form shows is written once, whichever end comes first; a
 /// weekday form writes two weekdays within a week, and Full's dates over a
 /// week or more, which its weekdays alone cannot tell apart; and a range
 /// is of days, so the time forms and `DateForm::DateTime` write their
@@ -968,7 +1023,7 @@ fn a_range_skeleton_keeps_its_arms_when_its_template_fails() {
 fn range_forms_without_a_skeleton() {
     let midnight = |d: CivilDate| CivilDateTime::new(d, 0, 0, 0, 0).unwrap();
     let en = locale("en_US");
-    let (mar2, mar6, mar8, mar9, apr9) = (
+    let (mar2, mar6, mar8, mar9, apr9_2027) = (
         day(2026, 3, 2),
         day(2026, 3, 6),
         day(2026, 3, 8),
@@ -983,7 +1038,7 @@ fn range_forms_without_a_skeleton() {
         "Mar \u{2013} Apr 2026"
     );
     assert_eq!(
-        date_range(mar2, apr9, ym, &en).as_str(),
+        date_range(mar2, apr9_2027, ym, &en).as_str(),
         "Mar 2026 \u{2013} Apr 2027"
     );
     assert_eq!(
@@ -1004,7 +1059,7 @@ fn range_forms_without_a_skeleton() {
         "Mon"
     );
     for form in [DateForm::WeekdayShort, DateForm::WeekdayLong] {
-        for (x, y) in [(mar2, mar9), (mar9, mar2), (mar2, apr9)] {
+        for (x, y) in [(mar2, mar9), (mar9, mar2), (mar2, apr9_2027)] {
             assert_eq!(
                 date_range(x, y, form, &en).as_str(),
                 date_range(x, y, DateForm::Full, &en).as_str(),
@@ -1020,7 +1075,7 @@ fn range_forms_without_a_skeleton() {
     let (ascii, ja) = (Locale::ascii(), locale("ja_JP"));
     for loc in [&en, &ja, &ascii] {
         for form in [DateForm::Time, DateForm::TimeSeconds, DateForm::DateTime] {
-            for (x, y) in [(mar2, mar9), (mar2, mar2), (mar9, mar2), (mar2, apr9)] {
+            for (x, y) in [(mar2, mar9), (mar2, mar2), (mar9, mar2), (mar2, apr9_2027)] {
                 assert_eq!(
                     date_range(x, y, form, loc).as_str(),
                     date_range(x, y, DateForm::Medium, loc).as_str(),
@@ -1031,14 +1086,42 @@ fn range_forms_without_a_skeleton() {
         }
     }
     assert_eq!(
+        date_range(mar2, mar9, DateForm::Time, &en).as_str(),
+        "Mar 2\u{2009}\u{2013}\u{2009}9, 2026"
+    );
+    assert_eq!(
         date_range(mar2, mar2, DateForm::Time, &en).as_str(),
         date(midnight(mar2), DateForm::Medium, &en).as_str()
     );
-    // Every form, every fixture: the two ends never read the same.
+    // A month and year, or a year, whose pattern fell back writes the
+    // medium date, so a range inside one month still writes both its days.
+    for (form, key) in [(ym, "tpl.yMMM"), (DateForm::Year, "tpl.y")] {
+        let refused = with_pattern(fixture("en_US").raw, key, "QQQQ");
+        let (loc, taken) = Locale::from_raw(&refused);
+        assert_eq!(taken, Fallbacks::date(form));
+        assert_eq!(
+            date_range(mar2, mar9, form, &loc).as_str(),
+            "Mar 2 \u{2013} Mar 9, 2026",
+            "{form:?}"
+        );
+    }
+    // Every fixture: a range inside one month or one year is that month or
+    // year, as `date` writes it, and no form's two ends read the same.
     for id in FIXTURE_IDS {
         let loc = locale(id);
+        for (form, x, y) in [
+            (ym, mar2, mar9),
+            (ym, mar9, mar2),
+            (DateForm::Year, mar2, day(2026, 4, 9)),
+        ] {
+            assert_eq!(
+                date_range(x, y, form, &loc).as_str(),
+                date(midnight(x), form, &loc).as_str(),
+                "{id} {form:?} {x:?}..{y:?}"
+            );
+        }
         for form in DateForm::ALL {
-            for (x, y) in [(mar2, mar9), (mar2, day(2026, 3, 3)), (mar2, apr9)] {
+            for (x, y) in [(mar2, mar9), (mar2, day(2026, 3, 3)), (mar2, apr9_2027)] {
                 let text = date_range(x, y, form, &loc);
                 if let Some((start, end)) = text.as_str().split_once(" \u{2013} ") {
                     assert_ne!(start, end, "{id} {form:?} {x:?}..{y:?}: {text:?}");

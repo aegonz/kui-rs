@@ -199,7 +199,9 @@ impl Fallbacks {
     pub const DATES: Self = Self(0xfff << 8);
     /// Date ranges: one or more interval skeletons (`yMMMd`, `yMd`, `MMMd`)
     /// could not be recovered or failed round-trip verification (or was
-    /// forced); affected forms use `{start} – {end}`.
+    /// forced), and affected forms use `{start} – {end}`; or a recovered
+    /// `yMMMd` or `yMd` has no one-day pattern (`tpl.yMMMd`, `tpl.yMd`),
+    /// and a range of one day is written as [`date`](crate::date()) does.
     pub const RANGES: Self = Self(1 << 20);
 
     const NAMES: [(Self, &'static str); 21] = [
