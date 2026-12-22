@@ -11,7 +11,7 @@
 use core::fmt;
 use core::ops::BitOr;
 
-use crate::NamedKey;
+use crate::{NamedKey, own_words};
 
 /// One of an app's own commands, as its items name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1030,8 +1030,10 @@ const fn menu_rule(bar: &[Menu], m: usize) -> Option<MenuRule> {
                 return Some(MenuRule::Untitled);
             }
             let title = trimmed(title);
-            let edit = title.eq_ignore_ascii_case(b"Edit") && holds(bar, &Menu::Edit);
-            let window = title.eq_ignore_ascii_case(b"Window") && holds(bar, &Menu::Window);
+            let edit = own_words::EDIT.source().as_bytes();
+            let edit = title.eq_ignore_ascii_case(edit) && holds(bar, &Menu::Edit);
+            let window = own_words::WINDOW.source().as_bytes();
+            let window = title.eq_ignore_ascii_case(window) && holds(bar, &Menu::Window);
             if edit || window {
                 Some(MenuRule::BuiltInTitle)
             } else {

@@ -348,7 +348,7 @@ fn key_char(key: ShortcutKey) -> Option<char> {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use kui_types::{CommandIndex, Item, Menu, Modifiers, Shortcut};
+    use kui_types::{CommandIndex, Item, Menu, Modifiers, Shortcut, own_words};
     use objc2_06::rc::Retained;
     use objc2_06::runtime::{AnyObject, Sel};
     use objc2_06::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -448,11 +448,11 @@ mod mac {
                         services = Some(built.services);
                         (name.as_str(), built.menu)
                     }
-                    Menu::Edit => ("Edit", edit_menu(mtm, &mut records)),
+                    Menu::Edit => (own_words::EDIT.source(), edit_menu(mtm, &mut records)),
                     Menu::Window => {
                         let submenu = window_menu(mtm);
                         app.setWindowsMenu(Some(&submenu));
-                        ("Window", submenu)
+                        (own_words::WINDOW.source(), submenu)
                     }
                     Menu::Own { title, items } => {
                         let own = (items, index, &mut records);
@@ -636,7 +636,7 @@ mod mac {
     ) -> AppMenu {
         let [hide, hide_others, quit_chord] = Menu::APP_CHORDS;
         let menu = titled(mtm, name);
-        let about = format!("About {name}");
+        let about = own_words::about(name);
         menu.addItem(&item(
             mtm,
             &about,
@@ -654,29 +654,29 @@ mod mac {
         // winit's menu would. A dropped bar's drop freed it.
         let services = app
             .servicesMenu()
-            .unwrap_or_else(|| titled(mtm, "Services"));
+            .unwrap_or_else(|| titled(mtm, own_words::SERVICES.source()));
         detach(app, &services);
-        let opener = item(mtm, "Services", None, None);
+        let opener = item(mtm, own_words::SERVICES.source(), None, None);
         opener.setSubmenu(Some(&services));
         menu.addItem(&opener);
         app.setServicesMenu(Some(&services));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        let hide_title = format!("Hide {name}");
+        let hide_title = own_words::hide(name);
         menu.addItem(&item(mtm, &hide_title, Some(sel!(hide:)), Some(hide)));
         menu.addItem(&item(
             mtm,
-            "Hide Others",
+            own_words::HIDE_OTHERS.source(),
             Some(sel!(hideOtherApplications:)),
             Some(hide_others),
         ));
         menu.addItem(&item(
             mtm,
-            "Show All",
+            own_words::SHOW_ALL.source(),
             Some(sel!(unhideAllApplications:)),
             None,
         ));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        let quit_title = format!("Quit {name}");
+        let quit_title = own_words::quit(name);
         let (target, action) = quit;
         let quit_item = item(mtm, &quit_title, Some(action), Some(quit_chord));
         // SAFETY: the target implements the action and is never released;
@@ -693,7 +693,7 @@ mod mac {
     /// The Edit menu; its Undo and Redo join the bar's `records`.
     fn edit_menu(mtm: MainThreadMarker, records: &mut Records) -> Retained<NSMenu> {
         let [undo, redo, cut, copy, paste, select_all] = Menu::EDIT_CHORDS;
-        let menu = titled(mtm, "Edit");
+        let menu = titled(mtm, own_words::EDIT.source());
         let undo = item(
             mtm,
             menu_titles::edit_title(true),
@@ -710,12 +710,27 @@ mod mac {
         menu.addItem(&redo);
         records.edit(undo, redo);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&item(mtm, "Cut", Some(sel!(cut:)), Some(cut)));
-        menu.addItem(&item(mtm, "Copy", Some(sel!(copy:)), Some(copy)));
-        menu.addItem(&item(mtm, "Paste", Some(sel!(paste:)), Some(paste)));
         menu.addItem(&item(
             mtm,
-            "Select All",
+            own_words::CUT.source(),
+            Some(sel!(cut:)),
+            Some(cut),
+        ));
+        menu.addItem(&item(
+            mtm,
+            own_words::COPY.source(),
+            Some(sel!(copy:)),
+            Some(copy),
+        ));
+        menu.addItem(&item(
+            mtm,
+            own_words::PASTE.source(),
+            Some(sel!(paste:)),
+            Some(paste),
+        ));
+        menu.addItem(&item(
+            mtm,
+            own_words::SELECT_ALL.source(),
             Some(sel!(selectAll:)),
             Some(select_all),
         ));
@@ -725,19 +740,29 @@ mod mac {
     /// The Window menu.
     fn window_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
         let [minimize, close] = Menu::WINDOW_CHORDS;
-        let menu = titled(mtm, "Window");
+        let menu = titled(mtm, own_words::WINDOW.source());
         menu.addItem(&item(
             mtm,
-            "Minimize",
+            own_words::MINIMIZE.source(),
             Some(sel!(performMiniaturize:)),
             Some(minimize),
         ));
-        menu.addItem(&item(mtm, "Zoom", Some(sel!(performZoom:)), None));
-        menu.addItem(&item(mtm, "Close", Some(sel!(performClose:)), Some(close)));
+        menu.addItem(&item(
+            mtm,
+            own_words::ZOOM.source(),
+            Some(sel!(performZoom:)),
+            None,
+        ));
+        menu.addItem(&item(
+            mtm,
+            own_words::CLOSE.source(),
+            Some(sel!(performClose:)),
+            Some(close),
+        ));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&item(
             mtm,
-            "Bring All to Front",
+            own_words::BRING_ALL_TO_FRONT.source(),
             Some(sel!(arrangeInFront:)),
             None,
         ));

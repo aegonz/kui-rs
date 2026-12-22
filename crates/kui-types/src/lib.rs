@@ -10,16 +10,18 @@
 //! vocabulary: an editing key's command and the UTF-16 ranges the host's
 //! text system counts in, the keys with a name ([`NamedKey`]), which key
 //! events and shortcuts share, and the menu bar's: the commands a menu
-//! sends and the bar an app declares ([`Menu`], [`check_bar`]), the
-//! catalogs that namespace node kinds ([`catalog`]), the remembered values
-//! a window keeps across runs ([`Remembered`]), icon sets, the fonts of
-//! icons named by index ([`icon`]), and the retained scroll layer's ring
-//! ([`SCROLL_LAYER_RING_PT`]). It also
-//! holds `wake_defer`, the UI thread's held task wakes (the host's loop and
-//! kui-tokio only; hidden from the docs). Layout policy is the core's
-//! (`kui-core`), not this crate's. It never depends on another KUI crate,
-//! winit or wgpu; kui-core's `tests/dependency_gate.rs` checks that and
-//! holds its direct dependencies to a reviewed list.
+//! sends and the bar an app declares ([`Menu`], [`check_bar`]), the fixed
+//! words such constants hold ([`Phrase`]) and KUI's own words
+//! (`own_words`, hidden from the docs), the catalogs that namespace node
+//! kinds ([`catalog`]), the remembered values a window keeps across runs
+//! ([`Remembered`]), icon sets, the fonts of icons named by index
+//! ([`icon`]), and the retained scroll layer's ring
+//! ([`SCROLL_LAYER_RING_PT`]). It also holds `wake_defer`, the UI thread's
+//! held task wakes (the host's loop and kui-tokio only; hidden from the
+//! docs). Layout policy is the core's (`kui-core`), not this crate's. It
+//! never depends on another KUI crate, winit or wgpu; kui-core's
+//! `tests/dependency_gate.rs` checks that and holds its direct
+//! dependencies to a reviewed list.
 
 pub mod catalog;
 mod color;
@@ -31,6 +33,9 @@ pub mod icon;
 mod ime;
 mod key;
 mod menu;
+#[doc(hidden)]
+pub mod own_words;
+mod phrase;
 mod remember;
 pub mod sound;
 mod srgb8;
@@ -51,6 +56,7 @@ pub use menu::{
     Modifiers, PASTE_CEILING, RESERVED_CHORDS, STANDARD_BAR, Shortcut, ShortcutKey, assert_bar,
     check_bar,
 };
+pub use phrase::{Phrase, plain};
 pub use remember::{RememberKey, Remembered, Slot};
 pub use sound::{Clip, Sound, SoundBank, Source};
 pub use srgb8::srgb8_to_linear;

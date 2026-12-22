@@ -48,7 +48,7 @@
 
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use kui_types::{CommandIndex, MenuText};
+use kui_types::{CommandIndex, MenuText, own_words};
 use parking_lot::Mutex;
 
 /// A window's run-time menu titles as its UI thread publishes them, in its
@@ -206,7 +206,11 @@ impl std::fmt::Debug for MenuTitles {
 /// Undo's or Redo's title as the bar declares it, and as it shows for an
 /// empty action name.
 pub(crate) const fn edit_title(undo: bool) -> &'static str {
-    if undo { "Undo" } else { "Redo" }
+    if undo {
+        own_words::UNDO.source()
+    } else {
+        own_words::REDO.source()
+    }
 }
 
 /// Undo's or Redo's title for the action `name`, as the menu shows it off
