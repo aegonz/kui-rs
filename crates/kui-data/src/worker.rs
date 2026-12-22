@@ -337,9 +337,9 @@ impl<S: RowSpec> Worker<S> {
     /// macOS) over the row table's worker end `rows` and writer end `tx`,
     /// for `spec`, pushing into `out`, which must be the worker's alone.
     ///
-    /// It starts in key order with no query and publishes nothing while the
-    /// table is empty: a UI that shows another worker's publication should
-    /// start again from a default one.
+    /// It starts in key order with no query and publishes nothing before the
+    /// first row: a UI that shows another worker's publication should start
+    /// again from a default one.
     ///
     /// # Panics
     ///

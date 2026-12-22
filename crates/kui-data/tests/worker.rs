@@ -417,9 +417,9 @@ fn a_box_from_another_worker() {
 
 /// A removed key is freed at the worker's first wake after the UI
 /// applied the publication that dropped it, with no extra publication, and
-/// `insert` reuses it only then; a key inserted and removed between takes
-/// is freed at once; and when the apply lands while the worker is busy, the
-/// key is freed before its next wait.
+/// `insert` reuses it only then; so is a key inserted and removed between
+/// takes, which no order held; and when the apply lands while the worker is
+/// busy, the key is freed before its next wait.
 #[test]
 fn frees_after_apply() {
     let rows = rows(8, 2);
@@ -454,7 +454,9 @@ fn frees_after_apply() {
     h.live.insert(gone, spare);
     h.run_until_parked();
     h.ui.apply();
-    // Inserted and removed between takes: freed at once, unpublished.
+    // Inserted and removed between takes: no order held it, and the UI is
+    // told of it all the same (an app may have selected it), so it is freed
+    // after that publication's apply too.
     let gone = h.key(5);
     h.remove(gone);
     h.run_until_parked();
@@ -464,8 +466,13 @@ fn frees_after_apply() {
     let brief = h.tx.insert(spare).expect("the freed key");
     h.tx.remove(brief).expect("live");
     h.run_until_parked();
-    assert_eq!(h.pump.pushes(), pushes, "nothing to publish");
-    assert_eq!(h.tx.insert(spare), Ok(brief), "freed without a publication");
+    assert_eq!(h.pump.pushes(), pushes + 1, "its release is published");
+    assert_eq!(h.tx.insert(spare), Err(RowError::Full), "not freed yet");
+    assert_eq!(h.ui.apply(), 1);
+    assert_eq!(h.ui.shown.released(), [brief]);
+    h.run_until_parked();
+    assert_eq!(h.pump.pushes(), pushes + 1, "told once");
+    assert_eq!(h.tx.insert(spare), Ok(brief), "freed after the apply");
     h.live.insert(brief, spare);
     h.run_until_parked();
     h.ui.apply();
@@ -481,6 +488,44 @@ fn frees_after_apply() {
     assert!(h.pump.settle(), "frees due before the wait");
     h.turns();
     assert_eq!(h.tx.insert(spare), Ok(gone));
+}
+
+/// Rows added and removed again and again while nothing is applied (a table
+/// whose window shows no frame) wait for the publication after the one in
+/// flight, one for them all: its apply gives every key back.
+///
+/// Breaks if a key removed before the worker saw it is never freed, or if
+/// each costs a publication.
+#[test]
+fn keys_the_worker_never_saw_are_freed_by_one_apply() {
+    let rows = rows(4, 3);
+    let (mut h, _) = Hand::new(64, &rows);
+    h.run_until_parked();
+    let mut brief = Vec::new();
+    for _ in 0..20 {
+        for &row in &rows[..3] {
+            let key = h.tx.insert(row).expect("room");
+            h.tx.remove(key).expect("live");
+            brief.push(key);
+        }
+        h.run_until_parked();
+    }
+    assert_eq!(
+        h.tx.insert(rows[0]),
+        Err(RowError::Full),
+        "control: every key is taken"
+    );
+    assert_eq!(h.ui.apply(), 1, "the one in flight");
+    h.run_until_parked();
+    assert_eq!(h.ui.apply(), 1);
+    assert_eq!(h.ui.shown.released().len(), 60, "one names them all");
+    h.run_until_parked();
+    let mut back: Vec<u32> = (0..60)
+        .map(|_| h.tx.insert(rows[0]).expect("a freed key"))
+        .collect();
+    back.sort_unstable();
+    brief.sort_unstable();
+    assert_eq!(back, brief, "every one is back");
 }
 
 /// Removes, a reorder and total changes made while a publication is

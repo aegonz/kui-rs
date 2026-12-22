@@ -186,8 +186,6 @@ pub struct Engine<S: RowSpec> {
     reordered: bool,
     /// Keys whose `PASS` changed (each once, by `FLIP`).
     flipped: Vec<u32>,
-    /// Keys removed before the engine ever saw them live: freed at once.
-    unseen: Vec<u32>,
     /// The last accepted publication.
     sent_version: OrderVersion,
     sent_totals: [i128; MAX_TOTALS],
@@ -242,7 +240,6 @@ impl<S: RowSpec> Engine<S> {
             // the first order has nothing to do with it.
             reordered: true,
             flipped: Vec::new(),
-            unseen: Vec::new(),
             // The UI's default box holds the empty order already.
             sent_version: version,
             sent_totals: [0; MAX_TOTALS],
@@ -262,17 +259,10 @@ impl<S: RowSpec> Engine<S> {
         &self.spec
     }
 
-    /// Mirror every key written since the last take ([`RowWorker::take`]),
-    /// and free at once each key removed before the engine ever saw it
-    /// live (no publication could hold it). Returns how many keys.
+    /// Mirror every key written since the last take ([`RowWorker::take`]).
+    /// Returns how many keys.
     pub fn take(&mut self, rows: &mut RowWorker<S::Row>) -> usize {
-        let taken = rows.take(|key, row| self.ingest(key, row));
-        if !self.unseen.is_empty() {
-            // Each was taken as removed just now: none is skipped.
-            let _ = rows.free(&self.unseen);
-            self.unseen.clear();
-        }
-        taken
+        rows.take(|key, row| self.ingest(key, row))
     }
 
     /// Sort by `sort` from now on: a full sort at the next run, unless it
@@ -449,10 +439,11 @@ impl<S: RowSpec> Engine<S> {
                 }
                 self.flags[at] = 0;
                 self.removed += 1;
-                self.released.push(key);
-            } else {
-                self.unseen.push(key);
             }
+            // One the engine never saw live too, though no publication held
+            // it: the app may have selected the row it had just added, and
+            // the UI drops a key from its selection only when it is told.
+            self.released.push(key);
             return;
         };
         let p = self.spec.project(row);

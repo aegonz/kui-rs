@@ -1432,6 +1432,33 @@ fn hidden_selected_rows() {
     assert_eq!(fed.selected_all().len(), n as usize);
 }
 
+/// A row added, selected and removed before the data worker's next pass
+/// leaves nothing selected, so a Delete after another row took its key
+/// removes nothing.
+///
+/// Breaks if the key is given out again with no word to the window.
+#[test]
+fn a_row_gone_before_the_worker_saw_it_leaves_nothing_selected() {
+    let mut fed = Fed::new(100);
+    let brief = fed.tx.insert(row_of_key(200)).unwrap();
+    fed.select(Some(brief));
+    fed.frame();
+    assert_eq!(fed.selected_all(), [brief], "control: selected");
+    fed.tx.remove(brief).unwrap();
+    fed.publish();
+    fed.turn();
+    let other = fed.tx.insert(row_of_key(201)).unwrap();
+    assert_eq!(other, brief, "control: another row takes the key");
+    fed.publish();
+    assert!(fed.selected_all().is_empty(), "nothing is selected");
+    let cursor = fed.with(|lease, s| s.table.cursor(lease).key);
+    assert_eq!(cursor, None, "nor is it the cursor's row");
+    // What the app's Delete does.
+    let doomed = fed.selected_all();
+    let _ = fed.tx.remove_all(&doomed);
+    assert_eq!(fed.tx.get(other), Some(row_of_key(201)), "still there");
+}
+
 /// A fed table drops a key the worker released from its set, the anchor
 /// too; the other keys stay selected.
 #[test]
