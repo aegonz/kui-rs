@@ -563,8 +563,9 @@ mod mac {
     }
 
     /// Disk images, each mounted by its own name in a folder of this test's
-    /// and not shown in the Finder. The drop takes every one of them out, a
-    /// failed check's too; only a killed process leaves them.
+    /// and not shown in the Finder. The drop takes them out, a failed
+    /// check's too. A killed process leaves them. A disk that cannot be taken
+    /// out stays, and the check then fails.
     struct Disks {
         folder: PathBuf,
         made: usize,

@@ -256,13 +256,17 @@ const HOST_FORBIDDEN: &[&str] = &[
 /// and `block2` for their completion blocks. A change here is a review of
 /// the host's OS surface: a new binding package (a Security, notifications
 /// or type-identifier crate) needs its own row, and the host-seam note
-/// prefers `#[link]` with raw declarations instead (decision 9).
+/// prefers `#[link]` with raw declarations instead (decision 9). `libc` is
+/// here for the list of mounted disks (`file_url.rs`): its record is 2 KiB of
+/// fields, and the call has another name on Intel, so a declaration by hand
+/// would be the greater risk. Cargo.lock had it already.
 const HOST_DIRECT: &[&str] = &[
     "arboard",
     "block2",
     "kui-frame",
     "kui-locale",
     "kui-types",
+    "libc",
     "objc2",
     "objc2-app-kit",
     "objc2-core-foundation",

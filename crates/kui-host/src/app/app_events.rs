@@ -107,8 +107,8 @@ pub const MAX_FILES: usize = 4096;
 
 /// The longest file URL an open event's item may hold, in bytes.
 ///
-/// It has room for the longest path macOS takes (`PATH_MAX`, 1,024 bytes) with
-/// every byte written as three characters. A longer one counts as refused, and
+/// It has room for the longest path KUI takes (1,024 bytes) with every byte
+/// written as three characters. A longer one counts as refused, and
 /// so does a bookmark over [`MAX_URL_BYTES`].
 pub const MAX_FILE_URL_BYTES: usize = 4 * 1024;
 
