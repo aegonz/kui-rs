@@ -1,7 +1,7 @@
 //! A window's run-time menu titles: written from a lease, a `Props` body
 //! and an ingest's apply, stamped per entry, and taken once per change.
 
-use kui_types::{CheckedBar, CommandId, CommandIndex, Item, Menu, MenuText, assert_bar};
+use kui_types::{CheckedBar, CommandId, CommandIndex, Item, Menu, MenuText, assert_bar, plain};
 
 use super::super::cx::Marks;
 use super::super::{Body, Config, FrameDelta, LaneBits, PROPS, Phases, PropsCx, Rd, lane};
@@ -18,11 +18,11 @@ const BOLD: CommandId = CommandId(3);
 const BAR: CheckedBar = assert_bar(&[
     Menu::app(&[]),
     Menu::new(
-        "View",
+        plain("View"),
         &[
-            Item::new("Show Totals", TOTALS).retitled(),
-            Item::new("Sync", SYNC).hint("S").retitled(),
-            Item::new("Bold", BOLD),
+            Item::new(plain("Show Totals"), TOTALS).retitled(),
+            Item::new(plain("Sync"), SYNC).hint("S").retitled(),
+            Item::new(plain("Bold"), BOLD),
         ],
     ),
     Menu::Edit,

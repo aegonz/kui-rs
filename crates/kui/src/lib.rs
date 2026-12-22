@@ -530,6 +530,15 @@ pub mod catalog {
 /// key route; [`Item::hint`](menu::Item::hint) shows a key the app handles
 /// itself beside the title, with no key equivalent.
 ///
+/// A menu's title and an item's are [`Phrase`](menu::Phrase)s:
+/// [`plain("Bold")`](menu::plain) for an app in one language. A bar holds at
+/// most 64 of the app's commands, over all its menus; separators and the
+/// built-in items do not count. Each of them can be greyed and checked while
+/// the app runs, with
+/// [`Lease::set_command_enabled`](kui_core::phase::Lease::set_command_enabled)
+/// and
+/// [`Lease::set_command_checked`](kui_core::phase::Lease::set_command_checked).
+///
 /// There is one [`NamedKey`](menu::NamedKey): a shortcut's and a key
 /// event's ([`body::NamedKey`]) are the same type. Its
 /// [`Modifiers`](menu::Modifiers) are a shortcut's, which a key event's
@@ -545,10 +554,10 @@ pub mod catalog {
 /// const BAR: CheckedBar = assert_bar(&[
 ///     Menu::app(&[]),
 ///     Menu::new(
-///         "Format",
+///         plain("Format"),
 ///         &[
-///             Item::new("Bold", BOLD).hint("B"),
-///             Item::new("Show Grid", GRID).key('g', Modifiers::PRIMARY),
+///             Item::new(plain("Bold"), BOLD).hint("B"),
+///             Item::new(plain("Show Grid"), GRID).key('g', Modifiers::PRIMARY),
 ///         ],
 ///     ),
 ///     Menu::Edit,
@@ -564,7 +573,8 @@ pub mod catalog {
 pub mod menu {
     pub use kui_types::{
         CheckedBar, Command, CommandId, CommandIndex, Item, Menu, MenuError, MenuRule, Modifiers,
-        NamedKey, RESERVED_CHORDS, STANDARD_BAR, Shortcut, ShortcutKey, assert_bar, check_bar,
+        NamedKey, Phrase, RESERVED_CHORDS, STANDARD_BAR, Shortcut, ShortcutKey, assert_bar,
+        check_bar, plain,
     };
 }
 

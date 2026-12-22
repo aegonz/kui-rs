@@ -162,7 +162,7 @@ mod mac {
     use kui_host::window::text_view::{TextHost, TextView, TextViewRef, menu_searches};
     use kui_types::{
         CheckedBar, Command, CommandId, ImeMode, ImeSnapshot, ImeSnapshotLocal, Item, Menu,
-        Modifiers, NamedKey, Rect, TextEntry, Utf16Range, assert_bar,
+        Modifiers, NamedKey, Rect, TextEntry, Utf16Range, assert_bar, plain,
     };
     use objc2_06::rc::{Retained, autoreleasepool};
     use objc2_06::runtime::{AnyObject, NSObject};
@@ -188,12 +188,12 @@ mod mac {
     /// An app's bar with Edit: in the app menu Arm, hinted; then Remove,
     /// whose chord a field types, and Keep, the control, before Edit.
     const BAR: CheckedBar = assert_bar(&[
-        Menu::app(&[Item::new("Arm", ARM).hint("A")]),
+        Menu::app(&[Item::new(plain("Arm"), ARM).hint("A")]),
         Menu::new(
-            "Back",
+            plain("Back"),
             &[
-                Item::new("Remove", REMOVE).named(NamedKey::Backspace, PRIMARY),
-                Item::new("Keep", KEEP).key('k', PRIMARY),
+                Item::new(plain("Remove"), REMOVE).named(NamedKey::Backspace, PRIMARY),
+                Item::new(plain("Keep"), KEEP).key('k', PRIMARY),
             ],
         ),
         Menu::Edit,
@@ -204,7 +204,10 @@ mod mac {
     /// Cmd-J, and no Keep.
     const BAR2: CheckedBar = assert_bar(&[
         Menu::app(&[]),
-        Menu::new("Get", &[Item::new("Fetch", FETCH).key('j', PRIMARY)]),
+        Menu::new(
+            plain("Get"),
+            &[Item::new(plain("Fetch"), FETCH).key('j', PRIMARY)],
+        ),
         Menu::Edit,
         Menu::Window,
     ]);

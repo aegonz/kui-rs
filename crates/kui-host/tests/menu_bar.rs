@@ -55,7 +55,7 @@ mod mac {
 
     use kui_host::app::menu::{ItemTag, MenuBar};
     use kui_host::app::quit::QuitRequests;
-    use kui_types::{CheckedBar, CommandId, Item, Menu, Modifiers, NamedKey, assert_bar};
+    use kui_types::{CheckedBar, CommandId, Item, Menu, Modifiers, NamedKey, assert_bar, plain};
     use objc2_06::rc::{Retained, autoreleasepool};
     use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
     use objc2_06::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -77,22 +77,22 @@ mod mac {
     /// An app's bar: an item in the app menu, a File menu before Edit, and
     /// a View menu between Edit and Window. The anchor: it keeps the rules.
     const BAR: CheckedBar = assert_bar(&[
-        Menu::app(&[Item::new("Settings…", SETTINGS).key(',', PRIMARY)]),
+        Menu::app(&[Item::new(plain("Settings…"), SETTINGS).key(',', PRIMARY)]),
         Menu::new(
-            "File",
+            plain("File"),
             &[
-                Item::new("Export", EXPORT).key('e', PRIMARY.with(Modifiers::SHIFT)),
+                Item::new(plain("Export"), EXPORT).key('e', PRIMARY.with(Modifiers::SHIFT)),
                 Item::SEPARATOR,
-                Item::new("Send", SEND).named(NamedKey::Enter, PRIMARY),
-                Item::new("Remove", REMOVE).named(NamedKey::Backspace, PRIMARY),
+                Item::new(plain("Send"), SEND).named(NamedKey::Enter, PRIMARY),
+                Item::new(plain("Remove"), REMOVE).named(NamedKey::Backspace, PRIMARY),
             ],
         ),
         Menu::Edit,
         Menu::new(
-            "View",
+            plain("View"),
             &[
-                Item::new("Show Grid", GRID).function(6, PRIMARY.with(Modifiers::ALT)),
-                Item::new("Bold", BOLD).hint("B"),
+                Item::new(plain("Show Grid"), GRID).function(6, PRIMARY.with(Modifiers::ALT)),
+                Item::new(plain("Bold"), BOLD).hint("B"),
             ],
         ),
         Menu::Window,

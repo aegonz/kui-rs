@@ -1,7 +1,7 @@
 //! The app's menu words in a window: written from a lease, from a `Props`
 //! body and from an ingest's apply, and taken once per change.
 
-use kui_types::{CheckedBar, CommandId, Item, Menu, assert_bar};
+use kui_types::{CheckedBar, CommandId, Item, Menu, assert_bar, plain};
 
 use super::*;
 use crate::inbox::{Inbox, Never};
@@ -14,13 +14,13 @@ const GRID: CommandId = CommandId(2);
 const LIVE: CommandId = CommandId(3);
 
 const BAR: CheckedBar = assert_bar(&[
-    Menu::app(&[Item::new("About Notes", CommandId(4))]),
+    Menu::app(&[Item::new(plain("About Notes"), CommandId(4))]),
     Menu::new(
-        "Format",
+        plain("Format"),
         &[
-            Item::new("Bold", BOLD),
-            Item::new("Show Grid", GRID),
-            Item::new("Live", LIVE),
+            Item::new(plain("Bold"), BOLD),
+            Item::new(plain("Show Grid"), GRID),
+            Item::new(plain("Live"), LIVE),
         ],
     ),
 ]);

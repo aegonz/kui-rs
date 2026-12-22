@@ -35,7 +35,7 @@ use kui_host::app::window_loop::UiCore;
 use kui_host::event::WindowEvent;
 use kui_host::window::WindowId;
 use kui_perf_schema::AllocTotals;
-use kui_types::{CheckedBar, CommandId, Item, Menu, assert_bar};
+use kui_types::{CheckedBar, CommandId, Item, Menu, assert_bar, plain};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -53,10 +53,10 @@ const SYNC: CommandId = CommandId(2);
 const BAR: CheckedBar = assert_bar(&[
     Menu::app(&[]),
     Menu::new(
-        "View",
+        plain("View"),
         &[
-            Item::new("Show Totals", TOTALS).retitled(),
-            Item::new("Sync", SYNC).retitled(),
+            Item::new(plain("Show Totals"), TOTALS).retitled(),
+            Item::new(plain("Sync"), SYNC).retitled(),
         ],
     ),
     Menu::Edit,

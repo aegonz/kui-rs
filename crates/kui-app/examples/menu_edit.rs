@@ -151,7 +151,7 @@ use kui_core::phase::{Body, Config, EventCx, Lease, Marks, TextInputCx};
 use kui_host::app::menu_fire::{self, Fire};
 use kui_types::{
     CheckedBar, Color, CommandId, ImeSnapshotLocal, Item, Menu, NamedKey, Point, Rect, Size,
-    Utf16Range, assert_bar,
+    Utf16Range, assert_bar, plain,
 };
 
 const REMOVE: CommandId = CommandId(1);
@@ -168,17 +168,17 @@ const PRIMARY: kui_types::Modifiers = kui_types::Modifiers::PRIMARY;
 const BAR: CheckedBar = assert_bar(&[
     Menu::app(&[]),
     Menu::new(
-        "Field",
+        plain("Field"),
         &[
-            Item::new("Remove", REMOVE).named(NamedKey::Backspace, PRIMARY),
-            Item::new("Keep", KEEP).key('k', PRIMARY),
+            Item::new(plain("Remove"), REMOVE).named(NamedKey::Backspace, PRIMARY),
+            Item::new(plain("Keep"), KEEP).key('k', PRIMARY),
             Item::SEPARATOR,
-            Item::new("Text", TEXT).key('t', PRIMARY),
-            Item::new("Password", PASSWORD).key('p', PRIMARY),
-            Item::new("Unanswered", UNANSWERED).key('u', PRIMARY),
+            Item::new(plain("Text"), TEXT).key('t', PRIMARY),
+            Item::new(plain("Password"), PASSWORD).key('p', PRIMARY),
+            Item::new(plain("Unanswered"), UNANSWERED).key('u', PRIMARY),
             Item::SEPARATOR,
-            Item::new("Live", LIVE).key('l', PRIMARY),
-            Item::new("Buy", BUY).hint("B"),
+            Item::new(plain("Live"), LIVE).key('l', PRIMARY),
+            Item::new(plain("Buy"), BUY).hint("B"),
         ],
     ),
     Menu::Edit,

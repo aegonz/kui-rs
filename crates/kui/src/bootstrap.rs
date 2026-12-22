@@ -570,7 +570,7 @@ mod tests {
     use kui_app::{GpuPrewarm, ProcessActivity, RendererCapacity, SessionOptions, WindowOptions};
     use kui_core::phase::Config;
     use kui_text::{FontLibraryBuilder, TextStyle};
-    use kui_types::{CheckedBar, CommandId, Item, Menu, Size, assert_bar};
+    use kui_types::{CheckedBar, CommandId, Item, Menu, Size, assert_bar, plain};
     use kui_widgets::{ChromeBlock, Theme, Token};
 
     use super::{App, Built, DEFAULT_CLEAR_SLOT, held};
@@ -651,7 +651,7 @@ mod tests {
     fn the_menu_bar_and_the_activity_reach_the_options() {
         const BAR: CheckedBar = assert_bar(&[
             Menu::app(&[]),
-            Menu::new("Format", &[Item::new("Bold", CommandId(1))]),
+            Menu::new(plain("Format"), &[Item::new(plain("Bold"), CommandId(1))]),
             Menu::Edit,
             Menu::Window,
         ]);

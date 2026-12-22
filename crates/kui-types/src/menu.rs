@@ -11,7 +11,7 @@
 use core::fmt;
 use core::ops::BitOr;
 
-use crate::{NamedKey, own_words};
+use crate::{NamedKey, Phrase, own_words, plain};
 
 /// One of an app's own commands, as its items name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -215,6 +215,8 @@ impl Shortcut {
 
 /// One item of a menu: a command with its title, or a separator.
 ///
+/// Its title is a [`Phrase`]: `Item::new(plain("New Expense"), NEW)`.
+///
 /// Every item starts enabled and without a check mark, and the app may
 /// change both at run time (`kui_core::phase::Lease::set_command_enabled`
 /// and `set_command_checked`). A bar holds at most [`CommandIndex::MAX`] of
@@ -229,7 +231,7 @@ impl Shortcut {
 /// must not run while the item is disabled checks its own state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Item {
-    title: &'static str,
+    title: Phrase,
     id: Option<CommandId>,
     shortcut: Option<Shortcut>,
     retitled: bool,
@@ -239,7 +241,7 @@ pub struct Item {
 impl Item {
     /// A line between items.
     pub const SEPARATOR: Self = Self {
-        title: "",
+        title: plain(""),
         id: None,
         shortcut: None,
         retitled: false,
@@ -247,7 +249,7 @@ impl Item {
     };
 
     /// An item titled `title` that sends [`Command::App`] with `id`.
-    pub const fn new(title: &'static str, id: CommandId) -> Self {
+    pub const fn new(title: Phrase, id: CommandId) -> Self {
         Self {
             title,
             id: Some(id),
@@ -314,7 +316,7 @@ impl Item {
     }
 
     /// Its title; empty for a separator.
-    pub const fn title(&self) -> &'static str {
+    pub const fn title(&self) -> Phrase {
         self.title
     }
 
@@ -467,7 +469,7 @@ pub enum Menu {
     /// One of the app's menus.
     Own {
         /// Its title in the bar.
-        title: &'static str,
+        title: Phrase,
         /// Its items, in order.
         items: &'static [Item],
     },
@@ -502,7 +504,7 @@ impl Menu {
     }
 
     /// One of the app's menus, titled `title`.
-    pub const fn new(title: &'static str, items: &'static [Item]) -> Self {
+    pub const fn new(title: Phrase, items: &'static [Item]) -> Self {
         Self::Own { title, items }
     }
 
@@ -971,6 +973,7 @@ const fn menu_rule(bar: &[Menu], m: usize) -> Option<MenuRule> {
             None
         }
         Menu::Own { title, .. } => {
+            let title = title.source();
             if blank(title) {
                 return Some(MenuRule::Untitled);
             }
@@ -1114,7 +1117,7 @@ const fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<Menu
             None
         };
     };
-    if blank(item.title) {
+    if blank(item.title.source()) {
         return Some(MenuRule::Untitled);
     }
     if let Some(hint) = item.hint
@@ -1255,14 +1258,14 @@ mod tests {
 
     /// A bar as an app declares it.
     const APP_BAR: &[Menu] = &[
-        Menu::app(&[Item::new("Settings…", SETTINGS).key(',', PRIMARY)]),
+        Menu::app(&[Item::new(plain("Settings…"), SETTINGS).key(',', PRIMARY)]),
         Menu::Edit,
         Menu::new(
-            "View",
+            plain("View"),
             &[
-                Item::new("Show Grid", GRID).key('g', PRIMARY.with(Modifiers::SHIFT)),
+                Item::new(plain("Show Grid"), GRID).key('g', PRIMARY.with(Modifiers::SHIFT)),
                 Item::SEPARATOR,
-                Item::new("Refresh All", REFRESH).function(6, PRIMARY),
+                Item::new(plain("Refresh All"), REFRESH).function(6, PRIMARY),
             ],
         ),
         Menu::Window,
@@ -1327,15 +1330,15 @@ mod tests {
     /// is.
     #[test]
     fn a_hint_is_for_display_only() {
-        let bold = Item::new("Bold", CommandId(10)).hint("B");
+        let bold = Item::new(plain("Bold"), CommandId(10)).hint("B");
         assert_eq!(bold.hint_text(), Some("B"));
-        assert_eq!(bold.title(), "Bold", "the title stays its own");
+        assert_eq!(bold.title(), plain("Bold"), "the title stays its own");
         assert_eq!(bold.shortcut(), None, "a hint is no shortcut");
-        assert_eq!(Item::new("Blur", CommandId(11)).hint_text(), None);
+        assert_eq!(Item::new(plain("Blur"), CommandId(11)).hint_text(), None);
         let shown: &'static [Item] = const {
             &[
-                Item::new("Bold", CommandId(10)).hint("B"),
-                Item::new("Bold More", CommandId(11))
+                Item::new(plain("Bold"), CommandId(10)).hint("B"),
+                Item::new(plain("Bold More"), CommandId(11))
                     .hint("B")
                     .key('b', PRIMARY),
             ]
@@ -1402,25 +1405,25 @@ mod tests {
     #[test]
     fn titles_and_separators() {
         refused(
-            &[Menu::app(&[]), Menu::new("", &[])],
+            &[Menu::app(&[]), Menu::new(plain(""), &[])],
             1,
             None,
             MenuRule::Untitled,
         );
         refused(
-            &[Menu::app(const { &[Item::new("", SETTINGS)] })],
+            &[Menu::app(const { &[Item::new(plain(""), SETTINGS)] })],
             0,
             Some(0),
             MenuRule::Untitled,
         );
         refused(
-            &[Menu::app(&[]), Menu::new("  ", &[])],
+            &[Menu::app(&[]), Menu::new(plain("  "), &[])],
             1,
             None,
             MenuRule::Untitled,
         );
         refused(
-            &[Menu::app(const { &[Item::new(" ", SETTINGS)] })],
+            &[Menu::app(const { &[Item::new(plain(" "), SETTINGS)] })],
             0,
             Some(0),
             MenuRule::Untitled,
@@ -1434,13 +1437,13 @@ mod tests {
         assert!(check_bar(&[Menu::app(&[Item::SEPARATOR, Item::SEPARATOR])]).is_ok());
         // White space beyond ASCII is blank too; letters beyond it are not.
         refused(
-            &[Menu::app(&[]), Menu::new("\u{3000}\u{A0}", &[])],
+            &[Menu::app(&[]), Menu::new(plain("\u{3000}\u{A0}"), &[])],
             1,
             None,
             MenuRule::Untitled,
         );
-        assert!(check_bar(&[Menu::app(&[]), Menu::new("Réglages", &[])]).is_ok());
-        assert!(check_bar(&[Menu::app(&[]), Menu::new("\u{3000}表示", &[])]).is_ok());
+        assert!(check_bar(&[Menu::app(&[]), Menu::new(plain("Réglages"), &[])]).is_ok());
+        assert!(check_bar(&[Menu::app(&[]), Menu::new(plain("\u{3000}表示"), &[])]).is_ok());
     }
 
     #[test]
@@ -1455,7 +1458,7 @@ mod tests {
             ("Window", Menu::Window),
             ("WINDOW", Menu::Window),
         ] {
-            let mine = Menu::new(title, &[]);
+            let mine = Menu::new(plain(title), &[]);
             refused(
                 &[Menu::app(&[]), built_in, mine],
                 2,
@@ -1474,11 +1477,18 @@ mod tests {
             );
         }
         // The other built-in menu's presence does not matter.
-        assert!(check_bar(&[Menu::app(&[]), Menu::Window, Menu::new("Edit", &[])]).is_ok());
-        assert!(check_bar(&[Menu::app(&[]), Menu::Edit, Menu::new("Editor", &[])]).is_ok());
+        assert!(check_bar(&[Menu::app(&[]), Menu::Window, Menu::new(plain("Edit"), &[])]).is_ok());
+        assert!(check_bar(&[Menu::app(&[]), Menu::Edit, Menu::new(plain("Editor"), &[])]).is_ok());
         // A character of four bytes is not white space: not blank, not Edit.
-        assert!(check_bar(&[Menu::app(&[]), Menu::Edit, Menu::new("\u{1F4C8}Edit", &[])]).is_ok());
-        assert!(check_bar(&[Menu::app(&[]), Menu::new("\u{3000}\u{1F4C8}", &[])]).is_ok());
+        assert!(
+            check_bar(&[
+                Menu::app(&[]),
+                Menu::Edit,
+                Menu::new(plain("\u{1F4C8}Edit"), &[])
+            ])
+            .is_ok()
+        );
+        assert!(check_bar(&[Menu::app(&[]), Menu::new(plain("\u{3000}\u{1F4C8}"), &[])]).is_ok());
         const {
             assert!(
                 !blank("\u{3000}\u{1F4C8}\u{3000}"),
@@ -1514,7 +1524,7 @@ mod tests {
                 "the modifiers count"
             );
         }
-        let item = Item::new("Send", CommandId(10));
+        let item = Item::new(plain("Send"), CommandId(10));
         let one = |item: Item| -> Vec<Menu> { vec![Menu::app(Box::leak(Box::new([item])))] };
         assert!(check_bar(&one(item.named(NamedKey::Enter, PRIMARY))).is_ok());
         refused(
@@ -1525,8 +1535,8 @@ mod tests {
         );
         let twice: &'static [Item] = const {
             &[
-                Item::new("Send", CommandId(10)).named(NamedKey::Enter, PRIMARY),
-                Item::new("Post", CommandId(11)).named(NamedKey::Enter, PRIMARY),
+                Item::new(plain("Send"), CommandId(10)).named(NamedKey::Enter, PRIMARY),
+                Item::new(plain("Post"), CommandId(11)).named(NamedKey::Enter, PRIMARY),
             ]
         };
         refused(&[Menu::app(twice)], 0, Some(1), MenuRule::SameChord);
@@ -1564,9 +1574,9 @@ mod tests {
                 );
             }
             let id = |k: usize| CommandId(u16::try_from(k).expect("a few ids"));
-            each.push(Item::new("Key", id(2 * n)).named(key, PRIMARY));
+            each.push(Item::new(plain("Key"), id(2 * n)).named(key, PRIMARY));
             if takes {
-                each.push(Item::new("Key", id(2 * n + 1)).named(key, shifted));
+                each.push(Item::new(plain("Key"), id(2 * n + 1)).named(key, shifted));
             }
         }
         let each: &'static [Item] = Box::leak(each.into_boxed_slice());
@@ -1600,7 +1610,7 @@ mod tests {
     #[test]
     fn a_bar_refuses_a_named_key_a_menu_does_not_take() {
         let one = |item: Item| -> Vec<Menu> { vec![Menu::app(Box::leak(Box::new([item])))] };
-        let item = Item::new("Act", CommandId(10));
+        let item = Item::new(plain("Act"), CommandId(10));
         for key in [
             NamedKey::Alt,
             NamedKey::CapsLock,
@@ -1649,7 +1659,7 @@ mod tests {
     #[test]
     fn a_shortcut_holds_primary_and_a_lower_case_key() {
         let one = |item: Item| -> Vec<Menu> { vec![Menu::app(Box::leak(Box::new([item])))] };
-        let item = Item::new("Refresh", SETTINGS);
+        let item = Item::new(plain("Refresh"), SETTINGS);
         refused(
             &one(item.function(5, Modifiers::NONE)),
             0,
@@ -1757,24 +1767,24 @@ mod tests {
     fn no_two_items_share_a_shortcut_or_an_id() {
         let mine: &'static [Item] = const {
             &[
-                Item::new("Bold", CommandId(10)).key('b', PRIMARY),
-                Item::new("Blur", CommandId(11)).key('b', PRIMARY),
+                Item::new(plain("Bold"), CommandId(10)).key('b', PRIMARY),
+                Item::new(plain("Blur"), CommandId(11)).key('b', PRIMARY),
             ]
         };
         refused(
-            &[Menu::app(&[]), Menu::new("Format", mine)],
+            &[Menu::app(&[]), Menu::new(plain("Format"), mine)],
             1,
             Some(1),
             MenuRule::SameChord,
         );
         let ids: &'static [Item] = const {
             &[
-                Item::new("Bold", CommandId(10)),
-                Item::new("Blur", CommandId(10)),
+                Item::new(plain("Bold"), CommandId(10)),
+                Item::new(plain("Blur"), CommandId(10)),
             ]
         };
         refused(
-            &[Menu::app(&[]), Menu::new("Format", ids)],
+            &[Menu::app(&[]), Menu::new(plain("Format"), ids)],
             1,
             Some(1),
             MenuRule::SameId,
@@ -1782,8 +1792,11 @@ mod tests {
         // Across menus too.
         refused(
             &[
-                Menu::app(const { &[Item::new("Settings…", SETTINGS)] }),
-                Menu::new("Format", const { &[Item::new("Bold", SETTINGS)] }),
+                Menu::app(const { &[Item::new(plain("Settings…"), SETTINGS)] }),
+                Menu::new(
+                    plain("Format"),
+                    const { &[Item::new(plain("Bold"), SETTINGS)] },
+                ),
             ],
             1,
             Some(0),
@@ -1792,10 +1805,10 @@ mod tests {
         // A chord across menus.
         refused(
             &[
-                Menu::app(const { &[Item::new("Bold", CommandId(10)).key('b', PRIMARY)] }),
+                Menu::app(const { &[Item::new(plain("Bold"), CommandId(10)).key('b', PRIMARY)] }),
                 Menu::new(
-                    "Format",
-                    const { &[Item::new("Blur", CommandId(11)).key('b', PRIMARY)] },
+                    plain("Format"),
+                    const { &[Item::new(plain("Blur"), CommandId(11)).key('b', PRIMARY)] },
                 ),
             ],
             1,
@@ -1806,34 +1819,34 @@ mod tests {
         // two, and so are F6 and F7.
         let f6: &'static [Item] = const {
             &[
-                Item::new("Refresh", CommandId(10)).function(6, PRIMARY),
-                Item::new("Reload", CommandId(11)).function(6, PRIMARY),
+                Item::new(plain("Refresh"), CommandId(10)).function(6, PRIMARY),
+                Item::new(plain("Reload"), CommandId(11)).function(6, PRIMARY),
             ]
         };
         refused(
-            &[Menu::app(&[]), Menu::new("View", f6)],
+            &[Menu::app(&[]), Menu::new(plain("View"), f6)],
             1,
             Some(1),
             MenuRule::SameChord,
         );
         let six: &'static [Item] = const {
             &[
-                Item::new("Refresh", CommandId(10)).function(6, PRIMARY),
-                Item::new("Sixth", CommandId(11)).key('6', PRIMARY),
-                Item::new("Reload", CommandId(12)).function(7, PRIMARY),
+                Item::new(plain("Refresh"), CommandId(10)).function(6, PRIMARY),
+                Item::new(plain("Sixth"), CommandId(11)).key('6', PRIMARY),
+                Item::new(plain("Reload"), CommandId(12)).function(7, PRIMARY),
             ]
         };
-        assert!(check_bar(&[Menu::app(&[]), Menu::new("View", six)]).is_ok());
+        assert!(check_bar(&[Menu::app(&[]), Menu::new(plain("View"), six)]).is_ok());
         // The controls: Shift, Option and Control each make another chord.
         let held: &'static [Item] = const {
             &[
-                Item::new("Bold", CommandId(10)).key('b', PRIMARY),
-                Item::new("Blur", CommandId(11)).key('b', PRIMARY.with(Modifiers::SHIFT)),
-                Item::new("Border", CommandId(12)).key('b', PRIMARY.with(Modifiers::ALT)),
-                Item::new("Bullets", CommandId(13)).key('b', PRIMARY.with(Modifiers::META)),
+                Item::new(plain("Bold"), CommandId(10)).key('b', PRIMARY),
+                Item::new(plain("Blur"), CommandId(11)).key('b', PRIMARY.with(Modifiers::SHIFT)),
+                Item::new(plain("Border"), CommandId(12)).key('b', PRIMARY.with(Modifiers::ALT)),
+                Item::new(plain("Bullets"), CommandId(13)).key('b', PRIMARY.with(Modifiers::META)),
             ]
         };
-        assert!(check_bar(&[Menu::app(&[]), Menu::new("Format", held)]).is_ok());
+        assert!(check_bar(&[Menu::app(&[]), Menu::new(plain("Format"), held)]).is_ok());
     }
 
     /// Every built-in item's chord, by its menu.
@@ -1854,10 +1867,11 @@ mod tests {
     #[test]
     fn every_built_in_chord_is_taken_where_its_menu_is() {
         for (menu, c, modifiers) in BUILT_IN {
-            let items: &'static [Item] = Box::leak(Box::new([
-                Item::new("Mine", CommandId(10)).key(c, modifiers)
-            ]));
-            let mine = Menu::new("Mine", items);
+            let items: &'static [Item] =
+                Box::leak(Box::new([
+                    Item::new(plain("Mine"), CommandId(10)).key(c, modifiers)
+                ]));
+            let mine = Menu::new(plain("Mine"), items);
             let bar: Vec<Menu> = match menu {
                 Menu::App(_) => vec![Menu::app(&[]), mine],
                 _ => vec![Menu::app(&[]), menu, mine],
@@ -1879,20 +1893,20 @@ mod tests {
                 .collect();
             assert_eq!(menu.built_in_chords(), listed.as_slice(), "{menu:?}");
         }
-        assert!(Menu::new("Mine", &[]).built_in_chords().is_empty());
+        assert!(Menu::new(plain("Mine"), &[]).built_in_chords().is_empty());
     }
 
     #[test]
     fn the_first_error_in_the_bar_s_order_is_reported() {
         let two_bad: &'static [Item] = const {
             &[
-                Item::new("Fine", CommandId(10)),
-                Item::new("", CommandId(11)),
-                Item::new("Loose", CommandId(12)).key('l', Modifiers::NONE),
+                Item::new(plain("Fine"), CommandId(10)),
+                Item::new(plain(""), CommandId(11)),
+                Item::new(plain("Loose"), CommandId(12)).key('l', Modifiers::NONE),
             ]
         };
         refused(
-            &[Menu::app(&[]), Menu::new("Two", two_bad)],
+            &[Menu::app(&[]), Menu::new(plain("Two"), two_bad)],
             1,
             Some(1),
             MenuRule::Untitled,
@@ -1901,8 +1915,8 @@ mod tests {
         refused(
             &[
                 Menu::app(&[]),
-                Menu::new("Two", two_bad),
-                Menu::new("", &[]),
+                Menu::new(plain("Two"), two_bad),
+                Menu::new(plain(""), &[]),
             ],
             1,
             Some(1),
@@ -1911,12 +1925,12 @@ mod tests {
         // Within an item, the id is checked before the shortcut.
         let both: &'static [Item] = const {
             &[
-                Item::new("Bold", CommandId(10)),
-                Item::new("Blur", CommandId(10)).key('s', Modifiers::NONE),
+                Item::new(plain("Bold"), CommandId(10)),
+                Item::new(plain("Blur"), CommandId(10)).key('s', Modifiers::NONE),
             ]
         };
         refused(
-            &[Menu::app(&[]), Menu::new("Format", both)],
+            &[Menu::app(&[]), Menu::new(plain("Format"), both)],
             1,
             Some(1),
             MenuRule::SameId,
@@ -1926,13 +1940,13 @@ mod tests {
         #[cfg(target_os = "macos")]
         let reserved: &'static [Item] = const {
             &[
-                Item::new("Stop", CommandId(10)).key('.', PRIMARY),
-                Item::new("Halt", CommandId(11)).key('.', PRIMARY),
+                Item::new(plain("Stop"), CommandId(10)).key('.', PRIMARY),
+                Item::new(plain("Halt"), CommandId(11)).key('.', PRIMARY),
             ]
         };
         #[cfg(target_os = "macos")]
         refused(
-            &[Menu::app(&[]), Menu::new("Format", reserved)],
+            &[Menu::app(&[]), Menu::new(plain("Format"), reserved)],
             1,
             Some(0),
             MenuRule::Reserved,
@@ -1942,52 +1956,53 @@ mod tests {
     #[test]
     fn a_built_in_menu_s_chords_are_taken_only_when_it_is_there() {
         let copy: &'static [Item] =
-            const { &[Item::new("Copy Rows", CommandId(10)).key('c', PRIMARY)] };
+            const { &[Item::new(plain("Copy Rows"), CommandId(10)).key('c', PRIMARY)] };
         refused(
-            &[Menu::app(&[]), Menu::Edit, Menu::new("Rows", copy)],
+            &[Menu::app(&[]), Menu::Edit, Menu::new(plain("Rows"), copy)],
             2,
             Some(0),
             MenuRule::SameChord,
         );
         // Placed before Edit, still refused: the chord is Edit's.
         refused(
-            &[Menu::app(&[]), Menu::new("Rows", copy), Menu::Edit],
+            &[Menu::app(&[]), Menu::new(plain("Rows"), copy), Menu::Edit],
             1,
             Some(0),
             MenuRule::SameChord,
         );
-        assert!(check_bar(&[Menu::app(&[]), Menu::new("Rows", copy)]).is_ok());
-        let redo: &'static [Item] =
-            const { &[Item::new("Again", CommandId(10)).key('z', PRIMARY.with(Modifiers::SHIFT))] };
+        assert!(check_bar(&[Menu::app(&[]), Menu::new(plain("Rows"), copy)]).is_ok());
+        let redo: &'static [Item] = const {
+            &[Item::new(plain("Again"), CommandId(10)).key('z', PRIMARY.with(Modifiers::SHIFT))]
+        };
         refused(
-            &[Menu::app(&[]), Menu::Edit, Menu::new("Do", redo)],
+            &[Menu::app(&[]), Menu::Edit, Menu::new(plain("Do"), redo)],
             2,
             Some(0),
             MenuRule::SameChord,
         );
         let quit: &'static [Item] =
-            const { &[Item::new("Leave", CommandId(10)).key('q', PRIMARY)] };
+            const { &[Item::new(plain("Leave"), CommandId(10)).key('q', PRIMARY)] };
         refused(
-            &[Menu::app(&[]), Menu::new("Go", quit)],
+            &[Menu::app(&[]), Menu::new(plain("Go"), quit)],
             1,
             Some(0),
             MenuRule::SameChord,
         );
         let close: &'static [Item] =
-            const { &[Item::new("Shut", CommandId(10)).key('w', PRIMARY)] };
+            const { &[Item::new(plain("Shut"), CommandId(10)).key('w', PRIMARY)] };
         refused(
-            &[Menu::app(&[]), Menu::Window, Menu::new("Go", close)],
+            &[Menu::app(&[]), Menu::Window, Menu::new(plain("Go"), close)],
             2,
             Some(0),
             MenuRule::SameChord,
         );
-        assert!(check_bar(&[Menu::app(&[]), Menu::new("Go", close)]).is_ok());
+        assert!(check_bar(&[Menu::app(&[]), Menu::new(plain("Go"), close)]).is_ok());
     }
 
     #[test]
     #[cfg(target_os = "macos")]
     fn the_platform_s_chords_are_reserved() {
-        let item = Item::new("Mine", CommandId(10));
+        let item = Item::new(plain("Mine"), CommandId(10));
         let one = |item: Item| -> Vec<Menu> { vec![Menu::app(Box::leak(Box::new([item])))] };
         let (shift, alt, control) = (
             PRIMARY.with(Modifiers::SHIFT),
@@ -2051,7 +2066,7 @@ mod tests {
         let mut items = [Item::SEPARATOR; N];
         let (mut i, mut id) = (0, first);
         while i < N {
-            items[i] = Item::new("Item", CommandId(id));
+            items[i] = Item::new(plain("Item"), CommandId(id));
             (i, id) = (i + if lines { 2 } else { 1 }, id + 1);
         }
         items
@@ -2066,20 +2081,21 @@ mod tests {
         const LINED: [Item; 128] = many(100, true);
         const MORE: [Item; 40] = many(300, false);
         const REST: [Item; 24] = many(400, false);
-        let index = check_bar(&[Menu::app(&[]), Menu::new("Full", &FULL)]).expect("64 fit");
+        let index = check_bar(&[Menu::app(&[]), Menu::new(plain("Full"), &FULL)]).expect("64 fit");
         for (bit, id) in (0..64).zip(100..) {
             assert_eq!(index.bit(CommandId(id)), Some(bit), "{id}");
         }
         assert_eq!(index.commands().len(), CommandIndex::MAX);
-        let lined = check_bar(&[Menu::app(&[]), Menu::new("Lined", &LINED)]);
+        let lined = check_bar(&[Menu::app(&[]), Menu::new(plain("Lined"), &LINED)]);
         assert_eq!(lined, Ok(index), "separators have no place");
-        let two = check_bar(&[Menu::app(&MORE), Menu::new("Rest", &REST)]).expect("40 and 24");
+        let two =
+            check_bar(&[Menu::app(&MORE), Menu::new(plain("Rest"), &REST)]).expect("40 and 24");
         assert_eq!(two.bit(CommandId(339)), Some(39), "the app menu's last");
         assert_eq!(two.bit(CommandId(400)), Some(40), "the next menu's first");
         assert_eq!(two.bit(CommandId(423)), Some(63));
         const OVER: [Item; 65] = many(100, false);
         refused(
-            &[Menu::app(&[]), Menu::new("Over", &OVER)],
+            &[Menu::app(&[]), Menu::new(plain("Over"), &OVER)],
             1,
             Some(64),
             MenuRule::TooManyCommands,
@@ -2087,8 +2103,11 @@ mod tests {
         refused(
             &[
                 Menu::app(&[]),
-                Menu::new("Full", &FULL),
-                Menu::new("Next", const { &[Item::new("Item", CommandId(1))] }),
+                Menu::new(plain("Full"), &FULL),
+                Menu::new(
+                    plain("Next"),
+                    const { &[Item::new(plain("Item"), CommandId(1))] },
+                ),
             ],
             2,
             Some(0),
@@ -2101,7 +2120,7 @@ mod tests {
         let mut items = [Item::SEPARATOR; N];
         let (mut i, mut id) = (0, 200);
         while i < N {
-            items[i] = Item::new("Item", CommandId(id)).retitled();
+            items[i] = Item::new(plain("Item"), CommandId(id)).retitled();
             (i, id) = (i + 1, id + 1);
         }
         items
@@ -2114,8 +2133,9 @@ mod tests {
     fn check_bar_retitled_rules() {
         const FULL: [Item; CommandIndex::MAX_RETITLED] = retitled();
         const OVER: [Item; CommandIndex::MAX_RETITLED + 1] = retitled();
-        const PLAIN: Item = Item::new("Item", CommandId(1));
-        let index = check_bar(&[Menu::app(&[PLAIN]), Menu::new("Full", &FULL)]).expect("16 fit");
+        const PLAIN: Item = Item::new(plain("Item"), CommandId(1));
+        let index =
+            check_bar(&[Menu::app(&[PLAIN]), Menu::new(plain("Full"), &FULL)]).expect("16 fit");
         assert_eq!(index.retitled().len(), 16);
         assert_eq!(index.title_entry(CommandId(200)), Some(2), "after Redo's");
         assert_eq!(index.title_entry(CommandId(215)), Some(17), "the 16th");
@@ -2123,7 +2143,7 @@ mod tests {
         assert_eq!(index.bit(CommandId(200)), Some(1), "its bit, after PLAIN's");
         assert_eq!(index.title_entry(CommandId(1)), None, "not retitled");
         refused(
-            &[Menu::app(&[]), Menu::new("Over", &OVER)],
+            &[Menu::app(&[]), Menu::new(plain("Over"), &OVER)],
             1,
             Some(16),
             MenuRule::TooManyRetitled,
@@ -2134,15 +2154,22 @@ mod tests {
             separator
         };
         refused(
-            &[Menu::app(&[]), Menu::new("Lines", &[SEPARATOR])],
+            &[Menu::app(&[]), Menu::new(plain("Lines"), &[SEPARATOR])],
             1,
             Some(0),
             MenuRule::SeparatorHolds,
         );
-        let plain = check_bar(&[Menu::app(&[]), Menu::new("Lines", &[Item::SEPARATOR])]);
-        assert!(plain.is_ok(), "the control: a plain separator");
-        assert!(Item::new("Item", CommandId(1)).retitled().is_retitled());
-        assert!(!Item::new("Item", CommandId(1)).is_retitled());
+        let lines = check_bar(&[
+            Menu::app(&[]),
+            Menu::new(plain("Lines"), &[Item::SEPARATOR]),
+        ]);
+        assert!(lines.is_ok(), "the control: a plain separator");
+        assert!(
+            Item::new(plain("Item"), CommandId(1))
+                .retitled()
+                .is_retitled()
+        );
+        assert!(!Item::new(plain("Item"), CommandId(1)).is_retitled());
     }
 
     /// A long title keeps its start, cut on a character boundary, with

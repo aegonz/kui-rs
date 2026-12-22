@@ -43,7 +43,7 @@ use kui_core::input::{Command, Event, Handled};
 use kui_core::node::NodeFlags;
 use kui_core::phase::{Body, Config, EventCx, Lease};
 use kui_types::host::Activate;
-use kui_types::{CheckedBar, Color, CommandId, Item, Menu, Size, assert_bar};
+use kui_types::{CheckedBar, Color, CommandId, Item, Menu, Size, assert_bar, plain};
 
 /// The Debug menu's Terminate.
 const TERMINATE: CommandId = CommandId(1);
@@ -52,8 +52,9 @@ const TERMINATE: CommandId = CommandId(1);
 const BAR: CheckedBar = assert_bar(&[
     Menu::app(&[]),
     Menu::new(
-        "Debug",
-        &[Item::new("Terminate (AppKit)", TERMINATE).key('t', kui_types::Modifiers::PRIMARY)],
+        plain("Debug"),
+        &[Item::new(plain("Terminate (AppKit)"), TERMINATE)
+            .key('t', kui_types::Modifiers::PRIMARY)],
     ),
     Menu::Window,
 ]);

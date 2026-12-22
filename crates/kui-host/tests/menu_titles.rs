@@ -95,7 +95,7 @@ mod mac {
     use kui_host::window::text_view::{TextHost, TextView, TextViewRef};
     use kui_types::{
         CheckedBar, Command, CommandId, CommandIndex, ImeSnapshot, Item, Menu, MenuText, TextEntry,
-        assert_bar,
+        assert_bar, plain,
     };
     use objc2_06::rc::{Retained, autoreleasepool};
     use objc2_06::runtime::{AnyObject, Sel};
@@ -113,10 +113,10 @@ mod mac {
         Menu::app(&[]),
         Menu::Edit,
         Menu::new(
-            "View",
+            plain("View"),
             &[
-                Item::new("Show Totals", TOTALS).hint("B").retitled(),
-                Item::new("Sync", SYNC).retitled(),
+                Item::new(plain("Show Totals"), TOTALS).hint("B").retitled(),
+                Item::new(plain("Sync"), SYNC).retitled(),
             ],
         ),
     ]);

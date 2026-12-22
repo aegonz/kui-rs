@@ -11,14 +11,17 @@ use kui_core::phase::Config;
 use kui_host::app::host_calls::HostCallCell;
 use kui_host::event::WindowEvent;
 use kui_host::window::WindowId;
-use kui_types::{CheckedBar, CommandId, Item, Menu, assert_bar};
+use kui_types::{CheckedBar, CommandId, Item, Menu, assert_bar, plain};
 
 /// Retitled.
 const TOTALS: CommandId = CommandId(1);
 
 const BAR: CheckedBar = assert_bar(&[
     Menu::app(&[]),
-    Menu::new("View", &[Item::new("Show Totals", TOTALS).retitled()]),
+    Menu::new(
+        plain("View"),
+        &[Item::new(plain("Show Totals"), TOTALS).retitled()],
+    ),
     Menu::Edit,
 ]);
 

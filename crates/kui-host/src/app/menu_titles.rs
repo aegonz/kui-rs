@@ -378,7 +378,7 @@ mod mac {
         /// (`CommandIndex::title_entry`), declared as `declared`.
         pub(crate) fn app(&mut self, entry: usize, item: Retained<NSMenuItem>, declared: &Item) {
             let declared = Declared::App {
-                title: declared.title(),
+                title: declared.title().source(),
                 hint: declared.hint_text(),
             };
             self.add(entry, item, declared);

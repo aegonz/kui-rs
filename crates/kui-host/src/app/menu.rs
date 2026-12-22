@@ -183,7 +183,7 @@ impl ItemTag {
 /// parentheses ("Buy (B)", [`Item::hint`]). The hint is never the item's
 /// key equivalent.
 pub fn shown_title(item: &Item) -> Cow<'static, str> {
-    with_hint(item.title(), item.hint_text())
+    with_hint(item.title().source(), item.hint_text())
 }
 
 /// `title`, then `hint` in parentheses ("Buy (B)"), as the bar shows an
@@ -432,6 +432,7 @@ mod mac {
                     }
                     Menu::Own { title, items } => {
                         let own = (items, index, &mut records);
+                        let title = title.source();
                         (title, own_menu(mtm, title, own))
                     }
                     _ => continue,
@@ -757,7 +758,7 @@ mod mac {
 mod tests {
     use kui_types::{
         CommandId, CommandIndex, Item, Menu, Modifiers, NamedKey, Shortcut, ShortcutKey,
-        assert_bar, check_bar,
+        assert_bar, check_bar, plain,
     };
 
     use super::{CommandWords, ItemTag, key_equivalent, shown_title};
@@ -767,7 +768,7 @@ mod tests {
         let mut items = [Item::SEPARATOR; 64];
         let mut i = 0;
         while i < items.len() {
-            items[i] = Item::new("Item", CommandId(i as u16 + 100));
+            items[i] = Item::new(plain("Item"), CommandId(i as u16 + 100));
             i += 1;
         }
         items
@@ -778,7 +779,7 @@ mod tests {
     /// anything past the two fields.
     #[test]
     fn a_tag_names_its_item() {
-        let index = check_bar(&[Menu::app(&[]), Menu::new("Many", &ITEMS)]).expect("a bar");
+        let index = check_bar(&[Menu::app(&[]), Menu::new(plain("Many"), &ITEMS)]).expect("a bar");
         for (bit, id) in (0..64).zip(100..) {
             let id = CommandId(id);
             let tag = ItemTag::of(id, &index);
@@ -830,7 +831,8 @@ mod tests {
     /// one bit changed, its item changes and no other does.
     #[test]
     fn each_item_greys_and_checks_by_its_own_bit() {
-        const BAR: kui_types::CheckedBar = assert_bar(&[Menu::app(&[]), Menu::new("Many", &ITEMS)]);
+        const BAR: kui_types::CheckedBar =
+            assert_bar(&[Menu::app(&[]), Menu::new(plain("Many"), &ITEMS)]);
         let tags = ITEMS.map(|item| ItemTag::of(item.id().expect("an item"), BAR.index()));
         let words = CommandWords::new();
         for tag in tags {
@@ -849,12 +851,14 @@ mod tests {
     /// title alone.
     #[test]
     fn a_hint_follows_the_title() {
-        let buy = Item::new("Buy", CommandId(1));
+        let buy = Item::new(plain("Buy"), CommandId(1));
         assert_eq!(shown_title(&buy.hint("B")), "Buy (B)");
         assert_eq!(shown_title(&buy.hint("⇧B")), "Buy (⇧B)");
         assert_eq!(shown_title(&buy), "Buy", "the control");
         const BAR: kui_types::CheckedBar =
-            assert_bar(&[Menu::app(&[Item::new("Buy", CommandId(1)).hint("B")])]);
+            assert_bar(&[Menu::app(
+                &[Item::new(plain("Buy"), CommandId(1)).hint("B")],
+            )]);
         assert_eq!(BAR.menus()[0].items()[0].hint_text(), Some("B"));
     }
 
@@ -899,7 +903,7 @@ mod tests {
     #[test]
     fn the_host_spells_the_named_keys_a_bar_takes() {
         let primary = Modifiers::PRIMARY;
-        let item = Item::new("Act", CommandId(10));
+        let item = Item::new(plain("Act"), CommandId(10));
         for &key in NamedKey::ALL {
             let bar = [Menu::app(Box::leak(Box::new([item.named(key, primary)])))];
             let spelled = key_equivalent(Shortcut::new(ShortcutKey::Named(key), primary));

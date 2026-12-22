@@ -1415,11 +1415,11 @@ const LIVE: kui_types::CommandId = kui_types::CommandId(3);
 const FORMAT_BAR: kui_types::CheckedBar = kui_types::assert_bar(&[
     kui_types::Menu::app(&[]),
     kui_types::Menu::new(
-        "Format",
+        kui_types::plain("Format"),
         &[
-            kui_types::Item::new("Bold", BOLD),
-            kui_types::Item::new("Show Grid", GRID),
-            kui_types::Item::new("Live", LIVE),
+            kui_types::Item::new(kui_types::plain("Bold"), BOLD),
+            kui_types::Item::new(kui_types::plain("Show Grid"), GRID),
+            kui_types::Item::new(kui_types::plain("Live"), LIVE),
         ],
     ),
 ]);
