@@ -1305,6 +1305,14 @@ mod dense {
             second: Local<u8>,
             /// Not 0: Props asks for a Paint after it, in the same frame.
             repaint: Local<u8>,
+            /// Bit `n`: Paint draws no line `n`. Props does not read it, and
+            /// sends the hidden line's points as before.
+            hidden: Local<u8>,
+            /// As `hidden`, but Paint learns it from Props, which asks for
+            /// a Paint after it, in the same frame.
+            late_hidden: Local<u8>,
+            /// The node's row count: a change gives it a new block of rows.
+            rows: Local<u8>,
         }
     }
 
@@ -1313,7 +1321,9 @@ mod dense {
 
     struct Dense {
         st: StateId<DenseState>,
-        rows_set: bool,
+        rows_set: u8,
+        /// `late_hidden` as Props last read it.
+        late_hidden: u8,
         shown: Option<(u16, Revision)>,
         points: Vec<[f32; 2]>,
         /// The second line's points and their one revision.
@@ -1321,11 +1331,12 @@ mod dense {
     }
 
     impl Body for Dense {
-        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-            if !self.rows_set {
+        fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            let rows = *rd.local(&rd.state(self.st).rows);
+            if rows != self.rows_set {
                 let node = cx.node();
-                cx.set_rows(node, 1).expect("rows");
-                self.rows_set = true;
+                cx.set_rows(node, rows).expect("rows");
+                self.rows_set = rows;
             }
         }
 
@@ -1336,8 +1347,11 @@ mod dense {
                 cx.series_area(plot, 0, Area::new(0.0, Paint::slot(2)));
             } else {
                 let width = f32::from(*rd.local(&state.width)) / 10.0;
-                cx.series_line(plot, 0, Stroke::new(width), Paint::slot(1));
-                if *rd.local(&state.second) != 0 {
+                let hidden = *rd.local(&state.hidden) | self.late_hidden;
+                if hidden & 1 == 0 {
+                    cx.series_line(plot, 0, Stroke::new(width), Paint::slot(1));
+                }
+                if *rd.local(&state.second) != 0 && hidden & 2 == 0 {
                     cx.series_line(plot, 1, Stroke::new(width), Paint::slot(3));
                 }
             }
@@ -1347,7 +1361,9 @@ mod dense {
             let state = rd.state(self.st);
             let span = *rd.local(&state.span);
             let extent = f64::from(*rd.local(&state.extent));
-            if *rd.local(&state.repaint) != 0 {
+            let late_hidden = *rd.local(&state.late_hidden);
+            if *rd.local(&state.repaint) != 0 || late_hidden != self.late_hidden {
+                self.late_hidden = late_hidden;
                 cx.request_paint();
             }
             cx.set_plot(
@@ -1417,6 +1433,9 @@ mod dense {
             area: cx.local(u8::from(area)),
             second: cx.local(u8::from(second)),
             repaint: cx.local(0),
+            hidden: cx.local(0),
+            late_hidden: cx.local(0),
+            rows: cx.local(1),
         });
         let root = lease.root();
         lease
@@ -1429,7 +1448,8 @@ mod dense {
                 }),
                 Dense {
                     st,
-                    rows_set: false,
+                    rows_set: 0,
+                    late_hidden: 0,
                     shown: None,
                     points: Vec::new(),
                     kept: None,
@@ -1473,8 +1493,8 @@ mod dense {
         }
     }
 
-    /// New points, 4,096 of them within 5.8 px (about 700 a pixel): Props
-    /// stops them.
+    /// New points, 4,096 of them within 5.8 px (about 700 a pixel): stopped
+    /// once the frame's Props are done.
     #[test]
     #[cfg_attr(
         debug_assertions,
@@ -1490,7 +1510,8 @@ mod dense {
     /// The same points under a map that shows 210 x over the 200 px: the
     /// 6.2 x are 5.9 px, and the plot's new map stops them, once the
     /// frame's Props are done. In a release build one finding is counted
-    /// once, and frames that change nothing check nothing again.
+    /// once, frames that change nothing check nothing again, and the next
+    /// such zoom is another finding.
     #[test]
     #[cfg_attr(
         debug_assertions,
@@ -1507,6 +1528,12 @@ mod dense {
         frame(&mut phases, false, &mut delta);
         frame(&mut phases, false, &mut delta);
         assert_eq!(phases.range_stats().dense, 1, "not checked again");
+        // Zoomed in and out once more: another finding.
+        for extent in [200, 210] {
+            phases.lease().update(st, |s, m| s.extent.set(m, extent));
+            frame(&mut phases, false, &mut delta);
+        }
+        assert_eq!(phases.range_stats().dense, 2, "the next zoom's");
     }
 
     /// A map that shows 10 times more x, and the points thinned again for
@@ -1579,9 +1606,8 @@ mod dense {
     }
 
     /// The same points under a map that shows 210 x, and a Paint that
-    /// Props asks for after it in the same frame: that Paint checks the
-    /// points against the new map, so the frame's flush does not check
-    /// them again, and a release build counts the finding once.
+    /// Props asks for after it in the same frame: both find the points too
+    /// dense, and a release build counts the finding once.
     #[test]
     #[cfg_attr(
         debug_assertions,
@@ -1620,7 +1646,7 @@ mod dense {
     }
 
     /// The same points under a 2.4 px line, whose columns reach 6.4 px:
-    /// Paint stops them.
+    /// stopped, though Props sent nothing.
     #[test]
     #[cfg_attr(
         debug_assertions,
@@ -1629,6 +1655,184 @@ mod dense {
     fn a_wider_line() {
         let (mut phases, st, mut delta) = drawn(6200, false);
         phases.lease().update(st, |s, m| s.width.set(m, 24));
+        frame(&mut phases, false, &mut delta);
+        counted(&phases, &delta, false);
+    }
+
+    /// A 2.4 px line, whose columns reach 6.4 px, and the points thinned for
+    /// it in the same frame (4,096 in a row over 6.6 px): Paint draws the
+    /// wider line before Props sends the points, and the old points under it
+    /// are never shown, so nothing is stopped or counted.
+    #[test]
+    fn a_wider_line_and_points_thinned_for_it_in_one_frame() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| {
+            s.width.set(m, 24);
+            s.span.set(m, 6600);
+        });
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(delta.ranges().len(), 1, "the new points went up");
+        assert_eq!(phases.range_stats().dense, 0);
+        frame(&mut phases, true, &mut delta);
+        assert_eq!(phases.range_stats().dense, 0, "full");
+    }
+
+    /// Two lines, the second hidden, and a map that shows 10 times more x
+    /// with only the first thinned for it: the second's points (0.62 px)
+    /// are drawn by no column, so nothing is stopped or counted, then or on
+    /// a full frame. `one_frame`: hidden in the frame of the new map, else
+    /// the frame before. `rows`: the node's rows in the frame of the new
+    /// map (2: a new block, so the hidden line's points go up again).
+    fn hidden_under_more_x(one_frame: bool, rows: u8) {
+        let (mut phases, st, mut delta) = drawn_with(6200, false, true);
+        phases.lease().update(st, |s, m| s.hidden.set(m, 2));
+        if !one_frame {
+            frame(&mut phases, false, &mut delta);
+            assert_eq!(phases.range_stats().dense, 0, "hidden, the map as it was");
+        }
+        phases.lease().update(st, |s, m| {
+            s.extent.set(m, 2000);
+            s.span.set(m, 62_000);
+            s.rows.set(m, rows);
+        });
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(delta.ranges().len(), usize::from(rows), "written ranges");
+        assert_eq!(phases.range_stats().dense, 0, "hidden, under the new map");
+        frame(&mut phases, true, &mut delta);
+        assert_eq!(phases.range_stats().dense, 0, "hidden, on a full frame");
+    }
+
+    #[test]
+    fn a_hidden_series_under_a_map_that_shows_more_x() {
+        hidden_under_more_x(false, 1);
+    }
+
+    #[test]
+    fn a_series_hidden_in_the_frame_of_a_map_that_shows_more_x() {
+        hidden_under_more_x(true, 1);
+    }
+
+    #[test]
+    fn a_hidden_series_moved_to_new_rows_under_a_map_that_shows_more_x() {
+        hidden_under_more_x(true, 2);
+    }
+
+    /// Every line hidden, so the node draws no series at all, and a map that
+    /// shows 10 times more x over the same points: nothing is stopped.
+    #[test]
+    fn a_plot_with_every_series_hidden_shows_more_x() {
+        let (mut phases, st, mut delta) = drawn_with(6200, false, true);
+        phases.lease().update(st, |s, m| s.hidden.set(m, 3));
+        frame(&mut phases, false, &mut delta);
+        phases.lease().update(st, |s, m| s.extent.set(m, 2000));
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 0);
+    }
+
+    /// A hidden line sent new points, 4,096 of them within 5.8 px: they go
+    /// up, and stop nothing, frame after frame.
+    #[test]
+    fn a_hidden_series_sent_denser_points() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| s.hidden.set(m, 1));
+        frame(&mut phases, false, &mut delta);
+        for span in [5800, 1000] {
+            phases.lease().update(st, |s, m| s.span.set(m, span));
+            frame(&mut phases, false, &mut delta);
+            let counts: Vec<_> = delta.ranges().iter().map(|w| w.count).collect();
+            assert_eq!(counts, vec![POINTS as u32], "the points went up");
+            assert_eq!(phases.range_stats().dense, 0, "span {span}");
+        }
+    }
+
+    /// A line hidden by the Paint that Props asks for, in the frame of a map
+    /// that shows 210 x: that Paint's records are the ones shown, and they
+    /// hold no line, so nothing is stopped.
+    #[test]
+    fn a_series_hidden_by_a_paint_after_props_under_a_new_map() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| {
+            s.extent.set(m, 210);
+            s.late_hidden.set(m, 1);
+        });
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 0);
+    }
+
+    /// A line hidden while the map comes to show 10 times more x, then shown
+    /// again with nothing else changed: stopped by that Paint, and counted
+    /// once in a release build.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "too dense for its pixel columns (its Paint drew it this frame)")
+    )]
+    fn a_hidden_series_shown_again_over_dense_points() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| s.hidden.set(m, 1));
+        frame(&mut phases, false, &mut delta);
+        phases.lease().update(st, |s, m| s.extent.set(m, 2000));
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 0, "hidden");
+        phases.lease().update(st, |s, m| s.hidden.set(m, 0));
+        frame(&mut phases, false, &mut delta);
+        counted(&phases, &delta, false);
+        assert_eq!(phases.range_stats().dense, 1, "one finding, one count");
+    }
+
+    /// A hidden line's points left dense (1 px), then the line shown again
+    /// with its points thinned in the same frame: Paint draws it before
+    /// Props sends them, and the dense ones are never shown, so nothing is
+    /// stopped.
+    #[test]
+    fn a_hidden_series_shown_again_with_points_thinned_for_it() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| s.hidden.set(m, 1));
+        frame(&mut phases, false, &mut delta);
+        phases.lease().update(st, |s, m| s.span.set(m, 1000));
+        frame(&mut phases, false, &mut delta);
+        phases.lease().update(st, |s, m| {
+            s.hidden.set(m, 0);
+            s.span.set(m, 6200);
+        });
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 0);
+    }
+
+    /// A hidden line shown again in the frame that sends it points 4,096 of
+    /// which lie within 5.8 px: stopped, and counted once in a release
+    /// build.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(
+            expected = "too dense for its pixel columns (its Props sent these points this frame)"
+        )
+    )]
+    fn a_hidden_series_shown_again_with_denser_points() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| s.hidden.set(m, 1));
+        frame(&mut phases, false, &mut delta);
+        phases.lease().update(st, |s, m| {
+            s.hidden.set(m, 0);
+            s.span.set(m, 5800);
+        });
+        frame(&mut phases, false, &mut delta);
+        counted(&phases, &delta, true);
+        assert_eq!(phases.range_stats().dense, 1, "one finding, one count");
+    }
+
+    /// A test's re-check of Paint between frames changes no check: a drawn
+    /// line under a map that shows 210 x is still stopped after one.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "too dense for its pixel columns (its plot's")
+    )]
+    fn a_map_that_shows_more_x_after_a_re_check() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        assert_eq!(phases.recheck_paint(), []);
+        phases.lease().update(st, |s, m| s.extent.set(m, 210));
         frame(&mut phases, false, &mut delta);
         counted(&phases, &delta, false);
     }

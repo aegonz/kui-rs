@@ -3694,9 +3694,8 @@ impl Phases {
     /// # Panics
     ///
     /// Besides what the bodies it runs panic on: in a debug build, after
-    /// the frame's Props, when a plot's x scale changed and one of its
-    /// series, with the points it holds then, is too dense for its pixel
-    /// columns ([`PropsCx::set_plot`]).
+    /// the frame's Paint and Props, when they leave a drawn series too
+    /// dense for its pixel columns ([`PaintCx::series_line`]).
     pub fn frame(&mut self, full: bool, delta: &mut FrameDelta) -> Frame {
         debug_assert!(delta.is_empty(), "frame: the delta must come in empty");
         // The last frame's hit upkeep, if its present never came: its lists
@@ -3788,16 +3787,17 @@ impl Phases {
         #[cfg(debug_assertions)]
         self.tree.wakes.debug_assert_blocks();
         // Series ranges freed by unmounts go out with this frame. After
-        // the frame's last Props: the flush also checks the series whose
-        // plot's x scale changed this frame against the points they hold
-        // now (a debug build panics on one too dense).
-        let freed = !self.tree.anim.ranges.is_empty() && self.tree.anim.ranges.flush(delta, full);
+        // the frame's last Props and Paint: the flush also judges the
+        // series they left too dense, by the points and scale as they are
+        // now and the records just painted (a debug build panics on one).
         let Tree {
             table,
             rects,
             paint,
+            anim,
             ..
         } = &mut self.tree;
+        let freed = !anim.ranges.is_empty() && anim.ranges.flush(delta, full, paint);
         let slots = self.text.as_deref_mut().map(|text| &mut text.slots);
         let published = paint.publish(delta, full, table, rects, self.layout.scale, slots);
         // The lanes, the pop-ups' placement rows, the range frees and

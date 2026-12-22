@@ -1688,6 +1688,25 @@ impl Painter {
         self.entry(id).is_some_and(|dir| dir.len > 0)
     }
 
+    /// Whether `id`'s last Paint drew the series range of index `range`:
+    /// its stored records hold a series run that names it. A series draw is
+    /// a run of its own ([`Scratch::push_series`]), so each run's first
+    /// record answers for it. One walk over the node's runs, for a check
+    /// about to report. A band fill, once a verb draws one, also reads the
+    /// range its record names as `lower`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn draws_range(&self, id: NodeId, range: u32) -> bool {
+        self.entry(id).is_some_and(|dir| {
+            runs(self.store.get(dir.chunk, dir.len)).any(|run| {
+                run.kind == KindId::SeriesDraw
+                    && bytemuck::cast_slice::<Block, SeriesDrawRec>(run.blocks)
+                        .first()
+                        .is_some_and(|draw| draw.range == range)
+            })
+        })
+    }
+
     /// Call `f` for every live node whose stored segment holds glyph records:
     /// used when the window's glyph slot table resets.
     pub(crate) fn for_each_glyph_node(

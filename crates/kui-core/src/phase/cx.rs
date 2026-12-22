@@ -2512,13 +2512,15 @@ impl PaintCx<'_> {
     /// range `slot` was made under another plot row the node still has (by
     /// Props or by an earlier Paint): one range draws under one plot row. A
     /// release build draws nothing and counts it ([`RangeStats::misuse`]).
-    /// Also in a debug build, here, in Props when the points change, or
-    /// after the frame's Props when the plot's x scale changed
-    /// ([`PropsCx::set_plot`]), when the points are too dense for the plot's
-    /// pixel columns: when [`kui_records::SeriesDrawRec::COLUMN_SEGMENTS`]
-    /// points in a row lie within one column's reach (the line's width plus
-    /// 4 pixels), a column may stop reading before the segments it needs.
-    /// A release build counts it ([`RangeStats::dense`]) and draws the ink
+    /// Also in a debug build, at the end of the frame
+    /// ([`super::Phases::frame`]) and not in this call, when the points are
+    /// too dense for the plot's pixel columns: when
+    /// [`kui_records::SeriesDrawRec::COLUMN_SEGMENTS`] points in a row lie
+    /// within one column's reach (the line's width plus 4 pixels), a column
+    /// may stop reading before the segments it needs. The series is judged
+    /// as the frame shows it: by this width, by the points and the plot's
+    /// x scale the frame's Props leave, and only while Paint draws it. A
+    /// release build counts it ([`RangeStats::dense`]) and draws the ink
     /// of the segments each column reads (F-1300 is the fix). A series
     /// thinned to 4 points a pixel is far from it.
     pub fn series_line(&mut self, plot: Plot, slot: u8, stroke: Stroke, paint: Paint) {
@@ -3744,14 +3746,12 @@ impl PropsCx<'_> {
     /// # Panics
     ///
     /// In a debug build, when the node has no row `row`. A release build
-    /// counts it ([`RangeStats::misuse`]). Also in a debug build, when the
-    /// new map leaves one of the plot's series too dense for its pixel
-    /// columns as its last Paint drew them ([`PaintCx::series_line`]),
-    /// with the points the series holds once the frame's Props are done:
-    /// points thinned for the new map and sent in the same Props run, after
-    /// this call, are the ones judged. That check runs after the frame's
-    /// Props pass, not in this call. A release build counts it
-    /// ([`RangeStats::dense`]).
+    /// counts it ([`RangeStats::misuse`]). Also in a debug build, at the
+    /// end of the frame and not in this call, when the new map leaves a
+    /// drawn series of the plot too dense for its pixel columns
+    /// ([`PaintCx::series_line`]): points thinned for the new map and sent
+    /// in the same Props run, after this call, are the ones judged. A
+    /// release build counts it ([`RangeStats::dense`]).
     pub fn set_plot(&mut self, row: usize, map: &PlotMap) -> bool {
         let Some(id) = self.row(row) else {
             self.anim.ranges.misuse(self.node, Misuse::NoRow);
@@ -3787,11 +3787,13 @@ impl PropsCx<'_> {
     /// base is not the plot's, or they pass
     /// [`kui_records::RANGE_MAX_POINTS`]; or when a revision already sent
     /// brings other points; or when the points written have x going
-    /// backwards, or are too dense for the plot's pixel columns as the
-    /// series' last Paint drew them ([`PaintCx::series_line`]). A release
-    /// build counts a broken rule ([`RangeStats::misuse`]) and empties the
-    /// range, so the series draws nothing until a call keeps the rules; it
-    /// writes points too dense, and counts them ([`RangeStats::dense`]).
+    /// backwards; or, at the end of the frame and not in this call, when
+    /// they are too dense for the plot's pixel columns and the node's Paint
+    /// draws the series ([`PaintCx::series_line`]): a series the node does
+    /// not draw holds points of any density. A release build counts a
+    /// broken rule ([`RangeStats::misuse`]) and empties the range, so the
+    /// series draws nothing until a call keeps the rules; it writes points
+    /// too dense, and counts them ([`RangeStats::dense`]).
     pub fn set_points(&mut self, row: usize, slot: u8, points: &Points<'_>) -> bool {
         let node = self.node;
         let owner = Owner {
