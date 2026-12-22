@@ -410,13 +410,8 @@ impl<S: State> Body for ReadoutBody<S> {
             })
             .and_then(|map| place.bars_span(data, how, &map, cat));
         let lit = with_alpha(paint(look, Role::Crosshair), SLOT_ALPHA);
-        // A plot shorter than a card of one row lights the slot alone.
-        let one_row = place.snap(line + insets.top + insets.bottom);
-        if one_row > size.height {
-            cx.fill_rect(place.lit(slot), lit);
-            return;
-        }
-        let plot_rows = max_rows_for(size.height, insets, line, place);
+        // The whole card first: at nearly every hover it fits, and pays for no
+        // shorter one.
         let mut lines = Lines::of(
             data.row(cat),
             data.scale(),
@@ -424,11 +419,31 @@ impl<S: State> Body for ReadoutBody<S> {
             stacked,
             props.unit,
             loc,
-            plot_rows,
+            WHOLE,
         );
         let mut card = metrics
             .card(&lines, insets, [label, line])
             .map(|v| place.snap(v));
+        let one_row = place.snap(line + insets.top + insets.bottom);
+        if card[1] > size.height {
+            // A plot shorter than a card of one row lights the slot alone.
+            if one_row > size.height {
+                cx.fill_rect(place.lit(slot), lit);
+                return;
+            }
+            lines = Lines::fitted(
+                data.row(cat),
+                data.scale(),
+                hidden,
+                stacked,
+                props.unit,
+                loc,
+                max_rows_for(size.height, insets, line, place),
+            );
+            card = metrics
+                .card(&lines, insets, [label, line])
+                .map(|v| place.snap(v));
+        }
         let [x, y] = place.place_card(
             slot,
             span,
@@ -438,7 +453,7 @@ impl<S: State> Body for ReadoutBody<S> {
                 if rows >= lines.rows() {
                     return None;
                 }
-                let short = Lines::of(
+                let short = Lines::fitted(
                     data.row(cat),
                     data.scale(),
                     hidden,
@@ -482,18 +497,24 @@ impl<S: State> Body for ReadoutBody<S> {
     }
 }
 
+/// The rows of a card that gives up none: its label, [`MAX_LINES`] lines,
+/// `+n` and the total.
+const WHOLE: usize = MAX_LINES + 3;
+
 /// How many total card rows fit inside `avail_h` (padding, gaps and pixel
-/// snapping included); always at least 1.
+/// snapping included); always at least 1, at most [`WHOLE`].
+#[cold]
+#[inline(never)]
 fn max_rows_for(avail_h: f32, insets: EdgeInsets, line: f32, place: Place) -> usize {
     let pad = insets.top + insets.bottom;
     let step = line + LINE_GAP;
     if !avail_h.is_finite() || step <= 0.0 {
-        return MAX_LINES + 3;
+        return WHOLE;
     }
     // One more than the height divides into: a card's height is rounded to
     // the device pixel, so it may take less than its rows add up to.
     let est = ((avail_h - pad + LINE_GAP) / step).floor().max(0.0) as usize + 1;
-    let mut rows = est.min(MAX_LINES + 3);
+    let mut rows = est.min(WHOLE);
     while rows > 1 {
         let h = place.snap(rows as f32 * line + (rows - 1) as f32 * LINE_GAP + pad);
         if h <= avail_h {
@@ -520,6 +541,7 @@ impl Lines {
     /// rows (label, lines, `+n` and total together; always at least 1); a
     /// total of every shown stack when `stacked` and more than one shows
     /// (dropped only when `max_rows < 2`).
+    #[inline]
     fn of(
         row: &[i64],
         scale: u8,
@@ -583,6 +605,22 @@ impl Lines {
         });
         lines.more = (show_more && rest > 0).then(|| more(rest)).flatten();
         lines
+    }
+
+    /// [`Self::of`] for a card that must give up rows. Out of line: the card
+    /// that fits, nearly every one, is made in place.
+    #[cold]
+    #[inline(never)]
+    fn fitted(
+        row: &[i64],
+        scale: u8,
+        hidden: u16,
+        stacked: bool,
+        unit: Unit,
+        loc: &Locale,
+        max_rows: usize,
+    ) -> Self {
+        Self::of(row, scale, hidden, stacked, unit, loc, max_rows)
     }
 
     /// Whether `short`, the same category's lines in fewer rows, keeps at
