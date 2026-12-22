@@ -30,7 +30,8 @@ const WHOLE_PER_PX: f64 = 2.0 * BUCKETS_PER_PX;
 const SMOOTH_RESERVE_PER_PX: f64 = 4.0;
 
 /// The margin each side of the view a thinned window holds, as a share of
-/// the view: a pan inside it writes no point.
+/// the view: a pan inside it writes no point, unless a smoothed line gets too
+/// dense for that or thin enough.
 const MARGIN: f64 = 0.25;
 /// How far from the plot's base, in device px, a series sent whole may reach:
 /// 2^21, where an `f32` step is a quarter of a px.
@@ -219,8 +220,8 @@ pub struct WindowStats {
     /// Times its points were written.
     pub writes: u64,
     /// Times a call kept what it held: the same call again, a pan inside
-    /// the margin, a resize of a series sent whole, a map that draws
-    /// nothing.
+    /// the margin that smooths as before, a resize of a series sent whole, a
+    /// map that draws nothing.
     pub kept: u64,
     /// The last write's buckets (0 for a whole series).
     pub buckets: u64,
@@ -240,7 +241,8 @@ pub struct WindowStats {
 /// more each side (buckets at most `1/16` of a device px wide, widened for
 /// very thick strokes to stay under [`COLUMN_SEGMENTS`]), or the whole
 /// series when it fits the plot's own device width, room and column limit
-/// (a smooth window: and lies inside that cover). Points are `f32`, x and y
+/// and ends within 2^21 device px of the base (a smooth window: and lies
+/// inside that cover). Points are `f32`, x and y
 /// less the plot's base; a gap is one point with a NaN y and x at the gap's
 /// middle.
 #[derive(Debug)]
@@ -290,8 +292,10 @@ impl Window {
     }
 
     /// Smooths the line, a monotone cubic flattened to within 0.1 device px,
-    /// when it has at most half a point a device px, and reserves the room
-    /// for it. Pieces are no narrower than half a px and at most 64 a
+    /// where the view and its margins hold at most half a point a device px
+    /// (a missing one counts), and reserves the room for it. A view between
+    /// two points, or a series of two, is a straight line. Pieces are no
+    /// narrower than half a px and at most 64 a
     /// segment, past which a very sharp bend may stray further.
     #[must_use]
     pub fn smooth(mut self, on: bool) -> Self {
@@ -365,7 +369,9 @@ impl Window {
                     .as_ref()
                     .is_none_or(|x| cover[0] <= x.start && x.end <= cover[1]));
         // Asked at each call of the series and this view alone, never of the
-        // points it holds: what is drawn does not depend on what was shown.
+        // points held: whether a line is smoothed does not depend on what was
+        // shown before. (The bend at the outermost point sent still does,
+        // until the next write.)
         let smooth = self.smooth && sparse(series, cover, scale.px_per_unit[0]);
         let smoothed = smooth.then_some(scale.rounded);
         if let Some(held) = self.held
@@ -436,16 +442,19 @@ impl Window {
 }
 
 /// Whether `series` holds, at `px_per_x`, at most half a point a px over the
-/// part of `cover` it spans (and more than two there, so a curve can bend).
-/// Points beyond `cover` do not count, however far or near.
+/// part of `cover` it spans, where points beyond `cover` do not count, however
+/// far or near; and whether more than two points are sent, the one beyond each
+/// side with them ([`thin`]), so a curve can bend.
 fn sparse(series: &Series, cover: [f64; 2], px_per_x: f64) -> bool {
     let Some(all) = series.x_range() else {
         return false;
     };
     let xs = series.xs();
-    let points = xs.partition_point(|&x| x <= cover[1]) - xs.partition_point(|&x| x < cover[0]);
+    let lo = xs.partition_point(|&x| x < cover[0]);
+    let hi = xs.partition_point(|&x| x <= cover[1]);
+    let sent = hi - lo + usize::from(lo > 0) + usize::from(hi < xs.len());
     let extent = all.end.min(cover[1]) - all.start.max(cover[0]);
-    points > 2 && real(points) <= SMOOTH_MAX_PER_PX * extent * px_per_x
+    sent > 2 && real(hi - lo) <= SMOOTH_MAX_PER_PX * extent * px_per_x
 }
 
 /// Thins the points with x in `cover` into buckets `2^bucket` wide from

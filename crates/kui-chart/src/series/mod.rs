@@ -31,7 +31,8 @@
 //!   order: at most 64 points a device px reach the GPU, whatever the
 //!   spacing, and every pixel column stays inside [`COLUMN_SEGMENTS`].
 //! - **The whole series goes out once** when it fits the plot's own device
-//!   width and column limit, so a resize writes no points while it fits.
+//!   width and column limit and does not end millions of px away, so a
+//!   resize writes no points while it fits.
 //! - **From 4,096 points** a min/max tree answers a bucket's extremes and
 //!   the y axis's fit ([`Series::y_range`]) in a few dozen reads.
 
@@ -295,8 +296,9 @@ impl Series {
     /// The points to send a plot drawn with `map` and `draw`, thinned for
     /// it into `window` when they are not already there: the same call
     /// twice, a pan inside the window's margin, or a resize of a series
-    /// sent whole that still fits the plot's width and column limit writes
-    /// nothing and keeps the revision. Hand the result to kui-core's
+    /// sent whole that would be sent whole again writes nothing and keeps
+    /// the revision (but for a smooth window where the view gets too dense
+    /// to smooth, or thin enough). Hand the result to kui-core's
     /// `set_points` with the same plot row as `map`'s `set_plot`.
     pub fn window<'w>(&self, window: &'w mut Window, map: &PlotMap, draw: DrawSpec) -> Points<'w> {
         window.fill(self, map, draw)

@@ -592,6 +592,22 @@ fn uneven_points_smooth_by_the_view_alone() {
     }
 }
 
+/// A line of a point a month stays a curve however far the view is zoomed
+/// in, wherever a pan puts it, while the view and its margins hold a point:
+/// the points sent beyond each side bend it.
+#[test]
+fn a_smooth_line_zoomed_past_its_points_stays_a_curve() {
+    let s = series((0..12).map(|i| (f(i), f(i % 3))));
+    let mut window = Window::for_series(&s, 1_000.0).smooth(true);
+    for step in 0..60 {
+        let from = 2.0 + 0.1 * f(step);
+        let map = Base::new().follow([0.0, 0.0, 1_000.0, 100.0], from..from + 1.3, 0.0..2.0);
+        s.window(&mut window, &map, DRAW_1X);
+        assert!(!window.stats().whole, "from {from}");
+        assert!(window.stats().smoothed, "from {from}");
+    }
+}
+
 /// A short series sent whole while its far end is a year off screen: 600
 /// points a minute apart, then 4,096 within 7 s. As `f32` from the base that
 /// burst would close up under what a pixel column reads, so it is thinned.
@@ -606,7 +622,7 @@ fn a_burst_far_from_the_view_is_not_sent_whole() {
     let map = Base::new().follow([0.0, 0.0, 1_000.0, 100.0], 0.0..1_000.0, 0.0..1.0);
     s.window(&mut window, &map, DRAW_1X);
     assert!(!window.stats().whole);
-    // The same burst an hour off screen goes whole.
+    // The same burst eleven hours off goes whole.
     let points = (0..600)
         .map(|i| (f(i) * 60.0, 0.5))
         .chain((0..4_096).map(|i| (40_000.0 + f(i) * 7.02 / 4_095.0, 0.5)));
