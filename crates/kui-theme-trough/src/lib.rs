@@ -28,7 +28,11 @@ use crate::kernel::{
     TROUGH_BAY, TROUGH_DECK, TROUGH_FIELD_RING, TROUGH_FLOAT, TROUGH_FOCUS_RING, TROUGH_KEY,
     TROUGH_NEGATIVE, TROUGH_POSITIVE, TROUGH_PRIMARY, TROUGH_RAISED,
 };
-use crate::widgets::controls::{TROUGH_CHECK, TROUGH_CHECK_PRIMARY};
+use crate::widgets::controls::{
+    TROUGH_CHECK, TROUGH_CHECK_PRIMARY, TROUGH_FILL, TROUGH_FILL_NEG, TROUGH_FILL_POS,
+    TROUGH_FILL_PRIMARY, TROUGH_FILL_WARN, TROUGH_RADIO, TROUGH_RADIO_PRIMARY, TROUGH_THUMB,
+    TROUGH_TRACK,
+};
 use crate::widgets::keys::{TROUGH_HINT, TROUGH_MICRO_KEY, TROUGH_STRIP_KEY};
 use crate::widgets::popups::{TROUGH_MENU_ITEM, TROUGH_POPOVER, TROUGH_TOOLTIP};
 use crate::widgets::rows::{
@@ -186,6 +190,20 @@ pub static TROUGH: Feel = Feel::new(
 .part(Part::SKELETON, &TROUGH_SKELETON)
 .part(Part::CHECK, &TROUGH_CHECK)
 .with(Part::CHECK, Finish::Primary, &TROUGH_CHECK_PRIMARY)
+.part(Part::TRACK, &TROUGH_TRACK)
+.row(
+    Part::FILL,
+    PartRow::of([
+        &TROUGH_FILL,
+        &TROUGH_FILL_PRIMARY,
+        &TROUGH_FILL_POS,
+        &TROUGH_FILL_NEG,
+        &TROUGH_FILL_WARN,
+    ]),
+)
+.part(Part::THUMB, &TROUGH_THUMB)
+.part(Part::RADIO, &TROUGH_RADIO)
+.with(Part::RADIO, Finish::Primary, &TROUGH_RADIO_PRIMARY)
 .with_catalog(&PANELS);
 
 /// Compile-time budget check: CNC Trough stays within `kui-widgets`'s part caps.

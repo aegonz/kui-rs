@@ -135,6 +135,7 @@ mod skeleton;
 mod spacer;
 mod spinner;
 mod surface;
+mod switch;
 mod text;
 pub mod theme;
 mod themes;
@@ -211,6 +212,7 @@ pub(crate) mod kinds {
         TOOLTIP = 46;
         TOAST_HOST = 48;
         TOAST = 49;
+        SWITCH = 51;
     }
 
     /// The panels catalog's kinds ([`CatalogId::PANELS`]): the action pad
@@ -328,6 +330,7 @@ pub use surface::{
     ClippedSurface, ClippedSurfaceBody, Elevation, Surface, SurfaceBody, SurfaceProps,
     chassis_clip_box,
 };
+pub use switch::{Switch, SwitchBody};
 pub use text::{InlineText, InlineTextFull, Text};
 pub use theme::{AccentBlock, ChromeBlock, Colour, Palette, Scheme, Token, Tone};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};

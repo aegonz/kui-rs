@@ -25,7 +25,11 @@ use crate::kernel::{
     FIELD_RING, FOCUS_RING, RUBBER_BAY, RUBBER_DECK, RUBBER_DOME, RUBBER_FLOAT, RUBBER_KEY,
     RUBBER_NEGATIVE, RUBBER_POSITIVE, RUBBER_RAISED,
 };
-use crate::widgets::controls::{RUBBER_CHECK, RUBBER_CHECK_PRIMARY};
+use crate::widgets::controls::{
+    RUBBER_CHECK, RUBBER_CHECK_PRIMARY, RUBBER_FILL, RUBBER_FILL_NEG, RUBBER_FILL_POS,
+    RUBBER_FILL_PRIMARY, RUBBER_FILL_WARN, RUBBER_RADIO, RUBBER_RADIO_PRIMARY, RUBBER_THUMB,
+    RUBBER_TRACK,
+};
 use crate::widgets::keys::{RUBBER_HINT, RUBBER_MICRO_KEY, RUBBER_STRIP_KEY};
 use crate::widgets::popups::{RUBBER_MENU_ITEM, RUBBER_POPOVER, RUBBER_TOOLTIP};
 use crate::widgets::rows::{
@@ -182,6 +186,20 @@ pub static RUBBER: Feel = Feel::new(
 .part(Part::SKELETON, &RUBBER_SKELETON)
 .part(Part::CHECK, &RUBBER_CHECK)
 .with(Part::CHECK, Finish::Primary, &RUBBER_CHECK_PRIMARY)
+.part(Part::TRACK, &RUBBER_TRACK)
+.row(
+    Part::FILL,
+    PartRow::of([
+        &RUBBER_FILL,
+        &RUBBER_FILL_PRIMARY,
+        &RUBBER_FILL_POS,
+        &RUBBER_FILL_NEG,
+        &RUBBER_FILL_WARN,
+    ]),
+)
+.part(Part::THUMB, &RUBBER_THUMB)
+.part(Part::RADIO, &RUBBER_RADIO)
+.with(Part::RADIO, Finish::Primary, &RUBBER_RADIO_PRIMARY)
 .with_catalog(&PANELS);
 
 /// Compile-time budget check: Soft Rubber stays within `kui-widgets`'s part caps.

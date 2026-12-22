@@ -466,9 +466,10 @@ pub mod prelude {
     // and its status line (kui-widgets; its `Loading` choice is named from
     // there, too general a name for every app's scope).
     pub use kui_widgets::{Request, RequestView, StatusAt};
-    // A form control's value: a checkbox, bound to a cell or handing each
-    // change to the app, whole or as the value alone (kui-widgets).
-    pub use kui_widgets::{Change, Checkbox, To};
+    // A form control's value: a checkbox or a switch, bound to a cell or
+    // handing each change to the app, whole or as the value alone
+    // (kui-widgets).
+    pub use kui_widgets::{Change, Checkbox, Switch, To};
     // An icon: one of a set's ([`IconId`](kui_types::icon::IconId); the
     // default theme's set is `kui::icons`, a constant per icon) or the
     // feel's glyph for a role, at a step size (kui-widgets, kui-types).

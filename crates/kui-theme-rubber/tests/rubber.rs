@@ -7,7 +7,7 @@ use kui_core::node::{CatalogId, MountSpec, NodeKind, RecordReserve, SegmentSpec}
 use kui_core::phase::{Body, Config, PAINT, PaintCx, Phases, Rd, lane};
 use kui_records::{DeltaCapacity, FrameDelta, KindId, Paint, QuadRec, QuadVariant};
 use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON, RUBBER, RUBBER_SCROLL_METRICS, THEME};
-use kui_widgets::feel::{Fill, Layer, MOTIONS, Press, Shade, Transition};
+use kui_widgets::feel::{Fill, Layer, MOTIONS, Motion, Press, Shade, Transition};
 use kui_widgets::fx::EffectSet;
 use kui_widgets::panels;
 use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
@@ -928,8 +928,15 @@ fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
     for &part in &every_part()[7..] {
         for finish in Finish::ALL {
             let r = RUBBER.recipe(part, finish);
+            let mut motion = r.motion;
+            if part == Part::THUMB {
+                // A switch's knob slides: its one motion.
+                let slide =
+                    std::mem::replace(&mut motion[Motion::Select as usize], Transition::INSTANT);
+                assert_eq!(slide.ms, 110, "RUBBER {part:?} {finish:?}");
+            }
             assert_eq!(
-                r.motion,
+                motion,
                 [Transition::INSTANT; MOTIONS],
                 "RUBBER {part:?} {finish:?} must keep instant motion until S-anim"
             );
@@ -1019,7 +1026,7 @@ fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
 /// (1.2 A4), until the PR of each control that draws one gives Soft Rubber
 /// its look. The list only shrinks: styling a part on it fails the test
 /// below until the part leaves the list.
-const UNSTYLED: [Part; 4] = [Part::TRACK, Part::FILL, Part::THUMB, Part::RADIO];
+const UNSTYLED: [Part; 0] = [];
 
 /// Soft Rubber gives a row of its own to every catalog-0 part but the ones on
 /// [`UNSTYLED`], to none of those, and to every part of the panels catalog

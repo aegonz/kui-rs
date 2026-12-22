@@ -1215,7 +1215,7 @@ fn trough_refused_records_differ_from_every_other_state() {
 /// columns differ in ink from `Neutral`.
 #[test]
 fn rubber_and_trough_obey_mt_d6_motion_and_alias_contracts() {
-    use kui_widgets::feel::{MOTIONS, Transition};
+    use kui_widgets::feel::{MOTIONS, Motion, Transition};
     use kui_widgets::fx::EffectSet;
 
     for feel in [&RUBBER, &TROUGH] {
@@ -1223,8 +1223,17 @@ fn rubber_and_trough_obey_mt_d6_motion_and_alias_contracts() {
         for &part in &every_part()[7..] {
             for finish in Finish::ALL {
                 let r = feel.recipe(part, finish);
+                let mut motion = r.motion;
+                if part == Part::THUMB {
+                    // A switch's knob slides: its one motion.
+                    let slide = std::mem::replace(
+                        &mut motion[Motion::Select as usize],
+                        Transition::INSTANT,
+                    );
+                    assert_eq!(slide.ms, 110, "{} {part:?} {finish:?}", feel.name);
+                }
                 assert_eq!(
-                    r.motion,
+                    motion,
                     [Transition::INSTANT; MOTIONS],
                     "{} {part:?} {finish:?} must have instant motion until S-anim",
                     feel.name
@@ -1558,8 +1567,8 @@ fn min_refused_diff_pixels(
 #[test]
 fn oracle_pixels_for_every_distinct_recipe_state_position_and_feel() {
     let swatches = distinct_matrix_swatches();
-    // 49 unpositioned distinct (part, finish) × 7 states + 12 positioned × 7 × 4 × 2 = 1015.
-    assert_eq!(swatches.len(), 49 * 7 + 12 * 7 * 4 * 2);
+    // 58 unpositioned distinct (part, finish) × 7 states + 12 positioned × 7 × 4 × 2 = 1078.
+    assert_eq!(swatches.len(), 58 * 7 + 12 * 7 * 4 * 2);
 
     let probe_light = Theme::new(CERAMIC_FIELD, PERSIMMON, &probe::FEEL);
     let trough_light = THEME_LIGHT;
@@ -1827,7 +1836,7 @@ fn oracle_refused_pixels_differ_across_finishes_schemes_positions_and_scales() {
 /// (1.2 A4), until the PR of each control that draws one gives CNC Trough
 /// its look. The list only shrinks: styling a part on it fails the test
 /// below until the part leaves the list.
-const UNSTYLED: [Part; 4] = [Part::TRACK, Part::FILL, Part::THUMB, Part::RADIO];
+const UNSTYLED: [Part; 0] = [];
 
 /// CNC Trough gives a row of its own to every catalog-0 part but the ones on
 /// [`UNSTYLED`], to none of those, and to every part of the panels catalog
