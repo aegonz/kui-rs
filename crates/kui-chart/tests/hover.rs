@@ -1241,6 +1241,48 @@ fn a_plot_shorter_than_a_row_lights_its_slot_alone_at(scale: f32) {
     assert_eq!(load.band_records(0), 1, "the slot");
 }
 
+/// As the window gets shorter the card stays whole while the plot holds it,
+/// and gives up stacks from the first height at which it is one row too
+/// tall: it never stands past the plot, nor lists fewer than would fit.
+#[test]
+fn a_card_one_row_too_tall_is_shortened() {
+    each_scale(a_card_one_row_too_tall_is_shortened_at);
+}
+
+fn a_card_one_row_too_tall_is_shortened_at(scale: f32) {
+    let shown = |height: u32| {
+        let shape = Shape {
+            size: (640, height),
+            fill: true,
+            ..Shape::bars(12, 8).at(scale)
+        };
+        let mut load = ChartLoad::new(&THEME, fonts(), shape, None);
+        load.hover_on(3);
+        let (card, [_, h]) = load.card(0);
+        let [_, y0, _, y1] = card.unwrap_or_else(|| panic!("{height}: no card"));
+        assert!(y0 >= 0.0 && y1 <= h + 0.01, "{height}: {card:?} past {h}");
+        let quads = shapes_of(&load, READOUT).0;
+        let tops: Vec<f32> = (quads.iter().filter(|q| swatch(q)))
+            .map(|q| q.rect[1])
+            .collect();
+        (tops.len(), y1 - y0, tops[1] - tops[0], h)
+    };
+    let (listed, whole, pitch, _) = shown(400);
+    assert_eq!(listed, 8, "a tall plot holds them all");
+    let mut one_too_tall = 0;
+    for height in (180..=260).step_by(5) {
+        let (listed, tall, _, plot) = shown(height);
+        if whole <= plot {
+            assert_eq!(listed, 8, "{height}: a card {whole} tall in {plot}");
+        } else {
+            assert!(listed < 8, "{height}: a card {whole} tall in {plot}");
+            assert!(tall + pitch > plot, "{height}: room for a line more");
+            one_too_tall += usize::from(whole - plot <= pitch);
+        }
+    }
+    assert!(one_too_tall > 0, "no plot one row too short");
+}
+
 /// On a short plot where all eight stacks cannot fit, the card stays inside
 /// the plot, caps its listed stacks to the available height, shows `+n` for
 /// the omitted stacks above the rule, and keeps the total below it.

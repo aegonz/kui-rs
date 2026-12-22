@@ -410,20 +410,22 @@ impl<S: State> Body for ReadoutBody<S> {
             })
             .and_then(|map| place.bars_span(data, how, &map, cat));
         let lit = with_alpha(paint(look, Role::Crosshair), SLOT_ALPHA);
-        // The whole card first: at nearly every hover it fits, and pays for no
-        // shorter one.
-        let mut lines = Lines::of(
-            data.row(cat),
-            data.scale(),
+        let sheet = Sheet {
+            row: data.row(cat),
+            scale: data.scale(),
             hidden,
             stacked,
-            props.unit,
+            unit: props.unit,
             loc,
-            WHOLE,
-        );
-        let mut card = metrics
-            .card(&lines, insets, [label, line])
-            .map(|v| place.snap(v));
+            metrics,
+            insets,
+            head: [label, line],
+            place,
+        };
+        // The whole card first: at nearly every hover it fits, and pays for no
+        // shorter one.
+        let mut lines = sheet.whole();
+        let mut card = sheet.size(&lines);
         let one_row = place.snap(line + insets.top + insets.bottom);
         if card[1] > size.height {
             // A plot shorter than a card of one row lights the slot alone.
@@ -431,46 +433,20 @@ impl<S: State> Body for ReadoutBody<S> {
                 cx.fill_rect(place.lit(slot), lit);
                 return;
             }
-            lines = Lines::fitted(
-                data.row(cat),
-                data.scale(),
-                hidden,
-                stacked,
-                props.unit,
-                loc,
-                max_rows_for(size.height, insets, line, place),
-            );
-            card = metrics
-                .card(&lines, insets, [label, line])
-                .map(|v| place.snap(v));
+            lines = sheet.fitted(size.height);
+            card = sheet.size(&lines);
         }
         let [x, y] = place.place_card(
             slot,
             span,
             &mut card,
             |room| {
-                let rows = max_rows_for(room, insets, line, place);
-                if rows >= lines.rows() {
-                    return None;
-                }
-                let short = Lines::fitted(
-                    data.row(cat),
-                    data.scale(),
-                    hidden,
-                    stacked,
-                    props.unit,
-                    loc,
-                    rows,
-                );
-                if !lines.halves(&short) {
+                let short = sheet.fitted(room);
+                if short.rows() >= lines.rows() || !lines.halves(&short) {
                     return None;
                 }
                 lines = short;
-                Some(
-                    metrics
-                        .card(&lines, insets, [label, line])
-                        .map(|v| place.snap(v)),
-                )
+                Some(sheet.size(&lines))
             },
             one_row,
         );
@@ -497,14 +473,63 @@ impl<S: State> Body for ReadoutBody<S> {
     }
 }
 
+/// What one hover's card is made from, whole or in fewer rows: a category's
+/// amounts, how they are written, and what measures them.
+struct Sheet<'a> {
+    /// The category's `row` of amounts at `scale` decimals.
+    row: &'a [i64],
+    scale: u8,
+    hidden: u16,
+    stacked: bool,
+    unit: Unit,
+    loc: &'a Locale,
+    metrics: &'a Metrics,
+    insets: EdgeInsets,
+    /// The label column's width and a line's height ([`Metrics::head`]).
+    head: [f32; 2],
+    place: Place,
+}
+
+impl Sheet<'_> {
+    /// The card's lines with none given up.
+    #[inline]
+    fn whole(&self) -> Lines {
+        self.lines(WHOLE)
+    }
+
+    /// The card's lines in as many rows as stand in `avail_h`. Out of line:
+    /// the card that fits, nearly every one, is made in place.
+    #[cold]
+    #[inline(never)]
+    fn fitted(&self, avail_h: f32) -> Lines {
+        self.lines(max_rows_for(avail_h, self.insets, self.head[1], self.place))
+    }
+
+    #[inline]
+    fn lines(&self, max_rows: usize) -> Lines {
+        Lines::of(
+            self.row,
+            self.scale,
+            self.hidden,
+            self.stacked,
+            self.unit,
+            self.loc,
+            max_rows,
+        )
+    }
+
+    /// The card of `lines`, on whole device pixels.
+    fn size(&self, lines: &Lines) -> [f32; 2] {
+        (self.metrics.card(lines, self.insets, self.head)).map(|v| self.place.snap(v))
+    }
+}
+
 /// The rows of a card that gives up none: its label, [`MAX_LINES`] lines,
 /// `+n` and the total.
 const WHOLE: usize = MAX_LINES + 3;
 
 /// How many total card rows fit inside `avail_h` (padding, gaps and pixel
 /// snapping included); always at least 1, at most [`WHOLE`].
-#[cold]
-#[inline(never)]
 fn max_rows_for(avail_h: f32, insets: EdgeInsets, line: f32, place: Place) -> usize {
     let pad = insets.top + insets.bottom;
     let step = line + LINE_GAP;
@@ -605,22 +630,6 @@ impl Lines {
         });
         lines.more = (show_more && rest > 0).then(|| more(rest)).flatten();
         lines
-    }
-
-    /// [`Self::of`] for a card that must give up rows. Out of line: the card
-    /// that fits, nearly every one, is made in place.
-    #[cold]
-    #[inline(never)]
-    fn fitted(
-        row: &[i64],
-        scale: u8,
-        hidden: u16,
-        stacked: bool,
-        unit: Unit,
-        loc: &Locale,
-        max_rows: usize,
-    ) -> Self {
-        Self::of(row, scale, hidden, stacked, unit, loc, max_rows)
     }
 
     /// Whether `short`, the same category's lines in fewer rows, keeps at
