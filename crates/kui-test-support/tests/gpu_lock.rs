@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime};
 
+use kui_test_support::child;
 use kui_test_support::gpu_lock::{
     self, GpuSection, Holder, LOCK_ENV, SECTIONS_ENV, WentOn, hold_at, overlaps, sections,
 };
@@ -192,9 +193,8 @@ fn a_stopped_holder_is_passed_at_once_and_remembered() {
     let second = hold_at(&lock, "a stopped holder again", Duration::from_secs(20));
     // Another process, on the machine's lock (here `LOCK_ENV`'s), passes it
     // too, and says so on its stderr.
-    let passing = worker_command("pass", &lock, None, None)
-        .output()
-        .expect("a passing worker");
+    let passing =
+        child::output(&mut worker_command("pass", &lock, None, None)).expect("a passing worker");
     drop(worker);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!first.locked(), "the stopped worker still holds the lock");
@@ -266,11 +266,12 @@ fn holding_elsewhere(lock: &Path, ready: &Path) -> Reaped {
 /// `pid`'s start as `ps -o lstart=` reads it in [`ELSEWHERE`]'s locale
 /// and zone, its words one space apart.
 fn start_elsewhere(pid: u32) -> String {
-    let read = Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .envs(ELSEWHERE)
-        .output()
-        .expect("ps runs");
+    let read = child::output(
+        Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .envs(ELSEWHERE),
+    )
+    .expect("ps runs");
     String::from_utf8_lossy(&read.stdout)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -314,9 +315,7 @@ fn an_older_build_s_holder_is_waited_for() {
     let start = start_elsewhere(pid);
     assert!(!start.is_empty(), "ps read the worker's start");
     std::fs::write(&lock, format!("{pid} {start}\n")).expect("rewrite the record");
-    let waiter = worker_command("wait", &lock, None, None)
-        .envs(ELSEWHERE)
-        .output()
+    let waiter = child::output(worker_command("wait", &lock, None, None).envs(ELSEWHERE))
         .expect("a waiting worker");
     drop(worker);
     let _ = std::fs::remove_dir_all(&dir);
@@ -339,11 +338,12 @@ fn an_older_build_s_waiter_waits_for_a_holder_of_this_one() {
     let (lock, ready) = (dir.join("gpu.lock"), dir.join("ready"));
     let worker = holding_elsewhere(&lock, &ready);
     let record = std::fs::read_to_string(&lock).expect("the record");
-    let read = Command::new("ps")
-        .args(["-o", "stat=,lstart=", "-p", &worker.0.id().to_string()])
-        .envs(ELSEWHERE)
-        .output()
-        .expect("ps runs");
+    let read = child::output(
+        Command::new("ps")
+            .args(["-o", "stat=,lstart=", "-p", &worker.0.id().to_string()])
+            .envs(ELSEWHERE),
+    )
+    .expect("ps runs");
     drop(worker);
     let _ = std::fs::remove_dir_all(&dir);
     // The older build's parse_holder and state_in, as they were.
@@ -362,6 +362,93 @@ fn an_older_build_s_waiter_waits_for_a_holder_of_this_one() {
         words(read_start) == words(start) && !flags.contains('T'),
         "an older waiter reads the live holder pid {pid} as gone or stopped: it wrote {start:?}, \
          ps reads {line:?}"
+    );
+}
+
+/// Puts a `ps` of the test's own in `dir`, a shell script that runs `body`,
+/// and names it first on `command`'s `PATH`.
+#[cfg(unix)]
+fn with_a_ps(command: &mut Command, dir: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let ps = dir.join("ps");
+    std::fs::write(&ps, format!("#!/bin/sh\n{body}\n")).expect("the ps script");
+    std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).expect("its mode");
+    command.env("PATH", format!("{}:/usr/bin:/bin", dir.display()));
+}
+
+/// The sleepers whose pids the file `pids` names, killed on every path out
+/// of a test, and the test's directory `dir`, removed after them.
+#[cfg(unix)]
+struct Sleepers {
+    pids: PathBuf,
+    dir: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for Sleepers {
+    fn drop(&mut self) {
+        let pids = std::fs::read_to_string(&self.pids).unwrap_or_default();
+        let _ = Command::new("kill").args(pids.split_whitespace()).status();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A `ps` whose output another process holds open is read all the same: a
+/// worker takes the lock, its own start on record, while each `ps` it ran
+/// has left a sleeper that holds its output. The sleeper stands in for
+/// another thread's child that inherited a pipe's writing end. Through a
+/// pipe, each of the two reads would last the sleeper's two minutes, and
+/// [`held`] gives up after about one.
+#[cfg(unix)]
+#[test]
+fn a_ps_whose_output_is_held_open_is_read() {
+    let dir = scratch("held-open");
+    let (lock, ready) = (dir.join("gpu.lock"), dir.join("ready"));
+    let sleepers = Sleepers {
+        pids: dir.join("sleepers"),
+        dir: dir.clone(),
+    };
+    let mut command = worker_command("hold", &lock, None, Some(&ready));
+    let left_behind = format!("sleep 120 &\necho $! >> \"{}\"", sleepers.pids.display());
+    with_a_ps(
+        &mut command,
+        &dir,
+        &format!("{left_behind}\nexec /bin/ps \"$@\""),
+    );
+    let worker = held(Reaped(command.spawn().expect("a worker process")), &ready);
+    let record = std::fs::read_to_string(&lock).expect("the record");
+    let left = std::fs::read_to_string(&sleepers.pids).expect("the sleepers' pids");
+    drop(worker);
+    drop(sleepers);
+    assert!(
+        left.lines().count() >= 2,
+        "each of the worker's two reads of its start left a sleeper: {left:?}"
+    );
+    assert!(
+        !record.contains('?') && record.lines().count() == 2,
+        "the worker read its start: {record:?}"
+    );
+}
+
+/// A `ps` that ends well and says nothing, as one that could not write its
+/// output to a full disk does, names no holder gone: the waiter waits.
+#[cfg(unix)]
+#[test]
+fn a_ps_that_says_nothing_names_no_holder_gone() {
+    let dir = scratch("silent");
+    let (lock, ready) = (dir.join("gpu.lock"), dir.join("ready"));
+    let worker = holding(&lock, &ready);
+    let mut command = worker_command("wait", &lock, None, None);
+    with_a_ps(&mut command, &dir, "exit 0");
+    let waiter = child::output(&mut command).expect("a waiting worker");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        waiter.status.success(),
+        "the waiter went past a live holder: {}{}",
+        String::from_utf8_lossy(&waiter.stdout),
+        String::from_utf8_lossy(&waiter.stderr)
     );
 }
 

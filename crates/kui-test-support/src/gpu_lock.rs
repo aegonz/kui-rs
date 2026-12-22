@@ -85,6 +85,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::child;
+
 /// The lock file when [`LOCK_ENV`] is unset or empty.
 pub const DEFAULT_PATH: &str = "/tmp/kui-gpu-tests.lock";
 
@@ -492,15 +494,21 @@ enum Clock {
 }
 
 /// `ps -o <columns> -p <pid>`'s output in `clock`'s locale and zone;
-/// `None` when `ps` did not run.
+/// `None` when `ps` did not run, or could not write what it read. Not
+/// through a pipe: a long-lived child of another thread could hold it open
+/// ([`child::output`]).
 fn ps_in(pid: u32, columns: &str, clock: Clock) -> Option<String> {
     let mut command = std::process::Command::new("ps");
     command.args(["-o", columns, "-p", &pid.to_string()]);
     if clock == Clock::Fixed {
         command.env("LC_ALL", "C").env("TZ", "UTC0");
     }
-    let output = command.output().ok()?;
-    // `ps` exits 1 for a pid it does not find, with no output.
+    let output = child::output(&mut command).ok()?;
+    // `ps` exits 1, with no output, for a pid it does not find. No output
+    // and any other end says nothing: the temp directory may be full.
+    if output.stdout.is_empty() && output.status.code() != Some(1) {
+        return None;
+    }
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
@@ -690,7 +698,7 @@ mod tests {
             if let Some(tz) = tz {
                 command.env("LC_ALL", "C").env("TZ", tz);
             }
-            let output = command.output().expect("ps runs");
+            let output = child::output(&mut command).expect("ps runs");
             words(&String::from_utf8_lossy(&output.stdout))
         };
         let ahead = read(Some("UTC-14"));
