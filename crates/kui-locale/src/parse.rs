@@ -31,8 +31,27 @@ pub enum Parse {
     /// Pasted or imported text. Besides the locale's rules: when two
     /// different marks appear, the last is the decimal mark; a mark that
     /// appears twice groups; groups of three are taken whatever the
-    /// locale's sizes. A single ambiguous mark (`1.234`) takes the
-    /// locale's role.
+    /// locale's sizes.
+    ///
+    /// One mark once, `.` or `,`, is the decimal mark where no grouping
+    /// writes it: after a leading zero or more than three digits, or before
+    /// any number of digits but three (`0.125`, `1234.567`, `12.50`), as
+    /// [`detect_marks`] reads it.
+    ///
+    /// Between one to three digits and exactly three, the text alone can
+    /// mean two amounts: `1.234` is 1234 in Germany and 1.234 in the United
+    /// States. The locale's own role decides. Where that is no answer the
+    /// text is [`ParseError::Grouping`], never a guess:
+    /// - the locale has no role for the mark (`1,234` in Switzerland, and
+    ///   either mark where the locale's own are the Arabic ones), or opposite
+    ///   ones in its numbers and its money;
+    /// - it is the decimal mark, and the value has fewer than three decimals
+    ///   ([`NumberParse::decimals`]): `1,234 €` in Germany.
+    ///
+    /// A plain number pasted from another region can still read a thousand
+    /// times off, in those two shapes and no other. An import gives the
+    /// file's own marks ([`NumberParse::marks`], from [`detect_marks`] over
+    /// the column).
     Pasted,
 }
 
@@ -59,6 +78,11 @@ pub struct NumberParse {
     pub currency: Option<Currency>,
     /// The marks, fixed; `None` for the locale's.
     pub marks: Option<Marks>,
+    /// How many decimals the value asked for has: a field's own. `None` for
+    /// the currency's, of an amount of money ([`Locale::currency_digits`]),
+    /// and for any number of them otherwise. It rounds and refuses nothing
+    /// but the pasted mark that would need three ([`Parse::Pasted`]).
+    pub decimals: Option<u8>,
 }
 
 impl NumberParse {
@@ -70,6 +94,7 @@ impl NumberParse {
             money: false,
             currency: None,
             marks: None,
+            decimals: None,
         }
     }
 
@@ -80,6 +105,13 @@ impl NumberParse {
             how: Parse::Pasted,
             ..Self::typed()
         }
+    }
+
+    /// For a value of `decimals` decimals ([`Self::decimals`]).
+    #[must_use]
+    pub const fn decimals(mut self, decimals: u8) -> Self {
+        self.decimals = Some(decimals);
+        self
     }
 
     /// An amount in `currency`.
@@ -122,8 +154,10 @@ pub enum ParseError {
         /// Where it is.
         at: u16,
     },
-    /// A grouping mark where the locale groups no digits, or a group of
-    /// the wrong size.
+    /// A grouping mark where the locale groups no digits, a group of the
+    /// wrong size, groups that start with a zero (`0.125` where `.` groups
+    /// is no 125), or a pasted mark that could group or be the decimal mark
+    /// where the locale uses it as neither.
     Grouping {
         /// The mark, or the end of the group that is the wrong size.
         at: u16,
@@ -968,12 +1002,24 @@ fn run(input: &str, locale: &Locale, opts: NumberParse, named: bool) -> Result<P
             Some(locale_kinds(locale, true)),
             Some(locale_kinds(locale, false)),
         ],
+        // A paste may be an amount the locale writes with money's marks.
+        None if opts.how == Parse::Pasted => [
+            Some(locale_kinds(locale, false)),
+            Some(locale_kinds(locale, true)),
+        ],
         None => [Some(locale_kinds(locale, false)), None],
     };
     if pairs[1] == pairs[0] {
         pairs[1] = None;
     }
     let fixed = opts.marks.is_some() || opts.how == Parse::Typed;
+    if !fixed {
+        let places = match opts.decimals {
+            None if money => locale.currency_digits(asked),
+            places => places.unwrap_or(MAX_SCALE),
+        };
+        pairs = told_roles(pairs, places);
+    }
     let parsed = |value| Parsed {
         value,
         currency: scan.currency,
@@ -992,7 +1038,8 @@ fn run(input: &str, locale: &Locale, opts: NumberParse, named: bool) -> Result<P
     }
     // Typed under the Arabic marks, the Latin marks in the same roles (`12.5`
     // as `12٫5`, from a Latin layout). Each pair reads every mark, so an
-    // input that mixes the two is refused.
+    // input that mixes the two is refused. Not pasted: some of these regions
+    // write the Latin marks the other way round, and the locale does not say.
     if opts.marks.is_none() && opts.how == Parse::Typed {
         for pair in pairs.into_iter().flatten().filter_map(latin_for_arabic) {
             match read(input, locale, scan, pair, fixed, (money, opts.how)) {
@@ -1017,6 +1064,40 @@ fn run(input: &str, locale: &Locale, opts: NumberParse, named: bool) -> Result<P
     Err(if incomplete { fail.incomplete() } else { fail })
 }
 
+/// `pairs` with the roles that decide nothing for a pasted lone mark taken
+/// out ([`pasted_roles`]): the decimal mark's, for a value of fewer than
+/// three decimals (`places`), as three digits follow the mark; and both of a
+/// mark that the one pair groups with and the other has for its decimal mark.
+fn told_roles(pairs: [Option<[u8; 2]>; 2], places: u8) -> [Option<[u8; 2]>; 2] {
+    let [first, second] = pairs;
+    let told = |own: [u8; 2], other: Option<[u8; 2]>| {
+        let [decimal, group] = own;
+        let [other_decimal, other_group] = other.unwrap_or(own);
+        [
+            if places < 3 || decimal == other_group {
+                NO_MARK
+            } else {
+                decimal
+            },
+            if group == other_decimal {
+                NO_MARK
+            } else {
+                group
+            },
+        ]
+    };
+    [
+        first.map(|own| told(own, second)),
+        second.map(|own| told(own, first)),
+    ]
+}
+
+/// Whether the body starts with a zero: with a mark after it, digits that
+/// no grouping writes.
+fn starts_with_zero(input: &str, scan: &Scan, zero: char) -> bool {
+    char_at(input, scan.body.0).and_then(|(c, _)| digit(c, zero)) == Some(0)
+}
+
 /// Whether [`read`]'s failure is a mark of neither of its pair's kinds,
 /// under fixed roles: the only character it refuses that more typing
 /// cannot complete.
@@ -1036,13 +1117,17 @@ fn read(
     sizes: (bool, Parse),
 ) -> Result<Fixed, Fail> {
     let marks = &scan.marks[..scan.count];
+    // A number with no mark, most of them, asks nothing more of its digits.
+    let zero_led = !marks.is_empty() && starts_with_zero(input, scan, locale.digits().zero());
     let (decimal, grouping_kind) = if fixed {
         (
             Some(decimal),
             (grouping_kind != NO_MARK).then_some(grouping_kind),
         )
     } else {
-        pasted_roles(marks, decimal, grouping_kind)
+        // One mark once could group where the groups it makes are valid ones.
+        let could_group = || !zero_led && check_groups(locale, scan, None, sizes).is_ok();
+        pasted_roles(marks, could_group, decimal, grouping_kind)
     };
     // Each mark's role: grouping marks, then at most one decimal mark.
     let mut decimal_index: Option<usize> = None;
@@ -1054,14 +1139,22 @@ fn read(
             }
             decimal_index = Some(i);
         } else if Some(mark.kind) != grouping_kind {
+            let fail = grouping(mark.at());
             return Err(if fixed {
                 character(mark.at())
+            } else if decimal.is_none() && grouping_kind.is_none() && scan.body_ends_input {
+                // A lone mark of no known role: more digits, or another
+                // mark, tell it (`1.234` of `1.234,56`).
+                fail.incomplete()
             } else {
-                grouping(mark.at())
+                fail
             });
         } else if decimal_index.is_some() {
             return Err(grouping(mark.at()));
         }
+    }
+    if zero_led && decimal_index != Some(0) {
+        return Err(grouping(marks[0].at()));
     }
     check_groups(locale, scan, decimal_index, sizes)?;
     let value = value(input, locale, scan, decimal_index)?;
@@ -1071,8 +1164,15 @@ fn read(
     }
 }
 
-/// The pasted rules: the decimal and grouping kinds among the body's marks.
-fn pasted_roles(marks: &[Mark], decimal: u8, grouping_kind: u8) -> (Option<u8>, Option<u8>) {
+/// The pasted rules ([`Parse::Pasted`]): the decimal and grouping kinds
+/// among the body's marks, neither for a mark whose role cannot be told.
+/// `could_group`: whether the marks, all grouping, make valid groups.
+fn pasted_roles(
+    marks: &[Mark],
+    could_group: impl Fn() -> bool,
+    decimal: u8,
+    grouping_kind: u8,
+) -> (Option<u8>, Option<u8>) {
     let Some(last) = marks.last().map(|m| m.kind) else {
         return (None, None);
     };
@@ -1085,10 +1185,12 @@ fn pasted_roles(marks: &[Mark], decimal: u8, grouping_kind: u8) -> (Option<u8>, 
         Some(_) => (None, Some(last)),
         // One kind, twice or more, or one that only groups: grouping.
         None if count(last) > 1 || !decimal_capable(last) => (None, Some(last)),
-        // One mark once: the locale's role, else a decimal mark.
+        // One mark once where no grouping writes one: the decimal mark.
+        None if !could_group() => (Some(last), None),
+        // Where a grouping writes one: the locale's role, or none.
         None if last == grouping_kind => (None, Some(last)),
         None if last == decimal => (Some(last), None),
-        None => (Some(last), None),
+        None => (None, None),
     }
 }
 

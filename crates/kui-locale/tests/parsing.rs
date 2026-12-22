@@ -4,8 +4,8 @@
 
 use kui_locale::testing::{FIXTURE_IDS, fixture};
 use kui_locale::{
-    Currency, FieldKind, Fixed, Fmt, Locale, Marks, NumberParse, ParseError, Parsed, Partial,
-    UTF8_MAX, check_partial, detect_marks, is_number_key, parse_number,
+    Currency, FieldKind, Fixed, Fmt, Locale, Marks, NumberParse, NumberStyle, ParseError, Parsed,
+    Partial, UTF8_MAX, check_partial, detect_marks, is_number_key, parse_number,
 };
 
 const EUR: Currency = Currency::code(*b"EUR");
@@ -270,6 +270,211 @@ fn partial_entries() {
             Partial::Invalid { at },
             "{text:?}"
         );
+    }
+}
+
+/// No grouping starts with a zero, so a mark after one never groups, and
+/// `0.125` is never 125. Typed where the mark groups, the text is refused
+/// at the mark, as soon as it is typed; pasted, a single `.` or `,` there
+/// is the decimal mark, as it is after more than three digits.
+#[test]
+fn a_mark_after_a_leading_zero_never_groups() {
+    let (de, en) = (locale("de_DE"), locale("en_US"));
+    let (typed, pasted) = (NumberParse::typed(), NumberParse::pasted());
+    let value = |text: &str, loc: &Locale, opts: NumberParse| {
+        parse_number(text, loc, opts).map(|p| p.value)
+    };
+    let read = |raw, scale| Ok(Fixed::new(raw, scale));
+    let refused = |at| Err(ParseError::Grouping { at });
+    for (text, loc, as_typed, as_pasted) in [
+        ("0.125", &de, refused(1), read(125, 3)),
+        ("0.125", &en, read(125, 3), read(125, 3)),
+        ("-0,125", &de, read(-125, 3), read(-125, 3)),
+        ("-0,125", &en, refused(2), read(-125, 3)),
+        ("0,500", &de, read(500, 3), read(500, 3)),
+        ("0,500", &en, refused(1), read(500, 3)),
+        ("1234.56", &de, refused(4), read(123_456, 2)),
+        ("1234.56", &en, read(123_456, 2), read(123_456, 2)),
+        ("1234,567", &en, refused(4), read(1_234_567, 3)),
+        ("\u{ff10}.125", &de, refused(3), read(125, 3)),
+        ("012.345", &de, refused(3), read(12_345, 3)),
+        ("0.000", &de, refused(1), read(0, 3)),
+        // A second mark leaves the zero's group a group, which is wrong
+        // however it is read.
+        ("0.125,5", &de, refused(1), refused(1)),
+        ("0.125.000", &de, refused(1), refused(1)),
+    ] {
+        assert_eq!(value(text, loc, typed), as_typed, "{text:?} typed");
+        assert_eq!(value(text, loc, pasted), as_pasted, "{text:?} pasted");
+        // A column of one such value decides its marks the same way.
+        if let Some(marks) = detect_marks(&[text]) {
+            assert_eq!(
+                value(text, loc, pasted.marks(marks)),
+                as_pasted,
+                "{text:?}: {marks:?}"
+            );
+        }
+    }
+    // An amount and a percentage too, and marks the caller gives.
+    assert_eq!(value("0.125 €", &de, typed.money(EUR)), refused(1));
+    assert_eq!(value("0.125 €", &de, pasted.money(EUR)), read(125, 3));
+    assert_eq!(value("0.125 %", &de, pasted), read(125, 5));
+    let given = pasted.marks(Marks {
+        decimal: ',',
+        grouping: Some('.'),
+    });
+    assert_eq!(value("0.125", &de, given), refused(1));
+    // While typing, the field is wrong at the mark and not three digits on.
+    for text in ["0.", "0.1", "0.12", "0.125"] {
+        assert_eq!(
+            check_partial(text, &de, typed),
+            Partial::Invalid { at: 1 },
+            "{text:?}"
+        );
+    }
+    assert!(matches!(check_partial("0", &de, typed), Partial::Valid(_)));
+    assert_eq!(check_partial("0,", &de, typed), Partial::Incomplete);
+    assert!(matches!(
+        check_partial("0,1", &de, typed),
+        Partial::Valid(_)
+    ));
+}
+
+/// A pasted lone mark that no grouping writes is the decimal mark in every
+/// region. One that could group takes the region's own role, in its numbers
+/// or its money, and where that is no answer the text is refused: it can
+/// mean two amounts.
+#[test]
+fn a_pasted_number_with_a_mark_of_no_known_role_is_refused() {
+    let pasted = NumberParse::pasted();
+    let value = |text: &str, loc: &Locale, opts: NumberParse| {
+        parse_number(text, loc, opts).map(|p| p.value)
+    };
+    let read = |raw, scale| Ok(Fixed::new(raw, scale));
+    let refused = Err(ParseError::Grouping { at: 1 });
+    for (id, text, want) in [
+        // Not before exactly three digits: no grouping, whatever the region
+        // groups with.
+        ("de_DE", "12.50", read(1250, 2)),
+        ("en_US", "12,50", read(1250, 2)),
+        ("en_IN", "12,50", read(1250, 2)),
+        ("de_DE", "1.2345", read(12_345, 4)),
+        ("de_DE", ".5", read(5, 1)),
+        ("ar_EG", "12.50", read(1250, 2)),
+        // The region's own role, for its decimal mark too.
+        ("de_DE", "1.234", read(1234, 0)),
+        ("de_DE", "1,234", read(1234, 3)),
+        ("en_US", "1,234", read(1234, 0)),
+        ("en_US", "1.234", read(1234, 3)),
+        ("de_CH", "1.234", read(1234, 3)),
+        // Austria groups its numbers with a space and its money with `.`.
+        ("de_AT", "1.234", read(1234, 0)),
+        // No role there: 1234 or 1.234. Under Arabic marks the locale does
+        // not say how its region writes the Latin ones.
+        ("ar_EG", "1,234", refused),
+        ("ar_EG", "1.234", refused),
+        ("de_CH", "1,234", refused),
+        ("fr_FR", "1.234", refused),
+        ("sv_SE", "1.234", refused),
+    ] {
+        let loc = locale(id);
+        assert_eq!(value(text, &loc, pasted), want, "{id} {text:?}");
+        // As money the same, but for a decimal mark before three digits:
+        // the currencies here have two decimals. A field of three has it.
+        let own = pasted.money(loc.currency());
+        let three = want == read(1234, 3);
+        let as_money = if three { refused } else { want };
+        assert_eq!(value(text, &loc, own), as_money, "{id} {text:?} as money");
+        let fine = value(text, &loc, own.decimals(3));
+        assert_eq!(fine, want, "{id} {text:?} as money of three decimals");
+        let coarse = value(text, &loc, pasted.decimals(2));
+        assert_eq!(coarse, as_money, "{id} {text:?} of two decimals");
+    }
+    // With its sign, in the region's currency or another asked for, and in
+    // a currency of three decimals.
+    let de = locale("de_DE");
+    let kwd = Currency::code(*b"KWD");
+    for (text, currency, want) in [
+        ("1,234 €", EUR, refused),
+        ("$1,234", USD, Err(ParseError::Grouping { at: 2 })),
+        ("1.234 €", EUR, read(1234, 0)),
+        ("1,23 €", EUR, read(123, 2)),
+        ("0,125 €", EUR, read(125, 3)),
+        ("1.234,567 €", EUR, read(1_234_567, 3)),
+        ("KWD 1,234", kwd, read(1234, 3)),
+    ] {
+        let opts = pasted.money(currency);
+        assert_eq!(value(text, &de, opts), want, "{text:?}");
+    }
+    // A plain field too, when the text names a currency.
+    assert_eq!(value("1,234 €", &de, pasted), refused);
+    // Numbers and money that give one mark opposite roles: no answer.
+    let (torn, _) = Locale::builder()
+        .marks('.', ',')
+        .money_marks(',', '.')
+        .build();
+    for text in ["1.234", "1,234"] {
+        for opts in [pasted, pasted.money(EUR), pasted.money(EUR).decimals(3)] {
+            assert_eq!(value(text, &torn, opts), refused, "{text:?} {opts:?}");
+        }
+    }
+    assert_eq!(value("1,234.5", &torn, pasted), read(12_345, 1));
+    assert_eq!(value("12,50", &torn, pasted), read(1250, 2));
+    // Another mark or more digits tell the role: no end of the typing.
+    assert_eq!(
+        check_partial("1.234", &locale("fr_FR"), pasted),
+        Partial::Incomplete
+    );
+    assert!(matches!(
+        check_partial("1.234 €", &locale("fr_FR"), pasted.money(EUR)),
+        Partial::Invalid { .. }
+    ));
+    // Groups are the region's own sizes, beside threes.
+    let (fours, _) = Locale::builder()
+        .grouping(NumberStyle::Decimal, 4, 0)
+        .build();
+    let written = Fmt::number(Fixed::new(12_345, 0))
+        .figure(&fours)
+        .to_string();
+    assert_eq!(written, "1,2345");
+    assert_eq!(value(&written, &fours, pasted), read(12_345, 0));
+    assert_eq!(value("1,234", &fours, pasted), read(1234, 0));
+    assert_eq!(value("12,50", &fours, pasted), read(1250, 2));
+    // In every region: a leading zero is never a group, typed or pasted,
+    // and what the region writes for a value is read back as it.
+    for id in FIXTURE_IDS {
+        let loc = locale(id);
+        let own = loc.grouping();
+        if !matches!(own, '.' | ',' | '\0') {
+            let text = format!("0{own}125");
+            for opts in [pasted, NumberParse::typed()] {
+                assert_eq!(value(&text, &loc, opts), refused, "{id} {text:?} {opts:?}");
+            }
+        }
+        for text in ["0.125", "0,125"] {
+            assert_eq!(value(text, &loc, pasted), read(125, 3), "{id} {text:?}");
+            let typed = value(text, &loc, NumberParse::typed());
+            assert!(
+                typed == read(125, 3) || typed.is_err(),
+                "{id} {text:?} typed: {typed:?}"
+            );
+        }
+        for (raw, scale) in [
+            (125, 3),
+            (1250, 2),
+            (1234, 0),
+            (1234, 3),
+            (123_450, 2),
+            (-1_234_567, 3),
+            (1_234_567_890, 2),
+        ] {
+            let written = Fmt::number(Fixed::new(raw, scale)).figure(&loc).to_string();
+            assert_eq!(
+                value(&written, &loc, pasted),
+                read(raw, scale),
+                "{id} {written:?}"
+            );
+        }
     }
 }
 
