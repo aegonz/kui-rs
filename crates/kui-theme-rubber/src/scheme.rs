@@ -60,7 +60,7 @@ const fn dark_titanium_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::DangerSoft as usize] = danger.fade(0.12);
     c[T::ScrollTrack as usize] = Srgb::hex(0x0a_0c_0f);
     c[T::ScrollThumb as usize] = Srgb::hex(0x27_2c_36);
-    c[T::ScrollThumbHover as usize] = Srgb::hex(0x36_3e_4d);
+    c[T::ScrollThumbHover as usize] = Srgb::hex(0x55_61_7a);
     c[T::ChartGrid as usize] = Srgb::white(0.05);
     c[T::ChartText as usize] = Srgb::hex(0x8b_94_a4);
     c[T::ChartMean as usize] = Srgb::hex(0x38_bd_f8);

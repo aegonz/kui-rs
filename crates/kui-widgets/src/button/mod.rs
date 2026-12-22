@@ -484,7 +484,7 @@ impl Interaction {
 }
 
 /// Whether `at` is in a box of `size` at the origin.
-fn inside(at: Point, size: Size) -> bool {
+pub(crate) fn inside(at: Point, size: Size) -> bool {
     at.x >= 0.0 && at.y >= 0.0 && at.x < size.width && at.y < size.height
 }
 

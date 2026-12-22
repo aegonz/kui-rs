@@ -1,6 +1,7 @@
 //! The form controls can be seen: a fill stands out from its groove, a
-//! switch's knob from what it stands on, and a radio button's dot from its
-//! face, by 3 to 1 at least (WCAG 2.2, success criterion 1.4.11), in every
+//! switch's knob from what it stands on, a radio button's dot from its
+//! face, and a scroll bar's thumb from its track once the pointer is on it,
+//! by 3 to 1 at least (WCAG 2.2, success criterion 1.4.11), in every
 //! feel, scheme and palette the two themes ship. Computed from the shipped
 //! recipes and colours, so a later colour cannot hide a bar: a meter over
 //! its limit once filled at 1.0 to 1 and looked empty.
@@ -180,6 +181,19 @@ fn a_radio_buttons_dot_stands_out_from_its_face() {
             let dot = shown.value(circle.look(state).ink);
             let ratio = ratio(dot, face[face.len() / 2]);
             assert!(ratio >= LEAST, "{}, {state:?}: {ratio:.2}", shown.name);
+        }
+    }
+}
+
+/// A scroll bar that the pointer is over, or holds: the thumb from its
+/// track. (At rest it is quieter: nobody reaches for it.)
+#[test]
+fn a_thumb_stands_out_from_its_track_under_the_pointer() {
+    for shown in every_look() {
+        let looks = shown.feel.bar_looks();
+        for (name, look) in [("over", looks.hover), ("held", looks.pressed)] {
+            let ratio = ratio(shown.value(look.thumb), shown.value(look.track));
+            assert!(ratio >= LEAST, "{}, {name}: {ratio:.2}", shown.name);
         }
     }
 }

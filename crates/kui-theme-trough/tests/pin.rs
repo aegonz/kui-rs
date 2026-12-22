@@ -16,7 +16,7 @@ use kui_theme_trough::{
 use kui_widgets::{Feel, Finish, Part, panels, probe};
 
 /// The hash of [`dump`]'s text.
-const PIN: u64 = 0xE94E_CBDC_6766_459A;
+const PIN: u64 = 0x6BB5_33B9_573D_EBCD;
 
 /// FNV-1a, 64 bits.
 const fn fnv1a(bytes: &[u8]) -> u64 {
@@ -63,6 +63,7 @@ fn dump() -> String {
         let (scroll, still) = (feel.scroll_metrics(), feel.is_still());
         writeln!(out, "{name} scroll {scroll:?} still {still}")
             .expect("a String takes every write");
+        writeln!(out, "{name} bar {:?}", feel.bar_looks()).expect("a String takes every write");
         let (popup, reach) = (feel.popup_metrics(), feel.popup_shadow_reach());
         writeln!(out, "{name} popup {popup:?} reach {reach}").expect("a String takes every write");
     }
@@ -89,7 +90,7 @@ fn shipped_looks_are_pinned() {
     let per_part = 2 * Finish::ALL.len() + 1;
     assert_eq!(
         dump.lines().count(),
-        3 * (parts().len() * per_part + 2) + 4 + 7,
+        3 * (parts().len() * per_part + 3) + 4 + 7,
         "every part, finish, scheme and palette is in the text"
     );
     let hash = fnv1a(dump.as_bytes());

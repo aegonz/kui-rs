@@ -27,7 +27,8 @@ use kui_types::Color;
 
 use crate::catalog::Catalog;
 use crate::feel::{
-    EMPTY, FINISHES, Feel, Finish, Layout, Part, PopupMetrics, Recipe, RowSource, ScrollMetrics,
+    BarLooks, EMPTY, FINISHES, Feel, Finish, Layout, Part, PopupMetrics, Recipe, RowSource,
+    ScrollMetrics,
 };
 use crate::icon::{Glyph, GlyphRoles, IconSize};
 use crate::theme::{self, AccentBlock, ChromeBlock, Colour, Palette, Scheme, Token};
@@ -152,6 +153,9 @@ kui_core::state! {
         layouts: [Box<[Local<LayoutRef>]>; 256],
         /// Scrollbar track/thumb geometry metrics for this feel.
         scroll: Local<ScrollMetrics>,
+        /// How a scroll bar answers the pointer ([`Feel::bar_looks`]): a
+        /// cell of its own, which only the bars' Paint reads.
+        bar: Local<BarLooks>,
         /// The feel's pop-up metrics ([`Feel::popup_metrics`]).
         popup: Local<PopupMetrics>,
         /// The feel's icons ([`Feel::glyphs`]).
@@ -330,6 +334,11 @@ impl Scope {
         *rd.local(&self.scroll)
     }
 
+    /// The held feel's scroll bar looks, read in `rd`'s lane.
+    fn bar_looks<'f, L: Lane>(&'f self, rd: &Rd<'f, L>) -> BarLooks {
+        *rd.local(&self.bar)
+    }
+
     /// Pop-up metrics for the held feel, read in `rd`'s lane: a feel switch
     /// that changes them re-runs that lane.
     #[must_use]
@@ -373,6 +382,7 @@ impl Scope {
             paint,
             layouts,
             scroll: cx.local(feel.scroll_metrics()),
+            bar: cx.local(feel.bar_looks()),
             popup: cx.local(feel.popup_metrics()),
             glyphs: cx.local(GlyphsRef(feel.glyphs())),
             held_feel: Untracked::new(feel),
@@ -435,6 +445,10 @@ impl Scope {
         let next_scroll = feel.scroll_metrics();
         if prev.scroll_metrics() != next_scroll {
             self.scroll.set(marks, next_scroll);
+        }
+        let next_bar = feel.bar_looks();
+        if prev.bar_looks() != next_bar {
+            self.bar.set(marks, next_bar);
         }
         let next_popup = feel.popup_metrics();
         if prev.popup_metrics() != next_popup {
@@ -778,6 +792,15 @@ impl Look {
         match self.source {
             Source::Scope { id, .. } => rd.state(id).scroll_metrics(rd),
             Source::Sealed { feel, .. } => feel.0.scroll_metrics(),
+            Source::Bare { .. } => panic_bare_theme(),
+        }
+    }
+
+    /// The held feel's scroll bar looks, read in `rd`'s lane.
+    pub(crate) fn bar_looks<L: Lane>(self, rd: &Rd<'_, L>) -> BarLooks {
+        match self.source {
+            Source::Scope { id, .. } => rd.state(id).bar_looks(rd),
+            Source::Sealed { feel, .. } => feel.0.bar_looks(),
             Source::Bare { .. } => panic_bare_theme(),
         }
     }

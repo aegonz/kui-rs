@@ -27,7 +27,7 @@ use kui_records::{
 };
 use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, StyleId, TextStyle};
 use kui_types::Color;
-use kui_widgets::feel::{Recipe, ScrollMetrics};
+use kui_widgets::feel::{BarLook, BarLooks, Recipe, ScrollMetrics};
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
     Button, ButtonBody, Component, Elevation, Feel, FeelId, Finish, Label, Palette, PaletteId,
@@ -58,6 +58,14 @@ static ALT_FEEL: Feel = kui_widgets::probe::FEEL
         thickness: 8.0,
         inset: 3.0,
         min_thumb: 28.0,
+    })
+    .with_bar_looks(BarLooks {
+        hover: BarLook {
+            // More than its margin: the bar grows by the margin.
+            grow: 100.0,
+            ..BarLooks::DEFAULT.hover
+        },
+        ..BarLooks::DEFAULT
     });
 
 const CAP: DeltaCapacity = DeltaCapacity {
@@ -4203,4 +4211,441 @@ fn a_fraction_with_nothing_to_scroll_on_its_axis_moves_nothing() {
         [0.0, 50.0],
         "the start-up offset survives"
     );
+}
+
+// =============================================================================
+// The bar answers the pointer: over it, held, and at rest again
+// =============================================================================
+
+/// A bar of [`mount_bar_content`] (560 points in a 220 by 140 port): its
+/// strip is x = [212, 220), the thumb y = [2, 36), the track below it.
+struct Pointed {
+    phases: Phases,
+    themes: Themes,
+    scroll: StateId<ScrollState>,
+    model: StateId<BarContentModel>,
+    delta: FrameDelta,
+    pending: Pending,
+    origin: [f32; 2],
+}
+
+/// Only the bar's Paint.
+const BAR_ALONE: [u64; 5] = [0, 0, 0, 1, 0];
+
+impl Pointed {
+    fn new() -> Self {
+        let (phases, themes, _, scroll, model, _) = mount_bar_content(560.0, true, 0.0, false);
+        Self::over(phases, themes, scroll, model)
+    }
+
+    /// The window that `phases` runs, already drawn once.
+    fn over(
+        phases: Phases,
+        themes: Themes,
+        scroll: StateId<ScrollState>,
+        model: StateId<BarContentModel>,
+    ) -> Self {
+        let origin = window_origin(&phases, nodes_of::<ScrollBarBody>(&phases)[0]);
+        Self {
+            phases,
+            themes,
+            scroll,
+            model,
+            delta: FrameDelta::with_capacity(CAP),
+            pending: Pending::new(),
+            origin,
+        }
+    }
+
+    /// The window's point at (`x`, `y`) in the bar.
+    fn at(&self, x: f32, y: f32) -> Point {
+        Point::new(self.origin[0] + x, self.origin[1] + y)
+    }
+
+    /// `inputs`, then a frame: its visits.
+    fn send(&mut self, inputs: &[Input]) -> [u64; 5] {
+        let (visits, _) = send_inputs(&mut self.phases, &mut self.pending, &mut self.delta, inputs);
+        lane_counts(visits)
+    }
+
+    fn write(&mut self, write: impl FnOnce(&mut BarContentModel, &mut Marks)) {
+        let _ = self.phases.lease().update(self.model, write);
+        step_frame(&mut self.phases, &mut self.delta, false);
+    }
+
+    /// The bar's track and thumb, as it draws them now.
+    fn quads(&self) -> [QuadRec; 2] {
+        let bar = nodes_of::<ScrollBarBody>(&self.phases)[0];
+        let (quads, _) = segment_records(&replay_delta(&self.phases), bar);
+        quads[..].try_into().expect("a track and a thumb")
+    }
+
+    /// Whether the thumb is drawn in `token`.
+    fn thumb_is(&self, token: Token) -> bool {
+        self.quads()[1].fill_paint() == Some(self.themes.look().paint(token))
+    }
+
+    /// Nothing but the bar at rest, as a window the pointer never touched
+    /// draws it.
+    fn at_rest(&self) -> bool {
+        self.quads() == Self::new().quads()
+    }
+}
+
+/// The pointer comes onto the thumb: the next frame paints it in the
+/// theme's hover colour, and paints nothing else. It leaves: at rest, as a
+/// fresh window draws it. Moves along the strip repaint nothing.
+#[test]
+fn the_bar_lights_under_the_pointer_and_repaints_alone() {
+    let mut w = Pointed::new();
+    assert!(w.thumb_is(Token::ScrollThumb), "at rest");
+    let (thumb, track) = (w.at(215.0, 12.0), w.at(215.0, 100.0));
+    assert_eq!(w.send(&[move_to(thumb)]), BAR_ALONE);
+    assert!(w.thumb_is(Token::ScrollThumbHover));
+    assert_eq!(w.phases.recheck_paint(), []);
+    assert_eq!(w.send(&[move_to(track)]), [0; 5], "still over the bar");
+    let away = w.at(100.0, 50.0);
+    assert_eq!(w.send(&[move_to(away)]), BAR_ALONE);
+    assert!(w.at_rest());
+    assert_eq!(w.send(&[]), [0; 5], "a still window draws nothing");
+}
+
+/// Held, the thumb keeps its pressed look, also with the pointer off the
+/// strip, and rests in the frame of the up; let go over the strip, it goes
+/// back to the hover look.
+#[test]
+fn a_held_thumb_looks_held_until_the_up() {
+    let mut w = Pointed::new();
+    let (thumb, away) = (w.at(215.0, 12.0), w.at(100.0, 60.0));
+    let _ = w.send(&[move_to(thumb), down(thumb)]);
+    assert!(w.thumb_is(Token::Muted), "held");
+    assert_eq!(w.phases.recheck_paint(), []);
+    let _ = w.send(&[move_to(away)]);
+    assert!(w.thumb_is(Token::Muted), "held off the strip");
+    let _ = w.send(&[up(away)]);
+    assert!(w.thumb_is(Token::ScrollThumb), "at rest at the up");
+    let _ = w.send(&[move_to(thumb), down(thumb), up(thumb)]);
+    assert!(w.thumb_is(Token::ScrollThumbHover), "let go over it");
+
+    let _ = w.send(&[down(thumb)]);
+    let cancel = Input::Cancel {
+        stamp: Stamp::at(Instant::now()),
+    };
+    let _ = w.send(&[cancel]);
+    assert!(w.thumb_is(Token::ScrollThumbHover), "a cancel ends it");
+}
+
+/// A press on the track shows too, for as long as it is held; one on the
+/// strip past the track, which moves nothing, does not.
+#[test]
+fn a_press_on_the_track_shows_until_its_up() {
+    let mut w = Pointed::new();
+    let track = w.at(215.0, 100.0);
+    let _ = w.send(&[move_to(track), down(track)]);
+    assert!(w.thumb_is(Token::Muted), "the track is pressed");
+    let _ = w.send(&[up(track)]);
+    assert!(w.thumb_is(Token::ScrollThumbHover));
+    let margin = w.at(215.0, 1.0);
+    let _ = w.send(&[down(margin)]);
+    assert!(!w.thumb_is(Token::Muted), "the margin is no track");
+    let _ = w.send(&[up(margin)]);
+}
+
+/// A scroll under a still pointer moves the thumb and repaints nothing:
+/// the whole strip is the bar's, wherever its thumb is.
+#[test]
+fn a_scroll_under_the_pointer_repaints_nothing() {
+    let mut w = Pointed::new();
+    let thumb = w.at(215.0, 12.0);
+    let _ = w.send(&[move_to(thumb)]);
+    let [.., paint, _] = w.send(&[wheel(0.0, -200.0, WheelPhase::None)]);
+    assert!(offset_of(&mut w.phases, w.scroll)[1] > 0.0, "it scrolled");
+    assert_eq!(paint, 0);
+    assert!(w.thumb_is(Token::ScrollThumbHover), "the thumb went on");
+}
+
+/// Under the pointer the bar grows toward the port's edge, inside its
+/// strip, and the strip that takes the pointer stays what it was.
+#[test]
+fn a_wider_bar_stays_inside_the_strip_that_takes_the_pointer() {
+    let mut w = Pointed::new();
+    let strip = |w: &mut Pointed| {
+        let grip = nodes_of::<ScrollGripBody>(&w.phases)[0];
+        let points = [211.5, 212.0, 219.5].map(|x| w.at(x, 50.0));
+        points.map(|at| w.phases.hit(at) == Some(grip))
+    };
+    let edges = |w: &Pointed| w.quads().map(|quad| [quad.rect[0], quad.rect[2]]);
+    assert_eq!(strip(&mut w), [false, true, true]);
+    assert_eq!(edges(&w), [[212.0, 218.0]; 2]);
+    let thumb = w.at(215.0, 12.0);
+    let _ = w.send(&[move_to(thumb)]);
+    assert_eq!(edges(&w), [[212.0, 219.0]; 2], "a point toward the edge");
+    assert_eq!(strip(&mut w), [false, true, true], "over it");
+    let _ = w.send(&[down(thumb)]);
+    assert_eq!(strip(&mut w), [false, true, true], "and held");
+}
+
+/// A bar that goes while the pointer is over it, or holds it, is at rest
+/// when it comes back, whether it unmounts or only hides; if the pointer
+/// is over it then, it lights as any other.
+#[test]
+fn a_bar_that_comes_back_is_at_rest() {
+    let toggled = |m: &mut BarContentModel, marks: &mut Marks, on: bool| {
+        m.scrollbar.set(marks, on);
+    };
+    let hidden = |m: &mut BarContentModel, marks: &mut Marks, on: bool| {
+        m.content_h.set(marks, if on { 560.0 } else { 100.0 });
+    };
+    type Turn<'a> = &'a dyn Fn(&mut BarContentModel, &mut Marks, bool);
+    let turns: [(&str, Turn<'_>); 2] = [("unmounted", &toggled), ("hidden", &hidden)];
+    for (name, turn) in turns {
+        for held in [false, true] {
+            let mut w = Pointed::new();
+            let (thumb, away) = (w.at(215.0, 12.0), w.at(100.0, 60.0));
+            let _ = w.send(&[move_to(thumb)]);
+            if held {
+                let _ = w.send(&[down(thumb)]);
+            }
+            w.write(|m, marks| turn(m, marks, false));
+            let _ = w.send(&[move_to(away), up(away)]);
+            w.write(|m, marks| turn(m, marks, true));
+            assert!(w.at_rest(), "{name}, held {held}: the pointer is away");
+            let _ = w.send(&[move_to(thumb)]);
+            assert!(
+                w.thumb_is(Token::ScrollThumbHover),
+                "{name}, held {held}: control, it still answers"
+            );
+        }
+    }
+}
+
+kui_core::state! {
+    struct AxesModel {
+        axes: Local<ScrollAxes>,
+    }
+}
+
+#[derive(PartialEq)]
+struct AxesScreen {
+    scroll: StateId<ScrollState>,
+    model: StateId<AxesModel>,
+}
+
+impl Component for AxesScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let axes = *ui.read(&ui.state(self.model).axes);
+        ui.sized(SizedBox::fixed(Size::new(200.0, 200.0)))
+            .show(|ui| {
+                ui.scroll(self.scroll)
+                    .axes(axes)
+                    .scrollbar(true)
+                    .show(|ui| {
+                        ui.add(kui_widgets::Spacer::fixed(Size::new(600.0, 600.0)));
+                    });
+            });
+    }
+}
+
+/// Dropping an axis unmounts its grip under the pointer while the bar lives
+/// on: the grip's last `Leave` still tells the bar, so the axis is at rest
+/// when it comes back.
+#[test]
+fn an_axis_dropped_under_the_pointer_comes_back_at_rest() {
+    let (cfg, _) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(240, 240, 1.0);
+    let mut lease = unrooted.lease();
+    let themes = THEME.install(&mut lease);
+    let scroll = lease.insert_state(|cx| ScrollState::at(cx, 0.0, 0.0));
+    let model = lease.insert_state(|cx| AxesModel {
+        axes: cx.local(ScrollAxes::Both),
+    });
+    let mut phases = unrooted.root(themes.root(AxesScreen { scroll, model }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    step_frame(&mut phases, &mut delta, true);
+    let bar = nodes_of::<ScrollBarBody>(&phases)[0];
+    let thumbs = |phases: &Phases| -> Vec<bool> {
+        let hover = Some(themes.look().paint(Token::ScrollThumbHover));
+        let (quads, _) = segment_records(&replay_delta(phases), bar);
+        // The tracks first, then the thumbs.
+        let thumbs = quads.iter().skip(quads.len() / 2);
+        thumbs.map(|quad| quad.fill_paint() == hover).collect()
+    };
+    let [x, y] = window_origin(&phases, bar);
+    let over = Point::new(x + 195.0, y + 50.0);
+    send_inputs(&mut phases, &mut pending, &mut delta, &[move_to(over)]);
+    assert_eq!(thumbs(&phases), [true, false], "the vertical bar alone");
+    // The bottom strip lights the horizontal bar, which grows downward.
+    let edges = |phases: &Phases| {
+        let (quads, _) = segment_records(&replay_delta(phases), bar);
+        let [_, track, _, thumb] = quads[..] else {
+            panic!("two tracks and two thumbs: {quads:?}");
+        };
+        [track, thumb].map(|quad| [quad.rect[1], quad.rect[3]])
+    };
+    let rest = edges(&phases);
+    let below = Point::new(x + 50.0, y + 195.0);
+    send_inputs(&mut phases, &mut pending, &mut delta, &[move_to(below)]);
+    assert_eq!(thumbs(&phases), [false, true], "the horizontal bar alone");
+    let lit = rest.map(|[top, bottom]| [top, bottom + 1.0]);
+    assert_eq!(edges(&phases), lit, "a point toward the edge");
+    send_inputs(&mut phases, &mut pending, &mut delta, &[move_to(over)]);
+    assert_eq!((thumbs(&phases), edges(&phases)), (vec![true, false], rest));
+    let mut set = |phases: &mut Phases, axes: ScrollAxes| {
+        let _ = phases.lease().update(model, |m, marks| {
+            m.axes.set(marks, axes);
+        });
+        step_frame(phases, &mut delta, false);
+    };
+    set(&mut phases, ScrollAxes::Horizontal);
+    assert_eq!(nodes_of::<ScrollBarBody>(&phases), [bar], "the same bar");
+    let mut away = FrameDelta::with_capacity(CAP);
+    let off = Point::new(x + 60.0, y + 60.0);
+    send_inputs(&mut phases, &mut pending, &mut away, &[move_to(off)]);
+    set(&mut phases, ScrollAxes::Both);
+    assert_eq!(thumbs(&phases), [false, false], "at rest");
+}
+
+/// Primary and secondary both held, and the primary comes up off the strip:
+/// the bar rests while the other keeps the pointer, and lights as soon as
+/// the pointer is back over it, though no hover says so.
+#[test]
+fn a_second_button_never_leaves_the_bar_dark_or_lit() {
+    let mut w = Pointed::new();
+    let (thumb, away) = (w.at(215.0, 12.0), w.at(100.0, 60.0));
+    let _ = w.send(&[move_to(thumb), down(thumb), secondary(true, thumb)]);
+    let _ = w.send(&[move_to(away), up(away)]);
+    assert!(w.thumb_is(Token::ScrollThumb), "let go off the strip");
+    let _ = w.send(&[move_to(w.at(215.0, 100.0))]);
+    assert!(w.thumb_is(Token::ScrollThumbHover), "back over it");
+    let _ = w.send(&[secondary(false, w.at(215.0, 100.0))]);
+    assert!(w.thumb_is(Token::ScrollThumbHover), "and after the last up");
+
+    let mut w = Pointed::new();
+    let _ = w.send(&[move_to(thumb), down(thumb), secondary(true, thumb)]);
+    let _ = w.send(&[up(thumb)]);
+    assert!(w.thumb_is(Token::ScrollThumbHover), "let go on it");
+    let _ = w.send(&[move_to(away)]);
+    assert!(w.thumb_is(Token::ScrollThumb), "gone from it");
+    let _ = w.send(&[secondary(false, away)]);
+    assert!(w.at_rest());
+}
+
+/// A bar grows no further than its margin, whatever its feel asks for, so it
+/// stays inside the strip that takes the pointer.
+#[test]
+fn a_bar_grows_no_further_than_its_margin() {
+    let (phases, themes, _, scroll, model, _) = mount_bar_content(560.0, true, 0.0, true);
+    let mut w = Pointed::over(phases, themes, scroll, model);
+    let edges = |w: &Pointed| w.quads().map(|quad| [quad.rect[0], quad.rect[2]]);
+    let rest = edges(&w);
+    let [left, right] = rest[0];
+    assert_eq!(right - left, 8.0);
+    let middle = w.at(0.5 * (left + right), 12.0);
+    let _ = w.send(&[move_to(middle)]);
+    let wide = rest.map(|[left, right]| [left, right + 3.0]);
+    assert_eq!(edges(&w), wide, "by its margin, 3 points");
+}
+
+kui_core::state! {
+    struct Pane {
+        shown: Local<bool>,
+    }
+}
+
+/// A pane that can hide, as a page that sleeps does, beside a node that
+/// takes presses and never captures one.
+struct Hiding {
+    view: Option<Root<BarContentScreen>>,
+    pane: StateId<Pane>,
+}
+
+/// Where the node beside the pane begins.
+const BESIDE: f32 = 240.0;
+
+impl Body for Hiding {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        if let Some(view) = self.view.take() {
+            let me = cx.node();
+            let spec = MountSpec::new(NodeKind::of(CatalogId::TEST, 27));
+            cx.mount(Some(me), At::End, spec, view).expect("the view");
+            let spec = MountSpec {
+                flags: NodeFlags::POINTER,
+                ..MountSpec::new(NodeKind::of(CatalogId::TEST, 28))
+            };
+            cx.mount(Some(me), At::End, spec, Beside).expect("beside");
+        }
+    }
+
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let all = cx.constraints();
+        let view = cx.first_child().expect("the view");
+        let beside = cx.next_sibling(view).expect("beside");
+        if *rd.local(&rd.state(self.pane).shown) {
+            let _ = cx.measure(view, all);
+        }
+        let _ = cx.measure(beside, Constraints::tight(Size::new(60.0, 60.0)));
+        all.max
+    }
+
+    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let view = cx.first_child().expect("the view");
+        let beside = cx.next_sibling(view).expect("beside");
+        if *rd.local(&rd.state(self.pane).shown) {
+            cx.place(view, 0.0, 0.0);
+        }
+        cx.place(beside, BESIDE, 0.0);
+    }
+}
+
+/// Takes nothing: it is only what a press meets first.
+struct Beside;
+
+impl Body for Beside {}
+
+/// The other button went down on something else first, so the press is that
+/// node's: when the pane hides in mid-drag, the core ends the grip's capture
+/// and sends no Cancel. Shown again, the bar is not held, and a move along
+/// the strip scrolls nothing.
+#[test]
+fn a_bar_hidden_while_held_lets_go() {
+    let (cfg, _) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 220, 1.0);
+    let mut lease = unrooted.lease();
+    let themes = THEME.install(&mut lease);
+    let scroll = lease.insert_state(|cx| ScrollState::at(cx, 0.0, 0.0));
+    let model = lease.insert_state(|cx| BarContentModel {
+        content_h: cx.local(560.0),
+        scrollbar: cx.local(true),
+    });
+    let pane = lease.insert_state(|cx| Pane {
+        shown: cx.local(true),
+    });
+    let view = themes.root(BarContentScreen { scroll, model });
+    let mut phases = unrooted.root(Hiding {
+        view: Some(view),
+        pane,
+    });
+    step_frame(&mut phases, &mut FrameDelta::with_capacity(CAP), true);
+    let mut w = Pointed::over(phases, themes, scroll, model);
+    let show = |w: &mut Pointed, on: bool| {
+        let _ = w.phases.lease().update(pane, |pane, marks| {
+            pane.shown.set(marks, on);
+        });
+        let _ = w.send(&[]);
+    };
+    let (thumb, beside) = (w.at(215.0, 12.0), Point::new(BESIDE + 30.0, 30.0));
+    let _ = w.send(&[move_to(beside), secondary(true, beside)]);
+    let _ = w.send(&[move_to(thumb), down(thumb)]);
+    assert!(w.thumb_is(Token::Muted), "control: held");
+    show(&mut w, false);
+    show(&mut w, true);
+    assert!(!w.thumb_is(Token::Muted), "nothing is held any more");
+    let _ = w.send(&[up(beside), secondary(false, beside)]);
+    let _ = w.send(&[move_to(thumb), move_to(w.at(215.0, 90.0))]);
+    assert_eq!(offset_of(&mut w.phases, w.scroll), [0.0, 0.0]);
+    let _ = w.send(&[move_to(beside)]);
+    assert!(w.thumb_is(Token::ScrollThumb), "and at rest away from it");
 }

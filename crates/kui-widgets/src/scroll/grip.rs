@@ -42,6 +42,18 @@
 //! window wakes for nothing. Either way the grip keeps its press (the down,
 //! the up, and the click, drag start or long press it makes) from the page.
 //!
+//! **What the bar shows of it.** The grip draws nothing; it tells its bar
+//! ([`super::ScrollBarBody`]) when the pointer comes over the strip or
+//! leaves it, and when a press on the thumb or the track begins and ends
+//! ([`BarTouch`]), and the bar repaints alone, in the theme's look for it
+//! ([`crate::feel::BarLook`]). The whole strip is the bar's for this, as it
+//! is for a press: a scroll that moves the thumb under a still pointer
+//! changes no look and repaints nothing. A press shows until its up or a
+//! cancel, wherever the pointer goes, also once a page has nothing left to
+//! move. A grip that goes (its bar hides, the scroll unmounts, an axis is
+//! dropped) hears the pointer leave and says so, so a bar that comes back
+//! is at rest until the pointer is over it again.
+//!
 //! A handler reads the model as it stands through the lease: the extent the
 //! last frame placed, and the position as the last write left it (a wheel
 //! earlier in the same input batch included).
@@ -52,19 +64,24 @@ use std::time::{Duration, Instant};
 
 use kui_core::input::{Button, Event, Handled, Modifiers, Point};
 use kui_core::layout::{Axis, Constraints, Size};
-use kui_core::node::{MountSpec, NodeFlags, RecordReserve};
-use kui_core::phase::{Body, EventCx, Lease, MeasureCx, PlaceCx, PropsCx, Rd, StateId, lane};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, RecordReserve};
+use kui_core::phase::{
+    Body, EventCx, Lease, MeasureCx, PAINT, PlaceCx, PropsCx, Rd, StateId, lane,
+};
 
+use crate::button::inside;
 use crate::feel::ScrollMetrics;
 use crate::kinds;
 use crate::look::{WidgetInput, WidgetProps};
 use crate::non_negative;
 
 use super::{
-    BarAxis, BarGeometry, ScrollAt, ScrollAxes, ScrollKey, ScrollModel, ScrollState, ScrollStep,
-    bars, scroll_step,
+    BarAxis, BarGeometry, BarTouch, ScrollAt, ScrollAxes, ScrollBarBody, ScrollKey, ScrollModel,
+    ScrollState, ScrollStep, bars, scroll_step,
 };
 
+/// The Paint lane, marked on the bar when its touch changes.
+const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
 /// How long a press on the track is held before it pages again.
 const FIRST_REPEAT: Duration = Duration::from_millis(500);
 /// And between the pages after that.
@@ -76,6 +93,8 @@ pub(crate) struct ScrollGrip<A: ScrollAt = StateId<ScrollState>> {
     pub(crate) state: A,
     pub(crate) axes: ScrollAxes,
     pub(crate) axis: BarAxis,
+    /// The bar it is under, which draws what the pointer does here.
+    pub(crate) bar: NodeId,
 }
 
 impl<A: ScrollAt> ScrollGrip<A> {
@@ -100,7 +119,7 @@ impl<A: ScrollAt> ScrollGrip<A> {
 
 impl BarAxis {
     /// Its index in [`bars`]' `[vertical, horizontal]`.
-    const fn bar_index(self) -> usize {
+    pub(super) const fn bar_index(self) -> usize {
         match self {
             Self::Vertical => 0,
             Self::Horizontal => 1,
@@ -219,6 +238,12 @@ pub struct ScrollGripBody<A: ScrollAt = StateId<ScrollState>> {
     grab: Option<f32>,
     /// While a press on the track beside the thumb holds the pointer.
     track: Option<TrackPress>,
+    /// The pointer is over the strip.
+    over: bool,
+    /// A press that began on the thumb or the track is held.
+    held: bool,
+    /// What the bar was last told of this axis.
+    told: BarTouch,
     _addr: PhantomData<fn() -> A>,
 }
 
@@ -228,7 +253,30 @@ impl<A: ScrollAt> ScrollGripBody<A> {
             metrics: Cell::new(None),
             grab: None,
             track: None,
+            over: false,
+            held: false,
+            told: BarTouch::Rest,
             _addr: PhantomData,
+        }
+    }
+
+    /// Tell `bar` what the pointer does on this axis's strip, when it
+    /// changed: the bar's Paint, and nothing else, then runs.
+    fn tell(&mut self, cx: &mut EventCx<'_>, bar: NodeId, axis: BarAxis) {
+        let touch = if self.held {
+            BarTouch::Pressed
+        } else if self.over {
+            BarTouch::Hover
+        } else {
+            BarTouch::Rest
+        };
+        if self.told == touch {
+            return;
+        }
+        self.told = touch;
+        if let Some(body) = cx.lease().body_mut::<ScrollBarBody<A>>(bar) {
+            body.touch[axis.bar_index()] = touch;
+            cx.lease().dirty(bar, PAINT_LANE);
         }
     }
 
@@ -381,6 +429,7 @@ impl<A: ScrollAt> ScrollGripBody<A> {
 
     /// The press ended: no drag, no page, nothing armed.
     fn end_press(&mut self, cx: &mut EventCx<'_>) {
+        self.held = false;
         self.grab = None;
         if self.track.take().is_some() {
             let _ = cx.arm_deadline(None);
@@ -422,11 +471,39 @@ impl<A: ScrollAt> Body for ScrollGripBody<A> {
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        let Some(grip) = cx.widget::<ScrollGrip<A>>() else {
+        // A grip that has unmounted hears its last `Leave` with its props
+        // still at hand, so a bar that lives on rests on this axis.
+        let Some(grip) = cx.widget::<ScrollGrip<A>>().map(|grip| **grip) else {
             return Handled::No;
         };
-        let grip: &ScrollGrip<A> = grip;
+        let handled = self.take(cx, &grip, event);
+        self.tell(cx, grip.bar, grip.axis);
+        handled
+    }
+}
+
+impl<A: ScrollAt> ScrollGripBody<A> {
+    /// Take `event`, `grip` its props.
+    fn take(&mut self, cx: &mut EventCx<'_>, grip: &ScrollGrip<A>, event: &Event<'_>) -> Handled {
+        // By the position, at every button and every move: while a second
+        // button keeps the capture, no Enter and no Leave says it.
+        if let Event::Down { at, .. } | Event::Move { at } | Event::Up { at, .. } = *event {
+            self.over = inside(at, cx.size());
+        }
         match *event {
+            Event::Enter => {
+                self.over = true;
+                Handled::No
+            }
+            Event::Leave => {
+                // A captor hears no Leave, so a press it had is over, and
+                // its up will not come here: the core ends the capture of a
+                // captor that hides, with no Cancel when another node's
+                // button went down first.
+                self.over = false;
+                self.end_press(cx);
+                Handled::No
+            }
             Event::Down {
                 button: Button::Primary,
                 at,
@@ -446,6 +523,7 @@ impl<A: ScrollAt> Body for ScrollGripBody<A> {
                     let press = (along, along >= start, g.thumb);
                     self.track_down(cx, grip, press, modifiers);
                 }
+                self.held = self.grab.is_some() || self.track.is_some();
                 // Past the track (its end margins, the corner between two
                 // bars) a press moves nothing, as past a scroller's slot.
                 Handled::Yes

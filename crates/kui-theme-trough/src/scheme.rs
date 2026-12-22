@@ -77,7 +77,7 @@ const fn ceramic_field_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::DangerSoft as usize] = danger.fade(0.10);
     c[T::ScrollTrack as usize] = Srgb::hex(0xdb_d7_ce);
     c[T::ScrollThumb as usize] = Srgb::hex(0xc0_bb_b0);
-    c[T::ScrollThumbHover as usize] = Srgb::hex(0xae_aa_9e);
+    c[T::ScrollThumbHover as usize] = Srgb::hex(0x7a_77_6d);
     c[T::ChartGrid as usize] = Srgb::rgba(21, 23, 28, 0.075);
     c[T::ChartText as usize] = Srgb::hex(0x5d_64_70);
     c[T::ChartMean as usize] = Srgb::hex(0x02_84_c7);
@@ -198,7 +198,7 @@ const fn machined_dark_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::DangerSoft as usize] = danger.fade(0.12);
     c[T::ScrollTrack as usize] = Srgb::hex(0x0a_0c_0f);
     c[T::ScrollThumb as usize] = Srgb::hex(0x27_2c_36);
-    c[T::ScrollThumbHover as usize] = Srgb::hex(0x36_3e_4d);
+    c[T::ScrollThumbHover as usize] = Srgb::hex(0x55_61_7a);
     c[T::ChartGrid as usize] = Srgb::white(0.05);
     c[T::ChartText as usize] = Srgb::hex(0x8b_94_a4);
     c[T::ChartMean as usize] = Srgb::hex(0x38_bd_f8);

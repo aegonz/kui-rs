@@ -769,7 +769,7 @@ impl<'k> Ui<'k> {
             // One grip slot per scrolling axis (keys 0 vertical, 1
             // horizontal), each holding its grip (key 0).
             let mut bar_ui = Ui::new(frame_ui.kids.nest(bar), rd, look);
-            for (key, grip) in (0_u64..).zip(scroll.grip_props()) {
+            for (key, grip) in (0_u64..).zip(scroll.grip_props(bar)) {
                 let Some(grip) = grip else { continue };
                 let Some(slot) = bar_ui.bind(
                     key,

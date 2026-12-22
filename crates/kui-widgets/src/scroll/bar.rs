@@ -12,6 +12,12 @@
 //! `RowKind::Affine` group. `Props` moves each active thumb via a single
 //! `RowWrite`, so steady scroll frames run zero Paint and upload zero record
 //! bytes.
+//!
+//! `Paint` also draws what the pointer does on each axis ([`BarTouch`]),
+//! which that axis's grip sets in this body as it changes ([`super::grip`]):
+//! the theme's colours for it, and its thickness, grown toward the port's
+//! edge. It lives here, not in the model, so a bar that mounts is at rest
+//! and two bars over one model never light each other.
 
 use std::marker::PhantomData;
 
@@ -21,8 +27,10 @@ use kui_core::paint::CornerRadii;
 use kui_core::phase::{Body, MeasureCx, PaintCx, PropsCx, Rd, StateId, lane};
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 
+use crate::feel::{BarLook, BarLooks};
 use crate::kinds;
 use crate::look::WidgetProps;
+use crate::non_negative;
 use crate::theme::Token;
 
 use super::{ScrollAt, ScrollAxes, ScrollModel, ScrollState, bars};
@@ -34,6 +42,32 @@ const BAR_RESERVE: RecordReserve = RecordReserve::NONE
     .records(KindId::Quad, 2)
     .records(KindId::Quad, 1)
     .records(KindId::Quad, 1);
+
+/// What the pointer does on one axis of a bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BarTouch {
+    /// Nothing: it is elsewhere.
+    Rest,
+    /// It is over the bar's strip.
+    Hover,
+    /// It holds a press that began on the thumb or the track.
+    Pressed,
+}
+
+impl BarTouch {
+    /// How a bar of `looks` draws under it.
+    const fn look(self, looks: BarLooks) -> BarLook {
+        match self {
+            Self::Rest => BarLook {
+                track: Token::ScrollTrack,
+                thumb: Token::ScrollThumb,
+                grow: 0.0,
+            },
+            Self::Hover => looks.hover,
+            Self::Pressed => looks.pressed,
+        }
+    }
+}
 
 /// Props of the foreground [`ScrollBarBody`] node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +101,9 @@ pub struct ScrollBarBody<A: ScrollAt = StateId<ScrollState>> {
     // so a single-axis scroll under `ScrollAxes::Both` skips rewriting the
     // unchanged (or hidden) sibling thumb row on incremental frames.
     last_rows: [Option<RowLocal>; 2],
+    /// What the pointer does on the vertical bar and on the horizontal one:
+    /// set by their grips, which mark this node's Paint.
+    pub(super) touch: [BarTouch; 2],
     _addr: PhantomData<fn() -> A>,
 }
 
@@ -74,6 +111,7 @@ impl<A: ScrollAt> ScrollBarBody<A> {
     pub(crate) const fn new() -> Self {
         Self {
             last_rows: [None, None],
+            touch: [BarTouch::Rest; 2],
             _addr: PhantomData,
         }
     }
@@ -101,18 +139,28 @@ impl<A: ScrollAt> Body for ScrollBarBody<A> {
         let extent = model.bar_extent(rd);
         let metrics = look.scroll_metrics(rd);
 
-        let [geom_y, geom_x] = bars(extent, bar.axes, metrics);
-
-        let radius = CornerRadii::all(0.5 * metrics.thickness);
-        let track_paint = look.paint(Token::ScrollTrack);
-        let thumb_paint = look.paint(Token::ScrollThumb);
+        let [mut geom_y, mut geom_x] = bars(extent, bar.axes, metrics);
+        // Its thumb's place and travel are the same in every look: only the
+        // far edge moves, into the margin and no further, so the bar stays
+        // inside its grip's strip.
+        let looks = look.bar_looks(rd);
+        let [look_y, look_x] = self.touch.map(|touch| touch.look(looks));
+        let margin = non_negative(metrics.inset);
+        let [more_y, more_x] = [look_y, look_x].map(|look| non_negative(look.grow).min(margin));
+        if let Some(gy) = &mut geom_y {
+            gy.track[2] += more_y;
+        }
+        if let Some(gx) = &mut geom_x {
+            gx.track[3] += more_x;
+        }
+        let radius = |more| CornerRadii::all(0.5 * (metrics.thickness + more));
 
         // Draw both tracks first on `origin_row` so they coalesce into one run.
         if let Some(gy) = geom_y {
-            cx.fill_rrect(gy.track, radius, track_paint);
+            cx.fill_rrect(gy.track, radius(more_y), look.paint(look_y.track));
         }
         if let Some(gx) = geom_x {
-            cx.fill_rrect(gx.track, radius, track_paint);
+            cx.fill_rrect(gx.track, radius(more_x), look.paint(look_x.track));
         }
 
         // Draw each thumb at the start of its track inside its own affine row
@@ -127,7 +175,7 @@ impl<A: ScrollAt> Body for ScrollBarBody<A> {
                 gy.track[1] + gy.thumb,
             ];
             cx.group(row_y, |cx| {
-                cx.fill_rrect_soft(thumb, radius, thumb_paint);
+                cx.fill_rrect_soft(thumb, radius(more_y), look.paint(look_y.thumb));
             });
         }
         if let Some(gx) = geom_x
@@ -140,7 +188,7 @@ impl<A: ScrollAt> Body for ScrollBarBody<A> {
                 gx.track[3],
             ];
             cx.group(row_x, |cx| {
-                cx.fill_rrect_soft(thumb, radius, thumb_paint);
+                cx.fill_rrect_soft(thumb, radius(more_x), look.paint(look_x.thumb));
             });
         }
     }

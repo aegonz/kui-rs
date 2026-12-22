@@ -43,6 +43,7 @@ mod port;
 
 use kui_core::cells::Local;
 use kui_core::layout::{Axis, Size};
+use kui_core::node::NodeId;
 use kui_core::phase::lane::Lane;
 use kui_core::phase::{Lease, Lens, Marks, Rd, State, StateCx, StateId, Untracked};
 
@@ -56,6 +57,7 @@ pub use grip::{ScrollGripBody, ScrollGripSlotBody};
 pub use keys::{ScrollKey, ScrollStep, ScrollSteps, scroll_key, scroll_step};
 pub use port::ScrollPortBody;
 
+use bar::BarTouch;
 pub(crate) use bar::ScrollBar;
 pub(crate) use frame::ScrollFrame;
 pub(crate) use grip::ScrollGrip;
@@ -891,12 +893,13 @@ impl<A: ScrollAt> Scroll<A> {
         }
     }
 
-    /// The grips under the bar: one per scrolling axis, vertical first.
-    pub(crate) fn grip_props(&self) -> [Option<ScrollGrip<A>>; 2] {
+    /// The grips under `bar`: one per scrolling axis, vertical first.
+    pub(crate) fn grip_props(&self, bar: NodeId) -> [Option<ScrollGrip<A>>; 2] {
         let grip = |axis| ScrollGrip {
             state: self.state,
             axes: self.axes,
             axis,
+            bar,
         };
         [
             if self.axes.scrolls_y() {

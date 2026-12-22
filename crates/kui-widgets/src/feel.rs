@@ -634,6 +634,49 @@ pub struct ScrollMetrics {
     pub min_thumb: f32,
 }
 
+/// How a feel's scroll bars answer the pointer ([`Feel::with_bar_looks`]).
+///
+/// At rest a bar draws [`Token::ScrollTrack`] and [`Token::ScrollThumb`], as
+/// thick as [`ScrollMetrics::thickness`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarLooks {
+    /// The pointer is over the bar's strip.
+    pub hover: BarLook,
+    /// A press on it is held, wherever the pointer goes.
+    pub pressed: BarLook,
+}
+
+impl BarLooks {
+    /// A feel's until it gives its own: the thumb lights and grows by a
+    /// point under the pointer, and is in the quiet text's ink while held.
+    pub const DEFAULT: Self = Self {
+        hover: BarLook {
+            track: Token::ScrollTrack,
+            thumb: Token::ScrollThumbHover,
+            grow: 1.0,
+        },
+        pressed: BarLook {
+            track: Token::ScrollTrack,
+            thumb: Token::Muted,
+            grow: 1.0,
+        },
+    };
+}
+
+/// One look of a scroll bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarLook {
+    /// The track's colour.
+    pub track: Token,
+    /// The thumb's colour.
+    pub thumb: Token,
+    /// How much thicker than at rest the track and the thumb are drawn, in
+    /// points: toward the port's edge, into the bar's margin
+    /// ([`ScrollMetrics::inset`]), and no further. The strip that takes the
+    /// pointer is the same in every look, so it never moves under it.
+    pub grow: f32,
+}
+
 /// How a feel's pop-ups open, close and keep off the window's edge.
 ///
 /// Pop-ups are menus, pop-up lists, popovers, tooltips, sheets and toasts.
@@ -1148,6 +1191,8 @@ pub struct Feel {
     /// Whether the catalog looks' effects play ([`Self::no_fx`] clears it).
     looks_fx: bool,
     scroll: ScrollMetrics,
+    /// How a scroll bar answers the pointer ([`Self::with_bar_looks`]).
+    bar: BarLooks,
     /// The pop-up metrics ([`Self::popup`]).
     popup: PopupMetrics,
     /// The icons ([`Self::with_glyphs`]).
@@ -1220,6 +1265,7 @@ impl Feel {
             look_of: [NO_LOOK; 256],
             looks_fx: true,
             scroll,
+            bar: BarLooks::DEFAULT,
             popup: PopupMetrics::NONE,
             glyphs: None,
             still: false,
@@ -1452,6 +1498,12 @@ impl Feel {
         self.scroll
     }
 
+    /// How its scroll bars answer the pointer ([`Self::with_bar_looks`]).
+    #[must_use]
+    pub const fn bar_looks(&self) -> BarLooks {
+        self.bar
+    }
+
     /// This feel's pop-up metrics ([`Self::popup`]).
     #[must_use]
     pub const fn popup_metrics(&self) -> PopupMetrics {
@@ -1499,6 +1551,7 @@ impl Feel {
             look_of: self.look_of,
             looks_fx: self.looks_fx,
             scroll: self.scroll,
+            bar: self.bar,
             popup: self.popup,
             glyphs: self.glyphs,
             still: self.still,
@@ -1510,6 +1563,14 @@ impl Feel {
     #[must_use]
     pub const fn with_scroll_metrics(mut self, metrics: ScrollMetrics) -> Self {
         self.scroll = metrics;
+        self
+    }
+
+    /// This feel with `looks` for its scroll bars under the pointer
+    /// ([`BarLooks::DEFAULT`] until then).
+    #[must_use]
+    pub const fn with_bar_looks(mut self, looks: BarLooks) -> Self {
+        self.bar = looks;
         self
     }
 
