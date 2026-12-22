@@ -111,6 +111,12 @@ impl Map {
                 || raw.saturating_mul(self.up).saturating_sub(self.first) as f64,
                 |n| n as f64,
             );
+        self.place(scaled)
+    }
+
+    /// The position of `scaled`, an amount at the common scale less the
+    /// lowest tick.
+    fn place(&self, scaled: f64) -> f32 {
         let at = scaled / self.span;
         let pos = self.length * if self.flip { 1.0 - at } else { at };
         ((pos * self.scale).round() / self.scale) as f32
@@ -123,13 +129,17 @@ impl Map {
         if v.scale > MAX_SCALE || data_scale > MAX_SCALE {
             return None;
         }
-        // At the data's scale, exact when `v` has no more decimals.
-        let raw = if v.scale <= data_scale {
-            i128::from(v.raw) * 10_i128.pow(u32::from(data_scale - v.scale))
-        } else {
-            i128::from(v.raw) / 10_i128.pow(u32::from(v.scale - data_scale))
-        };
-        Some(self.at(raw))
+        if v.scale <= data_scale {
+            // By the same integers as a bar of that amount.
+            let up = 10_i128.pow(u32::from(data_scale - v.scale));
+            return Some(self.at(i128::from(v.raw) * up));
+        }
+        // More decimals than the data's (a target of 1.5 over whole
+        // amounts): worked out at its own, so it is not cut to theirs.
+        let fine = 10_i128.pow(u32::from(v.scale - data_scale));
+        let scaled = (i128::from(v.raw).saturating_mul(self.up))
+            .saturating_sub(self.first.saturating_mul(fine));
+        Some(self.place(scaled as f64 / fine as f64))
     }
 }
 
@@ -475,6 +485,18 @@ mod tests {
         let top = i128::from(t.last().raw) * 10_i128.pow(u32::from(2 - t.decimals));
         assert_eq!(map.at(top), 0.0);
         assert_eq!(map.at_of(t.last(), 2), Some(0.0));
+        // An amount with more decimals than the data's lies between the
+        // data's own.
+        let whole = nice(Fixed::ZERO, Fixed::new(3, 0), 3, true);
+        let map = Map::new(&whole, 0, 300.0, 1.0).unwrap();
+        assert_eq!([map.at(1), map.at(2)], [200.0, 100.0]);
+        assert_eq!(map.at_of(Fixed::new(15, 1), 0), Some(150.0));
+        assert_eq!(map.at_of(Fixed::new(-5, 1), 0), Some(350.0), "below zero");
+        assert_eq!(
+            map.at_of(Fixed::new(2_000, 3), 0),
+            Some(100.0),
+            "2.000 is 2"
+        );
         assert_eq!(map.at_of(Fixed::new(1, 19), 2), None, "no number");
         assert!(Map::new(&t, 19, 100.0, 1.0).is_none());
         let one = NiceTicks { count: 1, ..t };
