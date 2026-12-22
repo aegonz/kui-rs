@@ -32,7 +32,9 @@ use crate::node::{
 use crate::numeric::{MAX_NUM_BYTES, Num};
 use crate::paint::slots::LocalSlots;
 use crate::paint::{Border, Scratch, Shadow, Stroke};
-use crate::range::{Area, Misuse, Owner, Plot, PlotMap, Points, RangeStats, RangeTable};
+use crate::range::{
+    Area, Misuse, Owner, Plot, PlotMap, Points, RangeStats, RangeTable, column_reach,
+};
 use crate::slots::At;
 use crate::time::FrameInstant;
 use crate::visits::Visits;
@@ -2518,8 +2520,9 @@ impl PaintCx<'_> {
     /// [`kui_records::SeriesDrawRec::COLUMN_SEGMENTS`] points in a row lie
     /// within one column's reach (the line's width plus 4 pixels), a column
     /// may stop reading before the segments it needs. The series is judged
-    /// as the frame shows it: by this width, by the points and the plot's
-    /// x scale the frame's Props leave, and only while Paint draws it. A
+    /// as the frame shows it: by the widest line Paint draws of it, by the
+    /// points and the plot's x scale the frame's Props leave, and only
+    /// while Paint draws it. A
     /// release build counts it ([`RangeStats::dense`]) and draws the ink
     /// of the segments each column reads (F-1300 is the fix). A series
     /// thinned to 4 points a pixel is far from it.
@@ -2578,7 +2581,7 @@ impl PaintCx<'_> {
             return None;
         }
         let chunks = ((columns.min(SERIES_MAX_PX) + 1.0) / 16.0).ceil() as u32;
-        let reach = (width + 4.0) / self.scale;
+        let reach = column_reach(width, self.scale);
         let range = self
             .ranges
             .paint_id(self.node, own, slot, id, !self.recheck, reach)?;

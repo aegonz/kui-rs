@@ -252,41 +252,24 @@ struct Entry {
     /// [`SeriesDrawRec::COLUMN_SEGMENTS`] points in a row of the points
     /// last sent (infinite with fewer), worked out at each write.
     span: f32,
-    /// The reach of one of the series' pixel columns, in the node's units,
-    /// as the last Paint that drew it did: the line's width plus 4 pixels,
-    /// over the window's scale. 0 before one, and once
-    /// [`RangeTable::check_suspects`] found that the node no longer draws
-    /// it. A Paint that stops drawing the series leaves it as it was, so
-    /// that check asks the painter before it reports.
+    /// The most one of the series' pixel columns reaches
+    /// ([`column_reach`]) as its node draws it: never under the widest draw
+    /// in the node's records, and over it once a line was made thinner or
+    /// is no longer drawn, until [`RangeTable::check_suspects`] reads the
+    /// records and sets it to theirs (0: not drawn). 0 before a Paint.
     reach: f32,
-    /// What last left the series too dense by the three values above, this
+    /// Whether the three values above left the series too dense this
     /// frame: its slot is then in [`RangeTable::suspects`], and the frame's
     /// flush judges it.
-    suspect: Option<Cause>,
+    suspect: bool,
 }
 
-/// What left a series too dense for its pixel columns. The flush reports it
-/// after the call that did it has returned, so the message names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cause {
-    /// [`RangeTable::set_plot`], with no write after it.
-    Rescaled,
-    /// [`RangeTable::set_points`].
-    Written,
-    /// [`RangeTable::paint_id`].
-    Painted,
-}
-
-impl Cause {
-    const fn text(self) -> &'static str {
-        match self {
-            Self::Rescaled => {
-                "its plot's x scale changed this frame, and its Props sent no new points for it"
-            }
-            Self::Written => "its Props sent these points this frame",
-            Self::Painted => "its Paint drew it this frame",
-        }
-    }
+/// One of a series' pixel columns' reach in its node's units, for a line
+/// `width` device pixels wide (0: an area with none): the width plus 4
+/// pixels, over the window's scale.
+#[inline]
+pub(crate) fn column_reach(width: f32, scale: f32) -> f32 {
+    (width + 4.0) / scale
 }
 
 /// Whether a series is too dense for its pixel columns: `span`, the
@@ -419,21 +402,20 @@ impl RangeTable {
     }
 
     /// List the range at slot `at` for the flush's density check: its span,
-    /// its plot's x scale and its reach, as `cause` just left them, are
-    /// [`too_dense`]. Each of the three has one writer, and each writer
-    /// tests all three after it writes, so a range the frame leaves too
-    /// dense is always listed.
+    /// its plot's x scale and its reach are [`too_dense`]. Each of the three
+    /// has one writer, and each writer tests all three after it writes, so
+    /// a range the frame leaves too dense is listed.
     #[cold]
     #[inline(never)]
-    fn suspect(&mut self, at: u32, cause: Cause) {
-        if self.entries.get_mut(at).suspect.replace(cause).is_none() {
+    fn suspect(&mut self, at: u32) {
+        if !std::mem::replace(&mut self.entries.get_mut(at).suspect, true) {
             self.suspects.push(at);
         }
     }
 
     /// Count `entry`'s range as too dense for its pixel columns; a debug
     /// build panics. `extent`: its [`Entry::span`] in the node's units.
-    fn report_dense(&mut self, entry: &Entry, cause: Cause, extent: f32) {
+    fn report_dense(&mut self, entry: &Entry, extent: f32) {
         self.stats.dense += 1;
         #[allow(
             clippy::manual_assert,
@@ -444,11 +426,11 @@ impl RangeTable {
                 owner, slot, reach, ..
             } = *entry;
             panic!(
-                "{owner:?}'s series range {slot} is too dense for its pixel columns ({}): \
-                 {} of its points in a row lie within {extent:.3} of the node's units, under \
-                 the {reach:.3} one column reaches, so a column may stop reading before the \
+                "{owner:?}'s series range {slot} is too dense for its pixel columns, by the \
+                 points, the plot's x scale and the line that the frame ends with: {} of its \
+                 points in a row lie within {extent:.3} of the node's units, under the \
+                 {reach:.3} one column reaches, so a column may stop reading before the \
                  segments it needs; thin the points (to 4 a pixel, say)",
-                cause.text(),
                 SeriesDrawRec::COLUMN_SEGMENTS
             );
         }
@@ -624,7 +606,7 @@ impl RangeTable {
                 let entry = self.entries.get(at);
                 let next = entry.next;
                 if entry.plot == row && too_dense(entry.span, kx, entry.reach) {
-                    self.suspect(at, Cause::Rescaled);
+                    self.suspect(at);
                 }
                 at = next;
             }
@@ -715,7 +697,7 @@ impl RangeTable {
                     checksum: 0,
                     span: f32::INFINITY,
                     reach: 0.0,
-                    suspect: None,
+                    suspect: false,
                 });
                 self.heads_mut(owner).entries = at;
                 self.occupied = true;
@@ -743,7 +725,7 @@ impl RangeTable {
             entry.checksum = checksum(points.points);
         }
         if too_dense(entry.span, kx, entry.reach) {
-            self.suspect(at, Cause::Written);
+            self.suspect(at);
         }
         self.stats.writes += 1;
         self.stats.point_bytes += size_of_val(points.points) as u64;
@@ -808,11 +790,14 @@ impl RangeTable {
             }
             let (id, span) = (entry.id, entry.span);
             if counted {
+                // The widest: a node may draw one range twice, a wide soft
+                // line under a thin one.
+                let reach = entry.reach.max(reach);
                 entry.reach = reach;
                 if span.is_finite() {
                     let kx = self.find_plot(plot).map_or(0.0, |at| self.plots.get(at).kx);
                     if too_dense(span, kx, reach) {
-                        self.suspect(at, Cause::Painted);
+                        self.suspect(at);
                     }
                 }
             }
@@ -832,7 +817,7 @@ impl RangeTable {
             checksum: 0,
             span: f32::INFINITY,
             reach,
-            suspect: None,
+            suspect: false,
         });
         self.heads_mut(owner).entries = at;
         self.occupied = true;
@@ -878,43 +863,38 @@ impl RangeTable {
     }
 
     /// Judge the density of the ranges in [`Self::suspects`] by what the
-    /// frame shows ([`RangeStats::dense`]): the points and the plot's scale
-    /// as they are after the frame's last Props, and whether `paint` holds
-    /// a series run of the range from its node's last Paint. A node that
-    /// stopped drawing the series keeps the range, its points and its
-    /// reach, and no column reads it. The painter's records are read only
-    /// for a range about to be reported.
+    /// frame shows ([`RangeStats::dense`]): the points after the frame's
+    /// last Props, and what `paint` holds of the range from its node's last
+    /// Paint, its widest line at the window's `scale` and its plot's row.
+    /// A node that stopped drawing the series keeps the range and its
+    /// points, and no column reads them.
     #[cold]
     #[inline(never)]
-    fn check_suspects(&mut self, paint: &Painter) {
-        let mut listed = std::mem::take(&mut self.suspects);
-        for &at in &listed {
+    fn check_suspects(&mut self, paint: &Painter, scale: f32) {
+        // One at a time: a report may unwind, and leaves the rest listed.
+        while let Some(at) = self.suspects.pop() {
             // A slot freed by an unmount since, or judged already: nothing.
             let Some(entry) = self.entries.items[at as usize].as_mut() else {
                 continue;
             };
-            let Some(cause) = entry.suspect.take() else {
+            if !std::mem::take(&mut entry.suspect) {
                 continue;
-            };
+            }
+            let drawn = paint.drawn_range(entry.owner, entry.id.index());
+            // 0 until a Paint draws it again: a hidden series on a live
+            // feed is not listed at every write.
+            entry.reach = drawn.map_or(0.0, |(width, _)| column_reach(width, scale));
             let entry = *entry;
-            let kx = self
-                .find_plot(entry.plot)
-                .map(|at| self.plots.get(at))
+            let kx = drawn
+                .and_then(|(_, row)| self.plot_at.get(row as usize))
+                .filter(|&&at| at != NONE)
+                .map(|&at| self.plots.get(at))
                 .filter(|plot| plot.owner == entry.owner)
                 .map_or(0.0, |plot| plot.kx);
-            if !too_dense(entry.span, kx, entry.reach) {
-                continue;
-            }
-            if paint.draws_range(entry.owner, entry.id.index()) {
-                self.report_dense(&entry, cause, entry.span * kx);
-            } else {
-                // Until a Paint draws it again: a hidden series on a live
-                // feed is not listed at every write.
-                self.entries.get_mut(at).reach = 0.0;
+            if too_dense(entry.span, kx, entry.reach) {
+                self.report_dense(&entry, entry.span * kx);
             }
         }
-        listed.clear();
-        self.suspects = listed;
     }
 
     /// The ranges and plots of the nodes in `gone`, just unmounted: their
@@ -938,10 +918,16 @@ impl RangeTable {
     /// Props listed ([`Self::check_suspects`]): a debug build panics on a
     /// drawn one that is too dense. So it is called after the frame's last
     /// Props and last Paint, with the painter that holds their records.
-    pub(crate) fn flush(&mut self, delta: &mut FrameDelta, full: bool, paint: &Painter) -> bool {
+    pub(crate) fn flush(
+        &mut self,
+        delta: &mut FrameDelta,
+        full: bool,
+        paint: &Painter,
+        scale: f32,
+    ) -> bool {
         self.stats.flushes += 1;
         if !self.suspects.is_empty() {
-            self.check_suspects(paint);
+            self.check_suspects(paint, scale);
         }
         delta.take_range_room();
         if full {

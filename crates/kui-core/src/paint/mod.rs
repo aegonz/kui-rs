@@ -1688,23 +1688,24 @@ impl Painter {
         self.entry(id).is_some_and(|dir| dir.len > 0)
     }
 
-    /// Whether `id`'s last Paint drew the series range of index `range`:
-    /// its stored records hold a series run that names it. A series draw is
-    /// a run of its own ([`Scratch::push_series`]), so each run's first
-    /// record answers for it. One walk over the node's runs, for a check
-    /// about to report. A band fill, once a verb draws one, also reads the
-    /// range its record names as `lower`.
+    /// What `id`'s last Paint drew of the series range of index `range`: its
+    /// widest line, in device pixels (0 for an area with none), and the row
+    /// of its plot (one range draws under one). `None`: its stored records
+    /// hold no draw that names it. A series draw is a run of its own
+    /// ([`Scratch::push_series`]), so each run's first record answers for
+    /// it. One walk over the node's runs, for a range that looks too dense.
+    /// A band fill, once a verb draws one, also reads the range its record
+    /// names as `lower`.
     #[cold]
     #[inline(never)]
-    pub(crate) fn draws_range(&self, id: NodeId, range: u32) -> bool {
-        self.entry(id).is_some_and(|dir| {
-            runs(self.store.get(dir.chunk, dir.len)).any(|run| {
-                run.kind == KindId::SeriesDraw
-                    && bytemuck::cast_slice::<Block, SeriesDrawRec>(run.blocks)
-                        .first()
-                        .is_some_and(|draw| draw.range == range)
-            })
-        })
+    pub(crate) fn drawn_range(&self, id: NodeId, range: u32) -> Option<(f32, u32)> {
+        let dir = self.entry(id)?;
+        runs(self.store.get(dir.chunk, dir.len))
+            .filter(|run| run.kind == KindId::SeriesDraw)
+            .filter_map(|run| bytemuck::cast_slice::<Block, SeriesDrawRec>(run.blocks).first())
+            .filter(|draw| draw.range == range)
+            .map(|draw| (draw.width, draw.row()))
+            .reduce(|(widest, _), (width, row)| (widest.max(width), row))
     }
 
     /// Call `f` for every live node whose stored segment holds glyph records:

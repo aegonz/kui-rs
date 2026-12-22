@@ -1313,6 +1313,11 @@ mod dense {
             late_hidden: Local<u8>,
             /// The node's row count: a change gives it a new block of rows.
             rows: Local<u8>,
+            /// Not 0: 10 times the width of a second draw of the first
+            /// line, under it.
+            halo: Local<u8>,
+            /// Not 0: Props sends no points, as a body must not.
+            silent: Local<u8>,
         }
     }
 
@@ -1348,6 +1353,10 @@ mod dense {
             } else {
                 let width = f32::from(*rd.local(&state.width)) / 10.0;
                 let hidden = *rd.local(&state.hidden) | self.late_hidden;
+                let halo = f32::from(*rd.local(&state.halo)) / 10.0;
+                if halo > 0.0 {
+                    cx.series_line(plot, 0, Stroke::new(halo), Paint::slot(2));
+                }
                 if hidden & 1 == 0 {
                     cx.series_line(plot, 0, Stroke::new(width), Paint::slot(1));
                 }
@@ -1375,6 +1384,9 @@ mod dense {
                     y: 0.0..1.0,
                 },
             );
+            if *rd.local(&state.silent) != 0 {
+                return;
+            }
             let revision = match self.shown {
                 Some((shown, revision)) if shown == span => revision,
                 _ => {
@@ -1425,6 +1437,27 @@ mod dense {
     ) -> (Phases, StateId<DenseState>, FrameDelta) {
         let mut phases = Phases::new(Config::default(), || {}, ());
         phases.set_viewport(400, 200, 1.0);
+        let st = chart(&mut phases, span, area, second);
+        let mut delta = room();
+        frame(&mut phases, true, &mut delta);
+        assert_eq!(
+            delta.ranges().len(),
+            1 + usize::from(second),
+            "the points went up"
+        );
+        assert_eq!(phases.range_stats().dense, 0, "not dense at first");
+        (phases, st, delta)
+    }
+
+    fn room() -> FrameDelta {
+        FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 1 << 20,
+            ..CAP
+        })
+    }
+
+    /// Mounts a chart: its state.
+    fn chart(phases: &mut Phases, span: u16, area: bool, second: bool) -> StateId<DenseState> {
         let mut lease = phases.lease();
         let st = lease.insert_state(|cx| DenseState {
             span: cx.local(span),
@@ -1436,6 +1469,8 @@ mod dense {
             hidden: cx.local(0),
             late_hidden: cx.local(0),
             rows: cx.local(1),
+            halo: cx.local(0),
+            silent: cx.local(0),
         });
         let root = lease.root();
         lease
@@ -1456,18 +1491,7 @@ mod dense {
                 },
             )
             .expect("mounted");
-        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
-            arena_bytes: 1 << 20,
-            ..CAP
-        });
-        frame(&mut phases, true, &mut delta);
-        assert_eq!(
-            delta.ranges().len(),
-            1 + usize::from(second),
-            "the points went up"
-        );
-        assert_eq!(phases.range_stats().dense, 0, "not dense at first");
-        (phases, st, delta)
+        st
     }
 
     /// In a release build (a debug build panicked before): the series was
@@ -1515,9 +1539,7 @@ mod dense {
     #[test]
     #[cfg_attr(
         debug_assertions,
-        should_panic(
-            expected = "too dense for its pixel columns (its plot's x scale changed this frame"
-        )
+        should_panic(expected = "too dense for its pixel columns")
     )]
     fn a_map_that_shows_more_x() {
         let (mut phases, st, mut delta) = drawn(6200, false);
@@ -1528,6 +1550,9 @@ mod dense {
         frame(&mut phases, false, &mut delta);
         frame(&mut phases, false, &mut delta);
         assert_eq!(phases.range_stats().dense, 1, "not checked again");
+        assert_eq!(phases.recheck_paint(), []);
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 1, "nor by a test's re-check");
         // Zoomed in and out once more: another finding.
         for extent in [200, 210] {
             phases.lease().update(st, |s, m| s.extent.set(m, extent));
@@ -1765,7 +1790,7 @@ mod dense {
     #[test]
     #[cfg_attr(
         debug_assertions,
-        should_panic(expected = "too dense for its pixel columns (its Paint drew it this frame)")
+        should_panic(expected = "too dense for its pixel columns")
     )]
     fn a_hidden_series_shown_again_over_dense_points() {
         let (mut phases, st, mut delta) = drawn(6200, false);
@@ -1805,9 +1830,7 @@ mod dense {
     #[test]
     #[cfg_attr(
         debug_assertions,
-        should_panic(
-            expected = "too dense for its pixel columns (its Props sent these points this frame)"
-        )
+        should_panic(expected = "too dense for its pixel columns")
     )]
     fn a_hidden_series_shown_again_with_denser_points() {
         let (mut phases, st, mut delta) = drawn(6200, false);
@@ -1827,7 +1850,7 @@ mod dense {
     #[test]
     #[cfg_attr(
         debug_assertions,
-        should_panic(expected = "too dense for its pixel columns (its plot's")
+        should_panic(expected = "too dense for its pixel columns")
     )]
     fn a_map_that_shows_more_x_after_a_re_check() {
         let (mut phases, st, mut delta) = drawn(6200, false);
@@ -1863,5 +1886,167 @@ mod dense {
         phases.lease().update(st, |s, m| s.span.set(m, 3800));
         frame(&mut phases, false, &mut delta);
         counted(&phases, &delta, true);
+    }
+    /// A chart mounted with points too dense for it: its first frame, a full
+    /// one, is stopped.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "too dense for its pixel columns")
+    )]
+    fn a_chart_mounted_too_dense() {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        phases.set_viewport(400, 200, 1.0);
+        chart(&mut phases, 5800, false, false);
+        let mut delta = room();
+        frame(&mut phases, true, &mut delta);
+        assert_eq!(phases.range_stats().dense, 1, "counted once");
+    }
+
+    /// Two charts, each with one range: the one at `drawn` is zoomed out
+    /// after the other, whose line is hidden. It is stopped, by its own
+    /// records, and the hidden one is not.
+    fn one_drawn_of_two(drawn: usize) {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        phases.set_viewport(400, 200, 1.0);
+        let charts = [(); 2].map(|()| chart(&mut phases, 6200, false, false));
+        let (drawn, other) = (charts[drawn], charts[1 - drawn]);
+        let mut delta = room();
+        frame(&mut phases, true, &mut delta);
+        phases.lease().update(other, |s, m| s.hidden.set(m, 1));
+        frame(&mut phases, false, &mut delta);
+        phases.lease().update(other, |s, m| s.extent.set(m, 210));
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 0, "the hidden one");
+        phases.lease().update(drawn, |s, m| s.extent.set(m, 210));
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 1, "the drawn one");
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "too dense for its pixel columns")
+    )]
+    fn a_map_that_shows_more_x_on_the_first_of_two_charts() {
+        one_drawn_of_two(0);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "too dense for its pixel columns")
+    )]
+    fn a_map_that_shows_more_x_on_the_second_of_two_charts() {
+        one_drawn_of_two(1);
+    }
+
+    /// One range drawn twice in a Paint, a wide soft line under a thin one:
+    /// the wide one is judged. 4,096 points in a row over 6.2 px fit the thin
+    /// line's 5 px reach, and not the wide one's 6.4 px.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "under the 6.400 one column reaches")
+    )]
+    fn a_wide_line_under_a_thin_one() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| {
+            s.halo.set(m, 24);
+            s.width.set(m, 10);
+        });
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 1, "counted once");
+    }
+
+    /// The same two lines over 6.5 px, and a zoom out in a frame with no
+    /// Paint: 6.19 px, stopped for the wide one.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "under the 6.400 one column reaches")
+    )]
+    fn a_map_that_shows_more_x_under_a_wide_line_and_a_thin_one() {
+        let (mut phases, st, mut delta) = drawn(6500, false);
+        phases.lease().update(st, |s, m| {
+            s.halo.set(m, 24);
+            s.width.set(m, 10);
+        });
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 0, "both fit");
+        phases.lease().update(st, |s, m| s.extent.set(m, 210));
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 1, "counted once");
+    }
+
+    /// A line made thinner is judged at its new width: 5.9 px under a map
+    /// that shows 210 x fit a 1 px line's 5 px reach.
+    #[test]
+    fn a_line_made_thinner_under_a_map_that_shows_more_x() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| s.width.set(m, 10));
+        frame(&mut phases, false, &mut delta);
+        phases.lease().update(st, |s, m| s.extent.set(m, 210));
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 0);
+    }
+
+    /// At 2x a 2-point line reaches 4 points a column: 4.5 fit, and 3.9 are
+    /// stopped.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "under the 4.000 one column reaches")
+    )]
+    fn denser_points_at_2x() {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        phases.set_viewport(800, 400, 2.0);
+        let st = chart(&mut phases, 4500, false, false);
+        let mut delta = room();
+        frame(&mut phases, true, &mut delta);
+        assert_eq!(phases.range_stats().dense, 0, "4.5 points fit");
+        phases.lease().update(st, |s, m| s.span.set(m, 3900));
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 1, "counted once");
+    }
+
+    /// The same 4.5 points on a window that moves to a 1x display: under
+    /// the 6 that a column reaches there, so stopped.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "under the 6.000 one column reaches")
+    )]
+    fn a_window_that_moves_from_2x_to_1x() {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        phases.set_viewport(800, 400, 2.0);
+        chart(&mut phases, 4500, false, false);
+        let mut delta = room();
+        frame(&mut phases, true, &mut delta);
+        assert_eq!(phases.range_stats().dense, 0, "at 2x they fit");
+        phases.set_viewport(400, 200, 1.0);
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 1, "counted once");
+    }
+
+    /// A body that breaks the rule to send its points on every Props run,
+    /// on new rows under a map that shows 10 times more x: its next Paint
+    /// draws the old points under the new map, and is stopped.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "too dense for its pixel columns")
+    )]
+    fn old_points_drawn_under_the_map_of_new_rows() {
+        let (mut phases, st, mut delta) = drawn(6200, false);
+        phases.lease().update(st, |s, m| {
+            s.rows.set(m, 2);
+            s.silent.set(m, 1);
+            s.extent.set(m, 2000);
+        });
+        frame(&mut phases, false, &mut delta);
+        phases.lease().update(st, |s, m| s.width.set(m, 21));
+        frame(&mut phases, false, &mut delta);
+        assert_eq!(phases.range_stats().dense, 1, "counted once");
     }
 }

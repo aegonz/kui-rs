@@ -3797,7 +3797,8 @@ impl Phases {
             anim,
             ..
         } = &mut self.tree;
-        let freed = !anim.ranges.is_empty() && anim.ranges.flush(delta, full, paint);
+        let scale = self.layout.scale;
+        let freed = !anim.ranges.is_empty() && anim.ranges.flush(delta, full, paint, scale);
         let slots = self.text.as_deref_mut().map(|text| &mut text.slots);
         let published = paint.publish(delta, full, table, rects, self.layout.scale, slots);
         // The lanes, the pop-ups' placement rows, the range frees and

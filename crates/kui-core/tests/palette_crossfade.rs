@@ -683,8 +683,8 @@ fn a_fade_of_every_theme_block_up_to_the_last_theme_slot_allocates_nothing() {
 /// lookups are counted; still no allocation until a chart writes. Counting
 /// over-dense series (`RangeStats::dense`) adds 8 bytes to that counter table
 /// in the animations' box, still with no allocation until a chart writes. The
-/// list of ranges a new x scale leaves to check adds 24 bytes there, and
-/// allocates in the first frame that changes a plot's x scale. The
+/// list of ranges to check for density adds 24 bytes there, and allocates
+/// in the first frame that leaves a range too dense. The
 /// three `u32` awake counters inside the boxed `Painter` add 16 bytes in the
 /// default build (8 bytes under `mutants`, filling existing padding) and 0
 /// bytes to `Phases`.
