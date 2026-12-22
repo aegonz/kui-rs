@@ -27,7 +27,8 @@
 //! and that chart's data in its Paint. Only events write the app's cell:
 //! a frame leaves it, and so the app's own readers of it, alone.
 //!
-//! Two cases are a frame late. When the chart that made it unmounts, a
+//! Two cases are a frame late, or as late as a drag that holds the pointer
+//! lasts. When the chart that made it unmounts, a
 //! reader that does not repaint keeps its card until the plot is told that
 //! the pointer left, which clears the cell (F-1334). When it is put to
 //! sleep, on a page that is hidden, its Place does not run, and the same
@@ -60,6 +61,10 @@ pub struct Hit {
 /// ([`crate::BarChart::hover`]): then the app reads what the pointer is
 /// over, and may set a hover itself ([`Self::of`]), to show a category's
 /// readout from elsewhere (a table row, a key).
+///
+/// To hand what one cell holds to another, to pin it there say, set
+/// [`Self::of`] its hit: copied whole, a hover still follows the plot whose
+/// pointer made it, and nothing clears the copy.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Hover {
     /// What the pointer is over; `None` when it is over no category or
@@ -72,10 +77,6 @@ pub struct Hover {
     /// next move writes it afresh.
     pub at: Option<Hit>,
     /// The plot whose pointer made it; `None` for one the app set.
-    ///
-    /// To hand what one cell holds to another, make it the app's own,
-    /// [`Self::of`] its hit: copied whole, it still follows the plot that
-    /// made it.
     made: Option<Stamp>,
 }
 
