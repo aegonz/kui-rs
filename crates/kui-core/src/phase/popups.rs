@@ -49,7 +49,7 @@
 //! included) until a frame draws it hidden; the next dispatch or re-test
 //! unmounts it. The pop-ups declared in its content close with it. With no
 //! exit, motion off, nothing drawn, or the window covered, its exit is over
-//! as it closes: the same way, hidden, until that dispatch's end or the
+//! as it closes: it is hidden, and unmounts after that input, or at the
 //! re-test after that frame. The focus moves out of the root before it
 //! unmounts. A remount, an unmount by hand and its owner's unmount are no
 //! closes: the root goes at once.
@@ -301,13 +301,13 @@ const GATE_HEAR: u16 = 1 << 2;
 const GATE_OWED: u16 = 1 << 3;
 /// An entry fades, and no frame has drawn its end yet.
 const GATE_FADING: u16 = 1 << 4;
-/// An entry's fade was drawn to its end: it unmounts at the next dispatch
-/// or re-test.
+/// An entry's fade was drawn to its end, or it closed with none to play:
+/// it unmounts at the next dispatch or re-test.
 const GATE_FADED: u16 = 1 << 5;
 /// An open entry's enter is not drawn to its end yet.
 const GATE_ENTERING: u16 = 1 << 6;
-/// An entry's motion ended unseen, and its end row is owed to the next
-/// frame: set once the window shows.
+/// An entry's motion ended unseen, or it closed with no exit to play, and
+/// its end row is owed to the next frame: set once the window shows.
 const GATE_SNAPPED: u16 = 1 << 7;
 /// An open entry was named in another node than before while a Build
 /// reads the focused child: the readers' answers are compared at the
@@ -1009,8 +1009,10 @@ impl Tree {
 
     /// Whether `node` lies in a fading pop-up's root ([`Life::fading`]):
     /// no focus stays or lands there and no portal declared there opens.
-    /// One count when no pop-up fades; the walks otherwise. Every pop-up
-    /// hosted in a fading root closes with it, so its own root is enough.
+    /// One count when no pop-up fades; the walks otherwise. Every open
+    /// pop-up hosted in a fading root closes with it, so its own root is
+    /// enough; not one owed its dismissal, which [`Phases::settle_exits`]
+    /// looks for as the root goes.
     pub(super) fn in_fading_root(&self, node: NodeId) -> bool {
         self.popups().is_some_and(|popups| {
             popups.closing > 0 && {
@@ -1548,14 +1550,14 @@ impl Phases {
             != 0
     }
 
-    /// Whether a pop-up enters or fades, was drawn to its end and waits to
+    /// Whether a pop-up enters or fades, is over with its exit and waits to
     /// unmount, or owes its end row: the motion pass's gate.
     #[inline]
     pub(super) fn popups_moving(&self) -> bool {
         self.popup_gates() & (GATE_ENTERING | GATE_FADING | GATE_FADED | GATE_SNAPPED) != 0
     }
 
-    /// Whether a pop-up fades out, or was drawn to its end and waits to
+    /// Whether a pop-up fades out, or is over with its exit and waits to
     /// unmount: the exits' gate ([`Self::settle_exits`]).
     #[inline]
     pub(super) fn popups_closing(&self) -> bool {
@@ -2054,7 +2056,24 @@ impl Phases {
         };
         self.tree.table.set_core_flags(root, NodeFlags::INERT, true);
         self.tree.restructures += 1;
+        self.hand_target_on(i, root);
         self.close_hosted(root);
+    }
+
+    /// Pop-up `i`, rooted at `root`, closes: another one that would give the
+    /// focus back into it gives it back where this one does. An alert beside
+    /// its sheet outlives the sheet, and the page has the focus after it.
+    fn hand_target_on(&mut self, i: usize, root: NodeId) {
+        let len = self.tree.popups().map_or(0, |popups| popups.list.len());
+        let ret = self.tree.popups().and_then(|popups| popups.list[i].ret);
+        for j in (0..len).filter(|&j| j != i) {
+            let into = self.tree.popups().and_then(|popups| popups.list[j].ret);
+            if into.is_some_and(|node| self.tree.logically_in(node, root))
+                && let Some(popups) = self.tree.popups_mut()
+            {
+                popups.list[j].ret = ret;
+            }
+        }
     }
 
     /// The open pop-ups declared in `root`'s tree, closing with it and
@@ -2534,17 +2553,22 @@ impl Phases {
     }
 
     /// The close of the pop-up rooted at `root`, before it unmounts or
-    /// fades: when the focus is inside it (logically), or nowhere (none,
-    /// or a node gone) for a pop-up that `took` the focus (its opening
-    /// asked it in: a tooltip, a toast or a list never gives a focus it did
-    /// not take), the focus is asked back to
-    /// `ret`, else to `anchor`, the first that can take it (`FOCUSABLE`, so
-    /// mounted; laid out; outside the pop-up and every fading one; not
-    /// under a modal root but this one). `anchor` takes it only where a
-    /// click would have given it ([`NodeFlags::CLICK_FOCUS`]): nothing had
-    /// the focus when a click opened the pop-up, and a button it is anchored
-    /// to must not have it afterwards, or Space would press it. Tab goes on
-    /// from it all the same. The ask is the weakest
+    /// fades: when the focus is inside it (logically) or on its way there,
+    /// or nowhere (none, or a node gone) for a pop-up that `took` the focus
+    /// (its opening asked it in: a tooltip, a toast or a list never gives a
+    /// focus it did not take), the focus is asked back to `ret`, followed
+    /// back past the pop-ups closing with it ([`Self::past_closing`]), else
+    /// to `anchor`, the first that can take it ([`Self::takes_back`]).
+    ///
+    /// `anchor` takes it only where a click would have given it
+    /// ([`NodeFlags::CLICK_FOCUS`]). A field has it then: who opens a date
+    /// field's calendar with the mouse and picks a day goes on typing in
+    /// the field. A button has not, or Space would press it again. A menu
+    /// that only hangs on a field, and is not its own, gives it the focus
+    /// too: both are declared by a view around the field, and nothing here
+    /// tells the two apart. Tab goes on from the anchor in every case.
+    ///
+    /// The ask is the weakest
     /// ([`Self::ask_restore`]), over a waiting restore only when that one's
     /// target is in this pop-up or a fading one, and lands unless the
     /// focus moves first (a press that focused a field outside). A restore
@@ -2557,22 +2581,24 @@ impl Phases {
         took: bool,
     ) {
         let tree = &self.tree;
-        let inside = match self.focused().filter(|&node| tree.table.contains(node)) {
-            Some(node) => tree.logically_in(node, root),
-            None => took,
-        };
+        // A restore that waits for a node in this pop-up is on its way there:
+        // one closed before it in this frame gave the focus back into it.
+        let waits = self.pending_restore();
+        let into = waits.is_some_and(|node| tree.logically_in(node, root));
+        let inside = into
+            || match self.focused().filter(|&node| tree.table.contains(node)) {
+                Some(node) => tree.logically_in(node, root),
+                None => took,
+            };
         if !inside {
             return;
         }
-        // One in a pop-up closing with this one is followed back from there.
+        // One in a pop-up owed its dismissal is followed back from there.
         let (ret, _) = self.past_closing(ret);
         let takes = |node: NodeId| self.takes_back(node, root);
-        // A restore waiting for a target in this pop-up, or in another
-        // fading one, is stale: an inner pop-up's close asked for a node of
-        // this one.
-        let stale = self
-            .pending_restore()
-            .is_some_and(|node| tree.logically_in(node, root) || tree.in_fading_root(node));
+        // Such a restore is stale, and so is one for a node in another
+        // closing pop-up.
+        let stale = into || waits.is_some_and(|node| tree.in_fading_root(node));
         let clicked = |node: NodeId| has(&tree.table, node, NodeFlags::CLICK_FOCUS);
         let target = ret
             .filter(|&node| takes(node))

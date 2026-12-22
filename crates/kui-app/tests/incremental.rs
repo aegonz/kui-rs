@@ -70,9 +70,9 @@ fn incremental_equals_fresh_with_pop_ups_without_the_recheck() {
 /// fresh comparisons a replay's focus put off ([`Run::PORTALS`]'s skip)
 /// leave at least 80 % of those due made at once over the five, a floor
 /// set before any run was read; some are put off, so the skip is run.
-/// Each seed's share is printed. The fifth, 10, is the one run here that
-/// gives the focus back to a return target an opening followed back past
-/// a pop-up on its way out: no other run of the oracle checks that chase.
+/// Each seed's share is printed. The fifth, 10, was added as the one run
+/// that gave the focus back to a return target followed back past a pop-up
+/// on its way out.
 #[test]
 fn the_fresh_check_runs_four_in_five_times_with_pop_ups_taking_the_focus() {
     let seeds = [
@@ -202,6 +202,7 @@ fn pop_ups_pass_and_cover(run: Run, plant: impl FnOnce(&mut Phases)) {
         ("a hosted pop-up closed with its host", cover.hosted_closes),
         ("a close of the focus's pop-up with no exit", cover.at_once),
         ("a return target only asked for", cover.asked_targets),
+        ("a return target in a closing pop-up", cover.handed_on),
         ("a remount for a host's new tier", cover.hosted_remounts[0]),
         (
             "a remount under a host mounted again",

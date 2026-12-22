@@ -5289,6 +5289,25 @@ fn a_pop_up_opened_as_the_focus_moves_gives_it_back_where_it_went() {
     w.set_pops(vec![]);
     w.settle();
     assert_eq!(w.focused(), Some(w.anchor()), "and then the page's");
+    // The sheet closed alone, under the alert: the alert gives the focus
+    // back to the page, opened with the sheet or after it.
+    for (exit, together) in [(0, true), (100, true), (0, false), (100, false)] {
+        let mut w = focused_anchor();
+        let (sheet, alert) = (Pop { exit, ..sheet }, Pop { exit, ..alert });
+        if !together {
+            w.set_pops(vec![sheet]);
+            w.settle();
+        }
+        w.set_pops(vec![sheet, alert]);
+        w.settle();
+        w.set_pops(vec![alert]);
+        w.settle();
+        assert_eq!(w.focused(), Some(w.panel(w.root_of(2))), "control");
+        w.set_pops(vec![]);
+        w.settle();
+        let case = format!("exit {exit}, together {together}");
+        assert_eq!(w.focused(), Some(w.anchor()), "{case}");
+    }
     // Both closed by one write: past the sheet, to the page.
     for exit in [0, 100] {
         let mut w = focused_anchor();
@@ -5364,7 +5383,8 @@ fn a_press_on_nothing_that_closes_an_entry_field_gives_the_focus_back() {
 }
 
 /// A pop-up opened with an ask waiting that will be refused, for a node
-/// under a sheet, gives the focus back to the node that has it.
+/// under a sheet, gives the focus back to the node that has it, not to the
+/// first field of the sheet, on which it hangs.
 #[test]
 fn a_refused_ask_is_no_return_target() {
     let sheet = Pop {
@@ -5372,12 +5392,16 @@ fn a_refused_ask_is_no_return_target() {
         tier: Tier::Modal,
         focus: Focus::Into,
         aim: Aim::Window(Edge::Center),
+        second: true,
         ..Pop::new(1)
     };
     acts(|acts| acts.sub_focus = Focus::Into);
     let mut w = Win::new(Some([20.0, 20.0]), vec![sheet]);
     w.settle();
-    let field = w.panel(w.root_of(1));
+    let kids = w.phases.nodes().children(w.root_of(1)).expect("mounted");
+    let field = kids.into_iter().nth(1).expect("its second node");
+    w.phases.lease().focus(Some(field));
+    w.send(&[]);
     assert_eq!(w.focused(), Some(field), "control: in the sheet");
     let page = w.anchor();
     w.phases.lease().focus(Some(page));
@@ -5389,7 +5413,46 @@ fn a_refused_ask_is_no_return_target() {
     assert_eq!(w.focused(), Some(w.panel(w.root_of(101))), "control");
     w.set_pops(vec![sheet]);
     w.settle();
-    assert_eq!(w.focused(), Some(field), "back in the sheet");
+    assert_eq!(w.focused(), Some(field), "back where it was");
+    acts(|acts| *acts = Acts::NONE);
+}
+
+/// Two pop-ups of different owners closed by one write, the upper one's
+/// owner building first: its close gives the focus back into the lower one,
+/// whose own close sends it on to the page.
+#[test]
+fn two_owners_pop_ups_closed_at_once_give_the_focus_to_the_page() {
+    for exit in [0, 100] {
+        // The lower one is the panel's of a pop-up that takes no focus.
+        let host = Pop {
+            sub: Some(Tier::Float),
+            aim: Aim::Window(Edge::TopLeft),
+            exit,
+            ..Pop::new(1)
+        };
+        let upper = Pop {
+            focus: Focus::Into,
+            aim: Aim::Window(Edge::Center),
+            exit,
+            ..Pop::new(2)
+        };
+        acts(|acts| acts.sub_focus = Focus::Into);
+        let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+        let anchor = w.anchor();
+        w.phases.lease().focus(Some(anchor));
+        w.send(&[]);
+        w.set_pops(vec![host]);
+        w.settle();
+        w.settle();
+        assert_eq!(w.focused(), Some(w.panel(w.root_of(101))), "control");
+        w.set_pops(vec![host, upper]);
+        w.settle();
+        assert_eq!(w.focused(), Some(w.panel(w.root_of(2))), "control");
+        w.set_pops(vec![Pop { sub: None, ..host }]);
+        w.settle();
+        assert_eq!(w.stats().open, 1, "control: both close");
+        assert_eq!(w.focused(), Some(anchor), "exit {exit}");
+    }
     acts(|acts| *acts = Acts::NONE);
 }
 

@@ -1021,6 +1021,8 @@ pub struct Cover {
     pub at_once: u64,
     /// Openings whose return target was a node only asked for.
     pub asked_targets: u64,
+    /// Return targets in a closing pop-up replaced by that one's own.
+    pub handed_on: u64,
 }
 
 /// The model's pop-up table, beside the [`Reference`]'s nodes.
@@ -1325,6 +1327,14 @@ impl Pops {
             self.cover.exiting += u64::from(plays);
         }
         if let Some(root) = self.list[i].root {
+            // `Phases::hand_target_on`.
+            let ret = self.list[i].ret;
+            for j in (0..self.list.len()).filter(|&j| j != i) {
+                if (self.list[j].ret).is_some_and(|node| self.logically_in(node, root)) {
+                    self.list[j].ret = ret;
+                    self.cover.handed_on += 1;
+                }
+            }
             self.close_hosted(root);
         }
     }

@@ -42,8 +42,9 @@
 //! placement, once its content has a layout. Where the focus was, or was on
 //! its way to, is its return target. When it closes with the focus inside
 //! it, or nowhere after it took one, the focus goes to the first of these:
-//! 1. the return target, if it can still take it (mounted, focusable, laid
-//!    out, not under a newer modal root);
+//! 1. the return target, or, when that is in a pop-up that closed too, that
+//!    pop-up's own, if it can still take it (mounted, focusable, laid out,
+//!    not under a newer modal root);
 //! 2. the anchor, if a click focuses it
 //!    ([`crate::node::NodeFlags::CLICK_FOCUS`]: a field, a table). A button
 //!    is not given a focus it did not have, or Space would press it again;
@@ -61,9 +62,12 @@
 //! [`crate::input::Event::Cancel`] for a press it holds, the root's
 //! `Dismiss` (none when its owner stopped naming it), then
 //! [`crate::input::Event::FocusLost`] at the node that has the focus; then
-//! it unmounts. Nothing is heard where the root goes without a close: with
-//! the node that declared it, unmounted by hand, to make room in a full
-//! table, or named again with another tier, hit rule, focus or modality.
+//! it unmounts. Closed by a sheet that opens, `FocusLost` comes first: the
+//! sheet takes the focus after its first frame, and the `Dismiss` waits for
+//! the next dispatch. None of this is heard where the root goes without a
+//! close: with the node that declared it, unmounted by hand, to make room
+//! in a full table, or named again with another tier, hit rule, focus or
+//! modality.
 //!
 //! **Motion.** The core draws a pop-up's enter and exit ([`Motion`]) on
 //! its placement row, on the frame clock: one row write a frame while it

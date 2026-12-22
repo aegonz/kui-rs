@@ -130,10 +130,13 @@ impl Pops {
     /// pop-up, so the anchor is never the fallback.
     pub(super) fn restore_focus(&mut self, i: usize, root: Key) {
         let (ret, took) = (self.list[i].ret, self.list[i].took);
-        let inside = match self.focus.filter(|&node| self.mounted(node)) {
-            Some(node) => self.logically_in(node, root),
-            None => took,
-        };
+        let waits = self.pending_restore();
+        let into = waits.is_some_and(|node| self.logically_in(node, root));
+        let inside = into
+            || match self.focus.filter(|&node| self.mounted(node)) {
+                Some(node) => self.logically_in(node, root),
+                None => took,
+            };
         if !inside {
             return;
         }
@@ -142,9 +145,7 @@ impl Pops {
             "a focus in a pop-up anchored to a node: its anchor is the fallback"
         );
         let (ret, _) = self.past_closing(ret);
-        let stale = self
-            .pending_restore()
-            .is_some_and(|node| self.logically_in(node, root) || self.in_fading_root(node));
+        let stale = into || waits.is_some_and(|node| self.in_fading_root(node));
         if let Some(to) = ret.filter(|&node| self.takes_back(node, root)) {
             self.cover.restores[0] += 1;
             self.cover.restores_past_modal += u64::from(self.below_modal(to, None));
