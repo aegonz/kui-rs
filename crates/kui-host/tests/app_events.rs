@@ -616,18 +616,20 @@ mod mac {
         fn drop(&mut self) {
             // By what is there, not by what was asked for. No panic here: one
             // may be on its way already.
-            let disks = std::fs::read_dir(self.folder.join("disks"));
-            for disk in disks.into_iter().flatten().flatten() {
+            let folder = self.folder.join("disks");
+            for disk in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
                 let run = Command::new("/usr/bin/hdiutil")
                     .args(["detach", "-force"])
                     .arg(disk.path())
                     .output();
                 if !run.is_ok_and(|run| run.status.success()) {
                     eprintln!("still mounted: {}", disk.path().display());
-                    return;
                 }
             }
-            let _ = std::fs::remove_dir_all(&self.folder);
+            // Only an empty one goes: nothing is deleted on a disk still there.
+            if std::fs::remove_dir(&folder).is_ok() {
+                let _ = std::fs::remove_dir_all(&self.folder);
+            }
         }
     }
 
@@ -644,20 +646,34 @@ mod mac {
             .app_events()
             .ready(Some(Box::new(move |event| into.borrow_mut().push(event))));
         let mut disks = Disks::new();
-        let files =
-            ["KUI a b", "KUI a:b", "KUI cafe\u{301}", "KUI gone"].map(|name| disks.mount(name));
+        // Two accents: one in two characters, one in a single character, which
+        // comes back as two.
+        let names = [
+            "KUI a b",
+            "KUI a:b",
+            "KUI cafe\u{301}",
+            "KUI \u{fc}",
+            "KUI gone",
+        ];
+        let files = names.map(|name| disks.mount(name));
         let aliases = files.each_ref().map(|file| alias(file));
-        Disks::take_out(files[3].parent().expect("its disk"));
+        Disks::take_out(files[4].parent().expect("its disk"));
         assert_eq!(dispatch(&open_items(aliases)), (0, false));
         executor.drain();
-        let there = files_at(&files[..3]).files;
+        let there = files[..4].iter().map(|file| {
+            let path = file.to_str().expect("text").replace('\u{fc}', "u\u{308}");
+            FileRef::at(path)
+        });
         assert_eq!(
             taken(&seen),
             [AppEvent::OpenFiles(Files {
-                files: there,
+                files: there.collect(),
                 refused: 1,
             })]
         );
+        let folder = disks.folder.clone();
+        drop(disks);
+        assert!(!folder.exists(), "every disk is out");
     }
 
     /// A second install while one is live is refused and leaves the first

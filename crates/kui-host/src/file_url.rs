@@ -17,8 +17,9 @@ use objc2_foundation_03::{NSString, NSURL};
 
 use crate::ns_string::utf8_of;
 
-/// The longest path, in bytes: the system's `PATH_MAX`. No file call takes a
-/// longer one, so it is refused.
+/// A path over this many bytes is refused: the system's `PATH_MAX`, which no
+/// file call goes over. (It counts the NUL that ends a path, so the longest
+/// path that opens has one byte less.)
 pub(crate) const MAX_PATH_BYTES: usize = 1024;
 
 /// Whether a folder is something that was asked for.
