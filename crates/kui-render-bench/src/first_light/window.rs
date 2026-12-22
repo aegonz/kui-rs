@@ -1930,6 +1930,7 @@ impl FirstLight {
             "full_screen_rechecks": counts.full_screen_rechecks,
             "recheck_gpu_waits": counts.recheck_gpu_waits,
             "recheck_gpu_blind": counts.recheck_gpu_blind,
+            "recheck_call_blind": counts.recheck_call_blind,
             "lowest_confirms": counts.lowest_confirms,
             "lowest_restores": counts.lowest_restores,
             "keep_alives": counts.keep_alives,

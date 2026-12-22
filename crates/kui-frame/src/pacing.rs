@@ -75,7 +75,9 @@
 //!    Three on time clear it, as does one of ours late, a stretch, a frame
 //!    after idle or read off after an idle gap (the stream paused), a floor
 //!    change or a new plan, path or display. A stall that ended does not
-//!    come back on cue; a lead too low misses again at once.
+//!    come back on cue; a lead too low misses again at once. A second check
+//!    landing at the floor soon after a kept one, the reserve not stepped
+//!    since, is believed: the floor rises (F-1103's stalled check, below).
 //!    A path that really went a refresh deeper costs three skips (the third
 //!    reading's with the check), not a skip on every judged reading for a
 //!    second. A frame after idle drops a check not yet planned, as does a
@@ -266,13 +268,15 @@
 //!    window for up to [`FLOOR_SPAN`] (about 38 on the 120 Hz panel from E
 //!    at -1.0 ms; on the call plan with no fixed lead, m in E's place and
 //!    G-hat + T/3 in T/3's, with G-hat as it stands), and its hold ends
-//!    when E reaches the path's need or stops stepping. On a present
+//!    when E reaches the path's need or stops stepping, or when F-1103's
+//!    creep cap raises the floor while E still climbs (below). On a present
 //!    deadline a solve, its wake or one made while it waits, up to its
 //!    tolerance late for a keep-alive's start, is still one while its own
 //!    start is ahead, led at its room: as shallow as the lead less the
 //!    tolerance, and always above its own lead. No count cap: one was
 //!    tried and dropped (F-1078 round 2), since E climbs only at floor 0,
-//!    and a cap split the climb and repeated more refreshes in all.
+//!    and a cap split the climb and repeated more refreshes in all. The
+//!    bound is in time instead: the creep cap's 16 s of late buckets.
 //!
 //!    A recheck's frames are led deep (F-780, option (d)). At a lowest
 //!    read too deep (a false rise the ladder kept), every frame lands with
@@ -483,8 +487,10 @@
 //!    where its recheck stood. A rise of the floor (the rise's check landing
 //!    as deep, or a rise read with no check possible) refutes it, and so
 //!    does a lone reading at that lowest or deeper: the lowest before comes
-//!    back with its recheck (one running then is armed again: the frames it
-//!    read are gone; one done, or none, is armed for one recheck), the
+//!    back with its recheck (one running then is armed again at twice its
+//!    wait, [`Recheck::after_failed_lowering`]: the frames it read are gone
+//!    and the lowering it read failed, F-1103; one armed keeps its wait; one
+//!    done, or none, is armed for one recheck), the
 //!    ladder starts again, and on a lone reading the floor comes back to it
 //!    too, as a lone frame there rests. Before, the false lowest stayed
 //!    until the ladder rebased it, and while it stood the guard did not
@@ -504,7 +510,8 @@
 //!    wait) or lower the lowest again, for a rise to refute (in the Sim's
 //!    long DELL replays, 4 more of 1024 touch a floor of 1). A path change
 //!    before the confirmation keeps the lowest before for its path, its
-//!    recheck brought back as a rise's restore brings it (F-829): a real
+//!    recheck brought back ([`Recheck::brought_back`]: one running is armed
+//!    again as it was, not doubled, as nothing refuted the lowering) (F-829): a real
 //!    lowering the change cut off comes back with that lowest, and the
 //!    path's frames queued a refresh deep at it, as after a restore, and
 //!    the one recheck finds the path; a false one costs that recheck. Left
@@ -533,6 +540,86 @@
 //!    restore moves the floor, so the reference goes with the leads, though
 //!    it was read at the restored depth; and a kept rise check that proves
 //!    a miss the shallow landings made ends it (F-817).
+//!
+//!    F-1103 (the cap council, 2026-12-17; its council of 2026-12-21)
+//!    ends three stuck states the rules above left: a stalled check, a floor
+//!    of 0 that a load keeps late, and a failed lowering tried again as soon
+//!    as the first time. A stalled check: a rise check landing at the floor
+//!    while a kept one stands, with the reserve (E, or m) not stepped up
+//!    since, believes the rise, and the floor
+//!    rises to the check's level (`rise_checks_stalled`): when misses of
+//!    ours, which step nothing, keep the reserve where it is, checks that
+//!    land at the floor can repeat for as long as the rise does. A kept
+//!    check goes on [`SUSPECT_READINGS`] steady clean readings in a row, a
+//!    frame after idle, a floor change, or a new plan, path or display, and
+//!    once it is [`FLOOR_SPAN`] old it counts as gone: one miss of ours in
+//!    every three readings resets the clean run, and a stall that ended, a
+//!    minute on, would read as a stalled check. At floor 0, the late-share
+//!    guard ([`Pacer::track_floor0_late`]) counts the steady readings (not
+//!    after idle, not held by the shallow guard) in buckets of a second,
+//!    opened by a late one: a bucket of at least `FLOOR0_LATE_MIN_FRAMES`
+//!    (10) readings with over 20 % of them late is a late second. The share
+//!    is of readings, follow-on ones included: a frame queued behind a late
+//!    one reads late too until a skip drains it, so one miss of ours can
+//!    count as late up to the drawables' readings, and the guard fires at
+//!    a third to a half of that rate in misses of ours (the constants were
+//!    set in the Sim with this count; T12's rotation, which must raise
+//!    nothing, pins it). `FLOOR0_LATE_FROZEN_SECS` (2) late seconds in a
+//!    row with the reserve not stepped up, or `FLOOR0_LATE_CREEP_SECS`
+//!    (16) even while it climbs (the creep cap: a keep-alive's hold on a
+//!    path that needs more than E reaches), raise the floor to 1
+//!    (`floor_late_rises`). It raises on a late reading only: after one on
+//!    time nothing is queued, and the next readings of 0 would take the rise
+//!    back. It reads before the judge: the reading that raises is judged
+//!    against floor 1, as a stalled check's level is, so it asks no drain
+//!    against floor 0.
+//!
+//!    Such late seconds are a load. A lowest of 0 that only a load refutes
+//!    (confirmed, or the ladder's) is lifted to 1 with the floor, so that the
+//!    shallow guard holds the readings of 0 an earlier skip's drain gives,
+//!    where the floor window would lower the floor on the first. The lift is
+//!    provisional: rechecks re-test 0, and until one finds it and it is
+//!    confirmed, they do not end. Every other lowest's end at the second
+//!    that reads the path unchanged (F-780), as each costs a skipped target
+//!    and a path as deep as it reads gives nothing back for it. A lifted
+//!    lowest's path was at 0, and under a load a recheck reads it unchanged
+//!    as often as it runs: ended there, a GPU load of 30 s left up to 42
+//!    paths in 80 a refresh deep for good in the Sim. While it is lifted
+//!    the reserve steps no margin down, as at any floor above the path's
+//!    lowest: E stays where 0 needs it, or the return would climb back to it
+//!    by missing about 70 refreshes. That calls each frame up to 2.3 ms
+//!    earlier than floor 1 needs, for as long as the lift lasts. Its waits go
+//!    on doubling, to eight minutes ([`LIFTED_RECHECK_MAX_GAP_NS`]). So in
+//!    a steady stream after a load a path stands a refresh deeper than it
+//!    is for at most the wait the load has brought its rechecks to: about
+//!    as long as the load lasted. One that pauses mostly comes back sooner,
+//!    with no recheck: at the margin held for 0, the frames after a pause
+//!    read it. Not behind a slow first frame, as a GPU that slept gives: so
+//!    a pause neither starts a lifted lowest's wait over nor, cutting a
+//!    recheck off, doubles it. A load with stretches on time long enough to
+//!    confirm 0 starts the waits again at each rise, so it is re-tested
+//!    about every 6 s for as long as it lasts. A lowest of 1 the ladder set
+//!    has no lift: frames of one steady need under a GPU load of about 5.1
+//!    to 5.7 ms on the panel settle there, two rechecks end, and the path
+//!    stays (F-1413). Two
+//!    streams gain nothing from the rise, which the Sim shows and nothing
+//!    here tells apart: one at half the display's rate, and one whose late
+//!    calls hold both of two drawables.
+//!
+//!    A recheck whose own frame was called late gives no verdict
+//!    (`recheck_call_blind`), as one whose GPU end came late gives none: it
+//!    can land at the lowest whatever the path, and two of them would end
+//!    the rechecks of a lowest nothing has tested yet. A failed lowering
+//!    backs off: a recheck running when its lowering fails (refuted by a
+//!    rise, settled back by the ladder, or ended by the guard) is armed
+//!    again at twice its wait ([`Recheck::after_failed_lowering`]), so what
+//!    keeps refuting 0 before it is confirmed re-tests it after 4, 8, then
+//!    16 s, not every 4 s.
+//!
+//!    Each rule of this guard fails a named test when it is switched off. Add
+//!    none to the pacer without such a test, and take none out for want of a
+//!    scene: two of these seemed idle until a scene gave the first frame
+//!    after a pause a slow GPU.
 //!
 //!    A stream of frames after idle (24 or 30 a second on the DELL) is no
 //!    rest: the floor follows its readings. A skip is counted from the next
@@ -928,8 +1015,9 @@ pub const LADDER_PROBES: u32 = 2;
 /// that came back shallower in the meantime, costs a refresh a frame until
 /// the recheck, not until idle. The first that reads the path unchanged
 /// runs once more; the second ends the rechecks until something re-arms
-/// them. An inconclusive one (a late landing, or a run below the lowest
-/// the shallow guard drops) is no verdict: it keeps an unchanged one
+/// them. An inconclusive one (a late landing, a late call or GPU end, or a
+/// run below the lowest the shallow guard drops) is no verdict: it keeps an
+/// unchanged one
 /// before it, and the recheck runs again after the next steady reading at
 /// the lowest. A miss or hold of one refresh on the recheck's own frame,
 /// with the path back a refresh shallower, lands that frame at the
@@ -947,7 +1035,8 @@ pub const RECHECK_FIRST_GAP: Duration = Duration::from_secs(4);
 /// drop every recheck's run and repeat a refresh every
 /// [`RECHECK_FIRST_GAP`] for as long as frames run. Doubled, it repeats
 /// one every 64 s, and it goes on doing so for as long as frames run: this
-/// is a chosen cap, not an end (kept at the 2026-12-10 ruling over stopping
+/// is a chosen cap, not an end (a lowest the floor-0 guard lifted has its
+/// own, `LIFTED_RECHECK_MAX_GAP_NS`; kept at the 2026-12-10 ruling over stopping
 /// after some number at the cap). It costs only while frames run, so an
 /// idle app still renders nothing. A recheck read unchanged doubles the
 /// wait for the next too (the one that confirms it); every re-arm (a lower
@@ -1131,10 +1220,28 @@ const _: () = assert!(
 const FAST_TO_SLOW_DOUBLINGS: u8 = FULL_SCREEN_RECHECK_DOUBLINGS - RECHECK_DOUBLINGS;
 const _: () =
     assert!(FULL_SCREEN_RECHECK_FIRST_GAP_NS << FAST_TO_SLOW_DOUBLINGS == RECHECK_FIRST_GAP_NS);
+/// The longest wait before a recheck of a lowest the floor-0 guard lifted
+/// ([`Pacer::track_floor0_late`]), which nothing else ends.
+///
+/// Every other lowest's rechecks end at the second that reads it unchanged
+/// (F-780): on a path that is as deep as it reads, each costs a refresh and
+/// finds nothing. A lifted lowest's path was at 0, so its rechecks
+/// go on until one finds 0 again, and their waits go on doubling past
+/// [`RECHECK_MAX_GAP`]: a path that did change for good costs one re-test in
+/// eight minutes of frames. A display at rest runs none.
+const LIFTED_RECHECK_MAX_GAP_NS: u64 = 8 * 60 * 1_000_000_000;
+/// The doublings that take [`RECHECK_FIRST_GAP`] to
+/// [`LIFTED_RECHECK_MAX_GAP_NS`] or past it.
+const LIFTED_RECHECK_DOUBLINGS: u8 = 7;
+const _: () = assert!(
+    RECHECK_FIRST_GAP_NS << LIFTED_RECHECK_DOUBLINGS >= LIFTED_RECHECK_MAX_GAP_NS
+        && RECHECK_FIRST_GAP_NS << (LIFTED_RECHECK_DOUBLINGS - 1) < LIFTED_RECHECK_MAX_GAP_NS
+);
 /// The least a recheck's frame's GPU end may come before its target for
 /// its landing to read the path ([`crate::PACED_RESERVE_MIN`], the least
 /// m): later, the GPU decides where it lands (F-1078).
 const RECHECK_GPU_ROOM_NS: u64 = crate::PACED_RESERVE_MIN.as_nanos() as u64;
+
 const PACE_MAX_SPIN_NS: u64 = PACE_MAX_SPIN.as_nanos() as u64;
 const UNWARMED_GPU_PRIOR_NS: u64 = UNWARMED_GPU_PRIOR.as_nanos() as u64;
 const PACED_CALL_SLACK_NS: u64 = crate::PACED_CALL_SLACK.as_nanos() as u64;
@@ -1619,6 +1726,9 @@ pub struct PaceCounts {
     /// to read the path: inconclusive, where it would have read the path
     /// unchanged (F-1078).
     pub recheck_gpu_blind: u64,
+    /// Rechecks whose frame landed at the lowest, called late: inconclusive,
+    /// as with a late GPU end (F-1103).
+    pub recheck_call_blind: u64,
     /// Lowests a reading lowered that a reading against them refuted before
     /// [`LOWEST_CONFIRM_READINGS`] confirmed them: the lowest before came
     /// back (F-805, rule 4).
@@ -1944,7 +2054,8 @@ enum Recheck {
     /// Due its wait ([`Recheck::gap_ns`]) after the first steady reading
     /// at the lowest once the confirmation has run ([`Pacer::recheck_at`]);
     /// `tries`: the rechecks before it since it was armed afresh (at most
-    /// [`RECHECK_DOUBLINGS`]), each doubling the wait; `once`: one of them
+    /// [`RECHECK_DOUBLINGS`], a lifted lowest's
+    /// [`LIFTED_RECHECK_DOUBLINGS`]), each doubling the wait; `once`: one of them
     /// read the path unchanged, so this one, read so too, ends them;
     /// `fast`: armed on a full-screen path for a lowest no led frame has
     /// tested ([`Recheck::FULL_SCREEN`]), its first wait
@@ -2016,9 +2127,10 @@ impl Recheck {
         }
     }
 
-    /// The recheck of a lowest brought back over a lowering not confirmed
-    /// (F-805, rule 4), by a rise or a lone refuter ([`Pacer::restore_lowest`])
-    /// or kept for its path at a path change (F-829), from where it
+    /// The recheck of a lowest kept for its path at a path change over a
+    /// lowering not confirmed (F-829, rule 4), and of one a failed lowering
+    /// brings back from a recheck not running
+    /// ([`Recheck::after_failed_lowering`]), from where it
     /// `stood`: one running is armed again,
     /// as it was ([`Recheck::paused`]); one armed stays; one done, or none
     /// (a lowest the ladder did not set), is armed for one
@@ -2051,11 +2163,12 @@ impl Recheck {
 
     /// The recheck of a lowest brought back or settled by the ladder after a
     /// lowering failed to hold: a running recheck failed its attempt and
-    /// doubles its wait (stepping before converting a full-screen fast wait to
+    /// doubles its wait, `doublings` at most (stepping before converting a
+    /// full-screen fast wait to
     /// the plain schedule, so `1 s -> 4 s -> 8 s -> ... -> 64 s`); an armed
     /// recheck keeps its wait on the plain schedule; one done or none arms for
     /// one ([`Recheck::ONCE`]).
-    const fn after_failed_lowering(stood: Option<Self>) -> Self {
+    const fn after_failed_lowering(stood: Option<Self>, doublings: u8) -> Self {
         match stood {
             Some(Self::Running { tries, once, fast }) => {
                 let next = if fast {
@@ -2066,11 +2179,7 @@ impl Recheck {
                     tries.saturating_add(1)
                 };
                 Self::Armed {
-                    tries: if next < RECHECK_DOUBLINGS {
-                        next
-                    } else {
-                        RECHECK_DOUBLINGS
-                    },
+                    tries: if next < doublings { next } else { doublings },
                     once,
                     fast: false,
                 }
@@ -2656,7 +2765,8 @@ pub struct Pacer {
     /// when the ladder did not set that lowest and no lowering over it was
     /// refuted or cut off by a path change. Armed when it does (for one recheck
     /// when such a lowering is: [`Recheck::brought_back`]), the recheck runs;
-    /// read unchanged twice with no re-arm between it is done, and the rechecks
+    /// read unchanged twice with no re-arm between it is done (never on a
+    /// lifted lowest, [`Self::lifted`]), and the rechecks
     /// stop until a reading lowers that lowest, the ladder sets one again, or a
     /// display, mode or rate change starts the grid again (as a new pacer
     /// does). A path change keeps it with the path left.
@@ -2666,6 +2776,11 @@ pub struct Pacer {
     /// starts; 0 once its verdict is in or it is dropped (a frame after
     /// idle, a path, plan, floor or display change).
     recheck_frames: u8,
+    /// The guard of floor 0 lifted a lowest of 0 to 1
+    /// ([`Self::track_floor0_late`]), and 0 is not confirmed again: the path
+    /// was 0 deep, so its rechecks do not end
+    /// ([`LIFTED_RECHECK_MAX_GAP_NS`]).
+    lifted: bool,
     /// The presented time from which one more probe confirms the floor the
     /// startup probes left (rule 4); `None` before they end and once it is
     /// applied.
@@ -2679,10 +2794,11 @@ pub struct Pacer {
     /// A lead a kept check suspects, waiting for its confirmation (rule 4).
     suspect: Option<Suspect>,
     /// After a rise check stayed at its floor: the learned reserve E (or m)
-    /// when it stayed, and the count of consecutive steady clean frames since.
-    /// A second rise check staying without the reserve stepping up believes
-    /// the rise; [`SUSPECT_READINGS`] steady clean frames clear it.
-    kept_check: Option<(i64, u8)>,
+    /// when it stayed, the count of consecutive steady clean frames since,
+    /// and when it stayed. A second rise check staying within [`FLOOR_SPAN`]
+    /// of it, the reserve not stepped up between, believes the rise;
+    /// [`SUSPECT_READINGS`] steady clean frames clear it.
+    kept_check: Option<(i64, u8, u64)>,
     /// Sustained high late-frame share while the floor stands at 0 (`None` on
     /// steady clean streams).
     floor0_late: Option<Floor0Late>,
@@ -2800,6 +2916,7 @@ impl Pacer {
             recheck_at: None,
             recheck: None,
             recheck_frames: 0,
+            lifted: false,
             confirm_at: None,
             probe_due: None,
             check: None,
@@ -2919,7 +3036,9 @@ impl Pacer {
         // queue only a recheck drains). Whether it is settled is read from
         // the recheck as it stood.
         self.keep_alive_e = None;
+        // One the floor-0 guard lifted is not the path's: its 0 was confirmed.
         let (lowest, recheck, lowered) = match self.lowered_from.take() {
+            _ if std::mem::take(&mut self.lifted) => (Some(0), None, false),
             Some((old, recheck, _)) => (Some(old), recheck, true),
             None => (self.base, self.recheck, false),
         };
@@ -3071,12 +3190,29 @@ impl Pacer {
         // keeps its mark: the reserve does not read it. So does a recheck's
         // frame, and the recheck's frames still to plan are led as any
         // (F-780 (d)): a held plan led deep is led again.
+        self.forget_judged();
+        self.recheck_frames = 0;
+    }
+
+    /// Everything the judge has read toward a move of the floor or of the
+    /// lead (rule 4), forgotten: the frames it was read on are another
+    /// key's, or another display's. A new such field is cleared here, and,
+    /// if a floor change ends it too, in [`Self::forget_level`] instead.
+    #[inline]
+    const fn forget_judged(&mut self) {
+        self.rise = None;
         self.check = None;
         self.suspect = None;
+        self.forget_level();
+    }
+
+    /// What was counted against the floor that has just moved: a kept check
+    /// and the floor-0 guard's late seconds. The rise, the check and the
+    /// suspected lead are each site's own to keep or clear.
+    #[inline]
+    const fn forget_level(&mut self) {
         self.kept_check = None;
         self.floor0_late = None;
-        self.rise = None;
-        self.recheck_frames = 0;
     }
 
     /// One frame's G-time: from its submit's return to its GPU end (by
@@ -3233,11 +3369,12 @@ impl Pacer {
             self.moved_waiting = None;
             self.moves_in_row = 0;
             self.window.clear();
-            self.rise = None;
+            self.forget_judged();
             self.shallow = None;
             self.base = None;
             self.lone_below = None;
             self.lowered_from = None;
+            self.lifted = false;
             self.keep_alive_e = None;
             self.path_bases = [None; PATH_BASES];
             self.path_bases_next = 0;
@@ -3250,10 +3387,6 @@ impl Pacer {
             self.recheck_frames = 0;
             self.confirm_at = None;
             self.probe_due = None;
-            self.check = None;
-            self.suspect = None;
-            self.kept_check = None;
-            self.floor0_late = None;
             self.floor_probed = false;
             self.clear_gpu();
             let rank = match self.judge_rank_arm {
@@ -3296,7 +3429,13 @@ impl Pacer {
     #[inline(never)]
     fn seed_glass(&mut self, display: PaceDisplay) {
         let held_ns = self.glass.offset_ns;
-        let base = self.base.map(|base| base.max(0).unsigned_abs());
+        let base = self.base.map(|base| {
+            if self.lifted {
+                0
+            } else {
+                base.max(0).unsigned_abs()
+            }
+        });
         let floor = self.window.floor().map(|floor| {
             let floor = floor.max(0).unsigned_abs();
             base.map_or(floor, |base| floor.min(base))
@@ -4234,7 +4373,7 @@ impl Pacer {
                     self.floor_probed = true;
                 }
                 Some(ProbeKind::Confirm) => self.confirm_at = None,
-                Some(ProbeKind::Recheck) if moved => self.recheck_read(false),
+                Some(ProbeKind::Recheck) if moved => self.recheck_read(false, false),
                 Some(ProbeKind::Recheck) => {
                     self.recheck = self.recheck.map(|recheck| Recheck::Running {
                         tries: recheck.tries(),
@@ -4376,9 +4515,11 @@ impl Pacer {
     /// its own, about one refresh in three is repeated meanwhile (about 38
     /// keep-alives on the 120 Hz panel from E at -1.0 ms). The hold ends
     /// when E reaches the path's need, which is under the keep-alive's lead
-    /// whenever the keep-alive lands at 0, or stops stepping. No count cap
-    /// (tried and dropped, F-1078 round 2: E climbs only at floor 0, so a
-    /// cap split the climb, and the Sim's creeps repeated 15-20 % more
+    /// whenever the keep-alive lands at 0, or stops stepping, or when the
+    /// late-share guard's creep cap raises the floor to 1 while E still
+    /// climbs (F-1103, [`Self::track_floor0_late`]). No count cap (tried
+    /// and dropped, F-1078 round 2: E climbs only at floor 0, so a cap
+    /// split the climb, and the Sim's creeps repeated 15-20 % more
     /// refreshes and confirmed about twice as late). The cheap tests
     /// first, the window's ring scan last. Out of line: a present
     /// deadline's solve reaches it only while a lowering is armed.
@@ -4527,8 +4668,7 @@ impl Pacer {
         if late <= floor {
             return Landing::Clean;
         }
-        let deadline_ns = add_signed(frame.target_ns, -frame.reserve_ns);
-        if frame.returned_ns > deadline_ns.saturating_add(PACED_CALL_SLACK_NS) {
+        if Self::called_late(frame) {
             return Landing::CostMiss;
         }
         if self.plan_kind == PacePlan::GpuEnd {
@@ -5138,8 +5278,13 @@ impl Pacer {
             return found;
         }
         let state = |recheck| match recheck {
-            Recheck::Armed { once, .. } => RecheckState::Armed { last: once },
-            Recheck::Running { once, .. } => RecheckState::Running { last: once },
+            // A lifted lowest's is never the last.
+            Recheck::Armed { once, .. } => RecheckState::Armed {
+                last: once && !self.lifted,
+            },
+            Recheck::Running { once, .. } => RecheckState::Running {
+                last: once && !self.lifted,
+            },
             Recheck::Done => RecheckState::Done,
         };
         ReadingContext {
@@ -5242,9 +5387,10 @@ impl Pacer {
         let idle = self.reserve.learned() && self.presented_after_idle(presented, previous);
         self.counts.off_after_idle += u64::from(idle && !queued);
         // No step down while the floor stands above the path's lowest, until
-        // a probe has run there (rule 4).
-        self.reserve
-            .hold_descent(self.base.is_some_and(|base| floor > base) && !self.floor_probed);
+        // a probe has run there (rule 4). A lifted lowest is not the path's:
+        // the floor at it stands above 0, whose margin a re-test needs.
+        let above = self.base.is_some_and(|base| floor > base) && !self.floor_probed;
+        self.reserve.hold_descent(above || self.lifted);
         let landing = if queued || idle || held {
             Landing::Off
         } else if frame.lead.measure.is_some() {
@@ -5293,10 +5439,19 @@ impl Pacer {
                 self.unwarmed_gpu_miss(presented);
             }
         }
+        // The floor-0 guard reads before the judge: a rise it decides is
+        // the floor this reading is judged against, as a stalled check's
+        // level is, so no drain asked against floor 0 skips a target and
+        // lets the next reading of 0 take the rise back; a rise check this
+        // reading would settle goes with the floor it was read on.
+        let (floor, check) = if (self.floor0_late.is_some() || (late > 0 && floor == 0))
+            && self.track_floor0_late(late, presented, !frame.after_idle && !held)
+        {
+            (1, None)
+        } else {
+            (floor, check)
+        };
         self.judge(&frame, late, floor, landing, presented, check, held);
-        if self.floor0_late.is_some() || (late > 0 && floor == 0) {
-            self.track_floor0_late(late, presented, !frame.after_idle && !held);
-        }
         let after = self.window.floor();
         if before.is_some() && after != before {
             self.floor_changed(before, after);
@@ -5395,6 +5550,14 @@ impl Pacer {
                 // comes back, and the floor with it (as a lone frame at the
                 // lowest or deeper rests there).
                 if let Some((old, ..)) = self.lowered_from.filter(|&(old, ..)| read >= old) {
+                    // A pause cut a lifted lowest's re-test off before it
+                    // was confirmed: it failed no lowering, so its wait
+                    // stays.
+                    if self.lifted
+                        && let Some((_, recheck, _)) = self.lowered_from.as_mut()
+                    {
+                        *recheck = recheck.map(Recheck::paused);
+                    }
                     self.restore_lowest();
                     self.window.clear();
                     self.window.push(presented, old);
@@ -5455,7 +5618,7 @@ impl Pacer {
                 if !untouched {
                     self.counts.shallow_dropped += 1;
                     if matches!(self.recheck, Some(Recheck::Running { .. })) {
-                        self.recheck_read(false);
+                        self.recheck_read(false, frame.after_idle);
                     }
                 }
                 return Some(late);
@@ -5522,13 +5685,7 @@ impl Pacer {
             // idle, it may hide the drain. One the guard holds below the
             // lowest leaves it to the guard's run.
             if matches!(self.recheck, Some(Recheck::Running { .. })) && !held {
-                // A frame whose GPU ended too late to read the path lands
-                // at the lowest or later whatever the path (F-1078): no
-                // verdict.
-                let at_lowest = !frame.after_idle && self.base.is_some_and(|base| late <= base);
-                let blind = at_lowest && Self::gpu_end_late(frame);
-                self.counts.recheck_gpu_blind += u64::from(blind);
-                self.recheck_read(at_lowest && !blind);
+                self.recheck_verdict(frame, late);
             }
         }
         if self.moved.is_some() {
@@ -5544,7 +5701,11 @@ impl Pacer {
             // as a recheck would, and the wait for the next starts again (a
             // lone one below the lowest lowers the floor only as the last of
             // a lone run, LONE_DROP_READINGS over LONE_DROP_SPAN, F-781).
-            self.recheck_at = None;
+            // Not a lifted lowest's: a slow first frame reads 1 there, and an
+            // app that pauses more often than the wait would never re-test 0.
+            if !self.lifted {
+                self.recheck_at = None;
+            }
         }
         if frame.lead.is_keep_alive() {
             self.keep_alive_read(late, floor);
@@ -5572,11 +5733,16 @@ impl Pacer {
                 floor = check.level;
             } else if late == check.floor {
                 // At the floor from the ceiling: if an earlier rise check
-                // already stayed at this floor without the learned reserve
-                // stepping up since (and no clean recovery cleared it),
-                // repeating checks cannot move it: believe the rise.
+                // already stayed at this floor within the last FLOOR_SPAN
+                // without the learned reserve stepping up since (and no
+                // clean recovery cleared it), repeating checks cannot move
+                // it: believe the rise. An older one is no cue: misses of
+                // ours, which step nothing, can keep it for as long as they
+                // come, and this one may be a stall that ended (P-7).
                 if let Some(cur_e) = self.reserve.reserve_ns()
-                    && self.kept_check.is_some_and(|(prev_e, _)| cur_e <= prev_e)
+                    && self.kept_check.is_some_and(|(prev_e, _, kept_at)| {
+                        cur_e <= prev_e && at.saturating_sub(kept_at) < FLOOR_SPAN_NS
+                    })
                 {
                     self.raise_floor(check.level, at);
                     self.suspect = None;
@@ -5586,7 +5752,7 @@ impl Pacer {
                     // The lead the readings were called with was too low, or
                     // the display held them and let go in between. The next
                     // readings tell which.
-                    self.kept_check = self.reserve.reserve_ns().map(|e| (e, 0));
+                    self.kept_check = self.reserve.reserve_ns().map(|e| (e, 0, at));
                     self.suspect = Some(Suspect {
                         step_from_ns: check.step_from_ns,
                         left: SUSPECT_READINGS,
@@ -5738,39 +5904,43 @@ impl Pacer {
         if held || frame.lead.measure.is_some() || matches!(landing, Landing::Off) {
             return;
         }
-        let Some((prev_e, clean)) = self.kept_check else {
+        let Some((prev_e, clean, kept_at)) = self.kept_check else {
             return;
         };
         if late > floor {
-            self.kept_check = Some((prev_e, 0));
+            self.kept_check = Some((prev_e, 0, kept_at));
         } else if matches!(landing, Landing::Clean) {
             if clean + 1 >= SUSPECT_READINGS {
                 self.kept_check = None;
             } else {
-                self.kept_check = Some((prev_e, clean + 1));
+                self.kept_check = Some((prev_e, clean + 1, kept_at));
             }
         }
     }
 
-    /// Floor-0 late-share and slow-creep guard: raises floor 0 to 1 if a
-    /// steady stream stays over 20% late for [`FLOOR0_LATE_FROZEN_SECS`]
-    /// consecutive 1-second buckets without the learned reserve rising, or for
-    /// [`FLOOR0_LATE_CREEP_SECS`] consecutive buckets even while it climbs.
-    /// Out of line: steady clean floor-0 frames never enter here.
+    /// Floor-0 late-share and slow-creep guard (F-1103, rule 4): raises
+    /// floor 0 to 1 when over 20 % of a steady stream's readings are late,
+    /// follow-on readings queued behind a late one included, for
+    /// [`FLOOR0_LATE_FROZEN_SECS`] consecutive 1-second buckets without the
+    /// learned reserve rising, or for [`FLOOR0_LATE_CREEP_SECS`]
+    /// consecutive buckets even while it climbs. It raises on a late
+    /// reading, the first within a second of that. Whether it raised the
+    /// floor: read before the judge, the reading is then judged against
+    /// floor 1. Out of line: steady clean floor-0 frames never enter here.
     #[cold]
     #[inline(never)]
-    fn track_floor0_late(&mut self, late: i64, at: u64, steady: bool) {
+    fn track_floor0_late(&mut self, late: i64, at: u64, steady: bool) -> bool {
         if !steady || self.base.is_none() || self.window.floor() != Some(0) {
             self.floor0_late = None;
-            return;
+            return false;
         }
         let Some(cur_e) = self.reserve.reserve_ns() else {
             self.floor0_late = None;
-            return;
+            return false;
         };
         let Some(at_nz) = NonZeroU64::new(at) else {
             self.floor0_late = None;
-            return;
+            return false;
         };
         let is_late = u16::from(late > 0);
         let Some(mut state) = self.floor0_late else {
@@ -5784,18 +5954,18 @@ impl Pacer {
                     no_e_secs: 0,
                 });
             }
-            return;
+            return false;
         };
         let start = state.start_ns.get();
         if at < start {
             self.floor0_late = None;
-            return;
+            return false;
         }
         if at - start < FLOOR0_LATE_BUCKET_NS {
             state.total = state.total.saturating_add(1);
             state.late = state.late.saturating_add(is_late);
             self.floor0_late = Some(state);
-            return;
+            return false;
         }
         let bad = state.total >= FLOOR0_LATE_MIN_FRAMES
             && u32::from(state.late) * 5 > u32::from(state.total);
@@ -5812,7 +5982,7 @@ impl Pacer {
             } else {
                 None
             };
-            return;
+            return false;
         }
         let bad_secs = state.bad_secs.saturating_add(1);
         let no_e_secs = if cur_e > state.last_e {
@@ -5821,10 +5991,28 @@ impl Pacer {
             state.no_e_secs.saturating_add(1)
         };
         if no_e_secs >= FLOOR0_LATE_FROZEN_SECS || bad_secs >= FLOOR0_LATE_CREEP_SECS {
+            // It rises on a late reading, whose frame holds the queue floor 1
+            // needs: after one on time nothing is queued, and the next
+            // readings of 0 would take the rise back.
+            if is_late == 0 {
+                self.floor0_late = (at - start < 2 * FLOOR0_LATE_BUCKET_NS).then_some(state);
+                return false;
+            }
             self.floor0_late = None;
             self.raise_floor(1, at);
             self.counts.floor_late_rises += 1;
-            return;
+            // A lowest of 0 that nothing but this load refutes (confirmed,
+            // or the ladder's; one a lowering left unconfirmed came back
+            // with the rise): 1 stands as the path's lowest, provisionally
+            // (`lifted`). At the lowest, the ladder probes nothing below the
+            // rise, and the shallow guard holds the readings of 0 that an
+            // earlier skip's drain gives, where the floor window would take
+            // the rise back on the first.
+            if self.base.is_some_and(|base| base < 1) {
+                self.lift_lowest(1, Some(Recheck::ARMED));
+                self.lifted = true;
+            }
+            return true;
         }
         self.floor0_late = Some(Floor0Late {
             start_ns: at_nz,
@@ -5834,6 +6022,7 @@ impl Pacer {
             bad_secs,
             no_e_secs,
         });
+        false
     }
 
     /// The floor-rise rule's rise to `level`, read at `at` (rule 4). A lowest
@@ -5848,8 +6037,7 @@ impl Pacer {
         self.window.push(at, level);
         self.rise = None;
         self.shallow = None;
-        self.kept_check = None;
-        self.floor0_late = None;
+        self.forget_level();
         self.counts.floor_rises += 1;
         if self.lowered_from.is_some() {
             self.restore_lowest();
@@ -5867,14 +6055,23 @@ impl Pacer {
         let Some((old, recheck, _)) = self.lowered_from.take() else {
             return;
         };
-        self.keep_alive_e = None;
-        self.base = Some(old);
-        // A lowest of 0 holds no recheck (F-1078): nothing lands shallower.
-        self.recheck = (old > 0).then(|| Recheck::after_failed_lowering(recheck));
-        self.recheck_at = None;
-        self.lone_below = None;
+        self.lift_lowest(old, recheck);
         self.restart_ladder();
         self.counts.lowest_restores += 1;
+    }
+
+    /// The path's lowest goes back up to `lowest`, a lowering below it
+    /// refuted: its recheck, from where it `stood`, is armed on the backoff
+    /// ([`Recheck::after_failed_lowering`]), and the recheck's wait, the
+    /// keep-alive and the lone run start again.
+    fn lift_lowest(&mut self, lowest: i64, stood: Option<Recheck>) {
+        self.keep_alive_e = None;
+        self.base = Some(lowest);
+        // A lowest of 0 holds no recheck (F-1078): nothing lands shallower.
+        self.recheck = (lowest > 0)
+            .then(|| Recheck::after_failed_lowering(stood, self.recheck_doublings(false)));
+        self.recheck_at = None;
+        self.lone_below = None;
     }
 
     /// One reading of `frame` at a lowest not yet confirmed (F-805, rule 4),
@@ -5912,6 +6109,9 @@ impl Pacer {
             Some((old, recheck, 0))
         } else if readings + 1 >= LOWEST_CONFIRM_READINGS {
             self.counts.lowest_confirms += 1;
+            // A lift ends at 0: a lowest confirmed above it, as after a
+            // deeper rise, is not the path's.
+            self.lifted &= floor > 0;
             self.keep_alive_e = None;
             None
         } else {
@@ -5946,8 +6146,7 @@ impl Pacer {
         // with it.
         self.check.take_if(|check| Some(check.floor) != after);
         self.suspect = None;
-        self.kept_check = None;
-        self.floor0_late = None;
+        self.forget_level();
         self.recheck_frames = 0;
     }
 
@@ -6053,7 +6252,7 @@ impl Pacer {
             {
                 match self.recheck_at {
                     None => {
-                        self.recheck_at = Some(at.saturating_add(Recheck::gap_ns(tries, fast)));
+                        self.recheck_at = Some(at.saturating_add(self.recheck_gap_ns(tries, fast)));
                     }
                     Some(due) if at >= due => self.recheck_due(fast),
                     Some(_) => {}
@@ -6077,7 +6276,10 @@ impl Pacer {
                 } else if let Some((old, Some(recheck), _)) = lowered
                     && old == floor
                 {
-                    Some(Recheck::after_failed_lowering(Some(recheck)))
+                    Some(Recheck::after_failed_lowering(
+                        Some(recheck),
+                        self.recheck_doublings(false),
+                    ))
                 } else {
                     Some(Recheck::ARMED)
                 };
@@ -6113,6 +6315,15 @@ impl Pacer {
         self.counts.full_screen_rechecks += u64::from(fast);
         self.probe();
         self.probe_due = Some(ProbeKind::Recheck);
+    }
+
+    /// Whether `frame`'s present call returned more than
+    /// [`crate::PACED_CALL_SLACK`] after its planned instant, wherever it
+    /// landed: its own work, or its wake, was late.
+    #[inline]
+    fn called_late(frame: &Unread) -> bool {
+        frame.returned_ns
+            > add_signed(frame.target_ns, -frame.reserve_ns).saturating_add(PACED_CALL_SLACK_NS)
     }
 
     /// Whether G-hat with [`RECHECK_GPU_ROOM_NS`] comes over the reserve's
@@ -6152,26 +6363,69 @@ impl Pacer {
         }
     }
 
-    /// A recheck's verdict (rule 4): `unchanged`, it is done until
-    /// something re-arms it if one since it was armed afresh read so too,
-    /// else it runs once more; else inconclusive (a late landing, a run the
-    /// shallow guard dropped, or a frame after idle may have hidden its
-    /// drain), and it runs again, keeping an unchanged reading before it.
-    /// Armed again, it is due after the next steady reading at the lowest,
-    /// its wait doubled ([`RECHECK_MAX_GAP`] at most). Out of line: once a
-    /// recheck.
+    /// The verdict of a recheck on the first frame judged after its skip
+    /// ([`Self::judge`]): unchanged at the lowest, else none. A frame whose
+    /// GPU ended too late to read the path lands at the lowest or later
+    /// whatever the path (F-1078), and so does one called late: neither says
+    /// anything. Out of line: once a recheck.
     #[cold]
     #[inline(never)]
-    const fn recheck_read(&mut self, unchanged: bool) {
+    fn recheck_verdict(&mut self, frame: &Unread, late: i64) {
+        let at_lowest = !frame.after_idle && self.base.is_some_and(|base| late <= base);
+        let gpu_blind = at_lowest && Self::gpu_end_late(frame);
+        let call_blind = at_lowest && !gpu_blind && Self::called_late(frame);
+        self.counts.recheck_gpu_blind += u64::from(gpu_blind);
+        self.counts.recheck_call_blind += u64::from(call_blind);
+        self.recheck_read(at_lowest && !gpu_blind && !call_blind, frame.after_idle);
+    }
+
+    /// The wait before a recheck ([`Recheck::gap_ns`]), a lifted lowest's
+    /// doubled past [`RECHECK_MAX_GAP`] ([`LIFTED_RECHECK_MAX_GAP_NS`]).
+    fn recheck_gap_ns(&self, tries: u8, fast: bool) -> u64 {
+        if self.lifted {
+            (RECHECK_FIRST_GAP_NS << tries.min(LIFTED_RECHECK_DOUBLINGS))
+                .min(LIFTED_RECHECK_MAX_GAP_NS)
+        } else {
+            Recheck::gap_ns(tries, fast)
+        }
+    }
+
+    /// The most doublings of a recheck's first wait ([`Recheck::doublings`]),
+    /// a lifted lowest's further ([`LIFTED_RECHECK_MAX_GAP_NS`]).
+    const fn recheck_doublings(&self, fast: bool) -> u8 {
+        if self.lifted {
+            LIFTED_RECHECK_DOUBLINGS
+        } else {
+            Recheck::doublings(fast)
+        }
+    }
+
+    /// A recheck's verdict (rule 4): `unchanged`, it is done until
+    /// something re-arms it if one since it was armed afresh read so too,
+    /// else it runs once more (a lifted lowest's as often as it is read so,
+    /// [`Self::lifted`]); else inconclusive (a late landing, a late call or
+    /// GPU end, a run the shallow guard dropped, or a frame after idle may
+    /// have hidden its drain), and it runs again, keeping an unchanged
+    /// reading before it. Armed again, it is due after the next steady
+    /// reading at the lowest, its wait doubled
+    /// ([`Self::recheck_doublings`] times at most). One a pause cut off
+    /// (`paused`) tested nothing: a lifted lowest's wait runs on through
+    /// pauses, so it stays as it is, or bursts of a few frames would take
+    /// it to its cap. Out of line: once a recheck.
+    #[cold]
+    #[inline(never)]
+    const fn recheck_read(&mut self, unchanged: bool, paused: bool) {
         let (tries, once, fast) = match self.recheck {
             Some(recheck) => (recheck.tries(), recheck.once(), recheck.fast()),
             None => (0, false, false),
         };
-        self.recheck = Some(if unchanged && once {
+        // A path that was at 0 is rechecked for as long as its
+        // lowest is lifted: a load reads it unchanged as often as it likes.
+        self.recheck = Some(if unchanged && once && !self.lifted {
             Recheck::Done
         } else {
             Recheck::Armed {
-                tries: if tries < Recheck::doublings(fast) {
+                tries: if tries < self.recheck_doublings(fast) && !(paused && self.lifted) {
                     tries + 1
                 } else {
                     tries
@@ -7617,9 +7871,21 @@ mod tests {
         // Not yet planned.
         let mut sim = with_a_check();
         sim.pacer.rise = Some((2, 2));
+        // What was counted against the floor goes with it (P-12).
+        sim.pacer.kept_check = Some((0, 0, 1));
+        sim.pacer.floor0_late = Some(Floor0Late {
+            start_ns: NonZeroU64::MIN,
+            last_e: 0,
+            total: 1,
+            late: 1,
+            bad_secs: 1,
+            no_e_secs: 1,
+        });
         sim.pacer.set_path(path);
         assert!(sim.pacer.check.is_none(), "path, unplanned");
         assert_eq!(sim.pacer.rise, None);
+        assert_eq!(sim.pacer.kept_check, None);
+        assert!(sim.pacer.floor0_late.is_none());
         // Its frame called, its reading out.
         let mut sim = with_a_check();
         let (id, start) = call_the_check(&mut sim);
@@ -7729,6 +7995,81 @@ mod tests {
     /// The most m and E may end at after the stalls: where the path's
     /// 850 µs need puts them.
     const STALL_LEAD_MAX: i64 = signed_us(1_000);
+
+    /// A kept rise check ages out (P-7, the council of 2026-12-21). A check
+    /// kept at the floor, then 10 s of judged readings with one call in
+    /// three late past the reserve: those cost misses step nothing and each
+    /// resets the kept check's clean run, so it never clears on its own.
+    /// Without an age bound the next stall's check, landing at the floor as
+    /// the first did, with E where it left it, reads as a stalled one and
+    /// raises the floor: the reading the module doc names as one a stall
+    /// that ended gives, which must raise nothing. One [`FLOOR_SPAN`] old, a
+    /// kept check is gone; a millisecond short of it, a second check at the
+    /// floor still believes the rise.
+    #[test]
+    fn a_kept_check_ages_out_under_cost_misses() {
+        let mut sim = dell_path_at_its_lowest();
+        let steady = a_steady_frame(&sim);
+        // The check's frame is the pacer's measurement, called at the
+        // ceiling: no clean run counts it.
+        let measured = Unread {
+            lead: Lead {
+                measure: Some(Measure::Check),
+                ..steady.lead
+            },
+            ..steady
+        };
+        let start = sim.now;
+        let check = RiseCheck {
+            level: 3,
+            step_from_ns: Some(signed_us(300)),
+            floor: 2,
+            planned: true,
+            left: false,
+        };
+        // One judged reading against the floor 2, `ms` after the start: the
+        // check's frame when `check` is given, else a steady one.
+        let judge =
+            |sim: &mut Sim, ms: u64, late: i64, landing: Landing, check: Option<RiseCheck>| {
+                let frame = if check.is_some() { &measured } else { &steady };
+                sim.pacer.skip_due = 0;
+                sim.pacer.judge_from = None;
+                sim.pacer
+                    .judge(frame, late, 2, landing, start + ms * MS, check, false);
+            };
+        let before = sim.pacer.counts();
+        assert!(sim.pacer.kept_check.is_none());
+        judge(&mut sim, 0, 2, Landing::Clean, Some(check));
+        assert!(sim.pacer.kept_check.is_some(), "kept");
+        // A frame every 6 ms for 10 s, one call in three late.
+        for n in 1..1_667_u64 {
+            if n % 3 == 0 {
+                judge(&mut sim, n * 6, 3, Landing::CostMiss, None);
+            } else {
+                judge(&mut sim, n * 6, 2, Landing::Clean, None);
+            }
+        }
+        judge(&mut sim, 10_002, 2, Landing::Clean, Some(check));
+        let counts = sim.pacer.counts();
+        let case = format!("{counts:?}, floor {:?}", sim.pacer.floor());
+        assert_eq!(
+            counts.rise_checks_kept - before.rise_checks_kept,
+            2,
+            "the later check is kept anew: {case}"
+        );
+        assert_eq!(
+            counts.rise_checks_stalled, before.rise_checks_stalled,
+            "{case}"
+        );
+        assert_eq!(sim.pacer.floor(), Some(2), "{case}");
+        // The bound: a span after the kept one, kept anew; just within it,
+        // the check still believes the rise.
+        let stalled = |sim: &Sim| sim.pacer.counts().rise_checks_stalled;
+        judge(&mut sim, 11_002, 2, Landing::Clean, Some(check));
+        assert_eq!(stalled(&sim), before.rise_checks_stalled, "a span old");
+        judge(&mut sim, 12_001, 2, Landing::Clean, Some(check));
+        assert_eq!(stalled(&sim), before.rise_checks_stalled + 1, "within it");
+    }
 
     /// A suspected lead goes with the floor it was read on and with the
     /// key: a floor change or a new path clears it, and nothing steps.
@@ -11282,6 +11623,47 @@ mod tests {
     std::thread_local! {
         /// The seed of [`direct_need`]'s draws.
         static DIRECT_SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// The load [`under_load`] reads.
+        static LATE_LOAD: std::cell::Cell<LateLoad> = const { std::cell::Cell::new(LateLoad::NONE) };
+    }
+
+    /// A load of late calls: from frame `from` to `to`, the first `late` of
+    /// every `of` frames are called `by_us` late, the pattern `phase` frames on.
+    #[derive(Clone, Copy, Debug)]
+    struct LateLoad {
+        from: u64,
+        to: u64,
+        late: u64,
+        of: u64,
+        by_us: u64,
+        phase: u64,
+    }
+
+    impl LateLoad {
+        const NONE: Self = Self {
+            from: 0,
+            to: 0,
+            late: 0,
+            of: 1,
+            by_us: 0,
+            phase: 0,
+        };
+
+        /// The load as a [`Sim`] takes it, one at a time on a thread.
+        fn set(self) -> Late {
+            LATE_LOAD.set(self);
+            under_load
+        }
+    }
+
+    /// How late [`LATE_LOAD`] calls frame `id`.
+    fn under_load(id: u64) -> u64 {
+        let load = LATE_LOAD.get();
+        if (load.from..load.to).contains(&id) && (id + load.phase) % load.of < load.late {
+            load.by_us * US
+        } else {
+            0
+        }
     }
 
     /// The panel's direct full-screen path as the 2026-12-11 runs read it
@@ -11723,7 +12105,7 @@ mod tests {
                     panic!("{path:?}: {:?}", sim.pacer.recheck);
                 };
                 *wait = Recheck::gap_ns(tries, fast) / 1_000_000_000;
-                sim.pacer.recheck_read(false);
+                sim.pacer.recheck_read(false, false);
             }
             assert_eq!(read, waits, "{path:?}");
         }
@@ -12699,100 +13081,6 @@ mod tests {
         }
     }
 
-    /// F-1103's runs (the cap council, 2026-12-17), each from T7's lowering
-    /// with most present calls late, on so few on time that E never steps:
-    /// 3 or 6 of 120 on time, floor 0 for 1.02 s (40 refreshes repeated)
-    /// or 1.72 s (68) each lowering, lowered again every 5.88 s or 6.59 s
-    /// (the plain recheck the settle arms, not C4's full-screen one, by the
-    /// code); 6 of 60, floor 0 for the whole 30 s, 1187 refreshes repeated,
-    /// with no keep-alive and E frozen. Printed: each run's floor-0
-    /// stretches, how the reserve read its frames, and the counters that
-    /// say which mechanism holds the floor (rise checks, rebases,
-    /// rechecks). A probe: F-1103 turns it into a pin.
-    #[test]
-    #[ignore = "a probe for F-1103: prints the stuck-late and re-lowering runs"]
-    fn stuck_late_and_relowering_probe() {
-        fn three_in_120(id: u64) -> u64 {
-            if id % 120 < 3 { 0 } else { 400 * US }
-        }
-        fn six_in_120(id: u64) -> u64 {
-            if id % 120 < 6 { 0 } else { 400 * US }
-        }
-        fn six_in_60(id: u64) -> u64 {
-            if id % 60 < 6 { 0 } else { 400 * US }
-        }
-        let runs: [(&str, Late); 3] = [
-            ("3 of 120", three_in_120),
-            ("6 of 120", six_in_120),
-            ("6 of 60", six_in_60),
-        ];
-        for (name, creep) in runs {
-            let mut sim = direct_entered(0, FULL, need_1700, -1_000 * US as i64);
-            let mut e = Vec::new();
-            let (low, t_low) = run_to_low(&mut sim, &mut e);
-            let read_from = sim.readings.len();
-            let at_low = sim.pacer.counts();
-            sim.call_late_of = Some(creep);
-            run_to(&mut sim, t_low + 30_000 * MS, &mut e);
-            let first = sim.starts[0].target_ns;
-            let counts = sim.pacer.counts();
-            let mut stretches = Vec::new();
-            let mut from: Option<usize> = None;
-            for id in low..=sim.floors.len() {
-                let at_0 = sim.floors.get(id) == Some(&Some(0));
-                match (at_0, from) {
-                    (true, None) => from = Some(id),
-                    (false, Some(start)) => {
-                        let to = id.min(sim.starts.len() - 1);
-                        stretches.push(format!(
-                            "{:.2}+{:.2}s rep {}",
-                            (sim.starts[start].target_ns - first) as f64 / 1e9,
-                            (sim.starts[to].target_ns - sim.starts[start].target_ns) as f64 / 1e9,
-                            repeated(&sim, start, to)
-                        ));
-                        from = None;
-                    }
-                    _ => {}
-                }
-            }
-            let mut landings = std::collections::BTreeMap::new();
-            for reading in &sim.readings[read_from..] {
-                *landings
-                    .entry(format!("{:?}@{}", reading.landing, reading.late))
-                    .or_insert(0_u32) += 1;
-            }
-            println!(
-                "{name}: t_low {:.2} s, E {:?} to {:?}, {} repeated from the lowering",
-                t_low as f64 / 1e9,
-                e[low],
-                e.last().copied().flatten(),
-                repeated(&sim, low, sim.frame_glass.len())
-            );
-            println!(
-                "  floor-0 stretches (from the first frame): {}",
-                stretches.join(", ")
-            );
-            println!("  landings: {landings:?}");
-            println!(
-                "  since the lowering: rise checks {} (kept {}, proven {}, deep {}), rebases {}, \
-                 rechecks {}, full-screen rechecks {}, lowest restores {}, confirms {}, \
-                 keep-alives {}, floor rises {}, skips {}",
-                counts.rise_checks - at_low.rise_checks,
-                counts.rise_checks_kept - at_low.rise_checks_kept,
-                counts.rise_checks_proven - at_low.rise_checks_proven,
-                counts.rise_checks_deep - at_low.rise_checks_deep,
-                counts.rebases - at_low.rebases,
-                counts.rechecks - at_low.rechecks,
-                counts.full_screen_rechecks - at_low.full_screen_rechecks,
-                counts.lowest_restores - at_low.lowest_restores,
-                counts.lowest_confirms - at_low.lowest_confirms,
-                counts.keep_alives - at_low.keep_alives,
-                counts.floor_rises - at_low.floor_rises,
-                counts.skips - at_low.skips
-            );
-        }
-    }
-
     /// Collect `(start_target_ns, end_target_ns, repeats)` for every floor-0
     /// stretch from frame `low` onward.
     fn floor0_stretches(sim: &Sim, low: usize) -> Vec<(u64, u64, u64)> {
@@ -12817,10 +13105,57 @@ mod tests {
         stretches
     }
 
+    /// Where the floor, the lowest and its recheck stand after each of the
+    /// first two failed lowerings of a re-lowering run from T7's lowering at
+    /// `t_low`: 4 s and 12 s after it, each past its stretch at 0 and the
+    /// settle that ends it and before the recheck lowers again.
+    fn settled_rechecks(
+        sim: &mut Sim,
+        t_low: u64,
+        e: &mut Vec<Option<i64>>,
+    ) -> [(Option<i64>, Option<i64>, Option<Recheck>); 2] {
+        let mut at = |until: u64| {
+            run_to(sim, t_low + until, e);
+            (sim.pacer.floor(), sim.pacer.base, sim.pacer.recheck)
+        };
+        [at(4_000 * MS), at(12_000 * MS)]
+    }
+
+    /// The recheck backs off lowering by lowering (P-6): the first failed
+    /// lowering, T7's own, which a full-screen recheck ran, brings its
+    /// recheck back on the plain schedule with no doubling yet
+    /// ([`Recheck::brought_back`]); each lowering a recheck ran and the path
+    /// refuted doubles the wait once more ([`Recheck::after_failed_lowering`]):
+    /// 0, 1, then 2 at the end of the 30 s, back at the lowest of 1 each
+    /// time.
+    fn assert_backs_off(
+        settled: [(Option<i64>, Option<i64>, Option<Recheck>); 2],
+        end: Option<Recheck>,
+        case: &str,
+    ) {
+        let armed = |tries| {
+            Some(Recheck::Armed {
+                tries,
+                once: false,
+                fast: false,
+            })
+        };
+        assert_eq!(
+            settled,
+            [(Some(1), Some(1), armed(0)), (Some(1), Some(1), armed(1))],
+            "each failed lowering settles back at 1, its recheck stepped: {case}"
+        );
+        assert_eq!(end, armed(2), "the third steps it again: {case}");
+    }
+
     /// Pinned 3-of-120 and 6-of-120 re-lowering runs: when a lowering to 0
     /// fails to confirm and the ladder settles back at the prior lowest, the
     /// recheck wait doubles (`4 -> 8 -> 16 s`) instead of resetting to 4 s on
-    /// every rebase.
+    /// every rebase. Bound from below too (P-6, the council of 2026-12-21):
+    /// the path is re-lowered (three stretches at 0, two rechecks), each
+    /// failed lowering steps the recheck as [`assert_backs_off`] says, and
+    /// the second wait is the first's doubled; a pacer that never re-lowers
+    /// or never backs off fails it.
     #[test]
     fn relowering_backs_off_under_three_and_six_of_120() {
         fn three_in_120(id: u64) -> u64 {
@@ -12838,37 +13173,44 @@ mod tests {
             let (low, t_low) = run_to_low(&mut sim, &mut e);
             let at_low = sim.pacer.counts();
             sim.call_late_of = Some(creep);
+            let settled = settled_rechecks(&mut sim, t_low, &mut e);
             run_to(&mut sim, t_low + 30_000 * MS, &mut e);
             let counts = sim.pacer.counts();
             let stretches = floor0_stretches(&sim, low);
-            let case = format!("{name}: stretches {stretches:?}, counts {counts:?}");
-            assert!(
-                stretches.len() <= 3,
-                "backoff bounds lowerings to <= 3 in 30 s: {case}"
+            let case = format!(
+                "{name}: settled {settled:?}, end {:?}, stretches {stretches:?}, counts {counts:?}",
+                sim.pacer.recheck
+            );
+            assert_backs_off(settled, sim.pacer.recheck, &case);
+            assert_eq!(
+                stretches.len(),
+                3,
+                "re-lowered twice, backed off to 3 lowerings in 30 s: {case}"
             );
             assert!(
                 stretches.iter().all(|&(s, end, _)| end - s <= 2_500 * MS),
                 "no stuck floor-0 stretch: {case}"
             );
-            assert!(
-                counts.rechecks - at_low.rechecks <= 2,
-                "recheck count bounded by doubling backoff: {case}"
+            assert_eq!(
+                counts.rechecks - at_low.rechecks,
+                2,
+                "two rechecks on the doubling backoff: {case}"
             );
-            if stretches.len() == 3 {
-                let gap1 = stretches[1].0 - stretches[0].1;
-                let gap2 = stretches[2].0 - stretches[1].1;
-                assert!(
-                    gap2 > gap1 + 3_000 * MS,
-                    "second wait doubled ({gap1} -> {gap2}): {case}"
-                );
-            }
+            let gap1 = stretches[1].0 - stretches[0].1;
+            let gap2 = stretches[2].0 - stretches[1].1;
+            assert!(
+                gap1 >= RECHECK_FIRST_GAP_NS && gap2 > gap1 + 3_000 * MS,
+                "second wait doubled ({gap1} -> {gap2}): {case}"
+            );
         }
     }
 
     /// Pinned 6-of-60 stuck-late run: without the stalled-check guard, kept
     /// rise checks hold floor 0 for the full 30 s with E frozen (`1186`
     /// repeated). With the guard, the second kept check raises floor 0 back to
-    /// 1 and `restore_lowest` doubles the recheck wait (`4 -> 8 -> 16 s`).
+    /// 1 and `restore_lowest` doubles the recheck wait (`4 -> 8 -> 16 s`),
+    /// bound from below as [`relowering_backs_off_under_three_and_six_of_120`]
+    /// is (P-6).
     #[test]
     fn six_of_sixty_breaks_stuck_late_loop_and_backs_off() {
         fn six_in_60(id: u64) -> u64 {
@@ -12879,11 +13221,16 @@ mod tests {
         let (low, t_low) = run_to_low(&mut sim, &mut e);
         let at_low = sim.pacer.counts();
         sim.call_late_of = Some(six_in_60);
+        let settled = settled_rechecks(&mut sim, t_low, &mut e);
         run_to(&mut sim, t_low + 30_000 * MS, &mut e);
         let counts = sim.pacer.counts();
         let stretches = floor0_stretches(&sim, low);
         let total_repeats = repeated(&sim, low, sim.frame_glass.len());
-        let case = format!("6 of 60: stretches {stretches:?}, repeats {total_repeats}, {counts:?}");
+        let case = format!(
+            "6 of 60: settled {settled:?}, end {:?}, stretches {stretches:?}, \
+             repeats {total_repeats}, {counts:?}",
+            sim.pacer.recheck
+        );
         assert!(
             counts.rise_checks_stalled - at_low.rise_checks_stalled >= 1,
             "stalled rise check must break the loop: {case}"
@@ -12892,23 +13239,28 @@ mod tests {
             counts.lowest_restores - at_low.lowest_restores >= 1,
             "lowest must be restored: {case}"
         );
-        assert!(
-            stretches.len() <= 3,
-            "re-lowering backoff bounds stretches to <= 3 in 30 s: {case}"
+        assert_backs_off(settled, sim.pacer.recheck, &case);
+        assert_eq!(
+            stretches.len(),
+            3,
+            "re-lowered twice, backed off to 3 lowerings in 30 s: {case}"
+        );
+        assert_eq!(
+            counts.rechecks - at_low.rechecks,
+            2,
+            "two rechecks on the doubling backoff: {case}"
         );
         assert!(
             stretches.iter().all(|&(s, end, _)| end - s <= 1_500 * MS),
             "every floor-0 stretch exits quickly: {case}"
         );
         assert!(total_repeats < 300, "far fewer than 1186 repeats: {case}");
-        if stretches.len() == 3 {
-            let gap1 = stretches[1].0 - stretches[0].1;
-            let gap2 = stretches[2].0 - stretches[1].1;
-            assert!(
-                gap2 > gap1 + 3_000 * MS,
-                "restore backoff doubled wait ({gap1} -> {gap2}): {case}"
-            );
-        }
+        let gap1 = stretches[1].0 - stretches[0].1;
+        let gap2 = stretches[2].0 - stretches[1].1;
+        assert!(
+            gap1 >= RECHECK_FIRST_GAP_NS && gap2 > gap1 + 3_000 * MS,
+            "restore backoff doubled wait ({gap1} -> {gap2}): {case}"
+        );
     }
 
     /// D1: on a lowering to floor 0 with E low and half-refresh landings (first
@@ -13116,7 +13468,7 @@ mod tests {
         );
         let after_first = sim.pacer.counts();
         assert_eq!(after_first.rise_checks_stalled, before.rise_checks_stalled);
-        let (e1, _) = sim.pacer.kept_check.expect("kept_check armed");
+        let (e1, ..) = sim.pacer.kept_check.expect("kept_check armed");
 
         // Step E up directly (as a proven miss would) without clearing
         // kept_check, and run until rise check #2 settles.
@@ -13137,7 +13489,7 @@ mod tests {
             "second check stayed at floor: {after_second:?}"
         );
         assert_eq!(sim.pacer.floor(), Some(0));
-        assert_eq!(sim.pacer.kept_check.map(|(e, _)| e), Some(e2));
+        assert_eq!(sim.pacer.kept_check.map(|(e, ..)| e), Some(e2));
 
         // Now with NO further E step, rise check #3 MUST fire the guard.
         sim.stop = Some(|pacer| pacer.counts().rise_checks_stalled > 0);
@@ -13155,49 +13507,840 @@ mod tests {
     /// share (> 20%) where periodic on-time frames keep the floor window at 0
     /// and late frames are cost misses (so no rise checks ever run and E stays
     /// frozen), the floor-0 late-share guard raises floor 0 to 1 after
-    /// `FLOOR0_LATE_FROZEN_SECS` (2 s).
+    /// `FLOOR0_LATE_FROZEN_SECS` (2 s), and the rise holds on that load
+    /// ([`Floor0Rise::assert_holds`]). Each of the load's eight phases: which
+    /// frame a skip lands on decides whether the frame after it reads 0.
     #[test]
     fn floor0_late_share_raises_when_e_is_frozen_without_rise_checks() {
         // Three on-time frames out of every eight ensure steady late==0
         // readings keep the floor window at 0, while the other five frames
         // land late as cost misses (> 50% late, zero rise checks, E frozen).
-        fn five_of_eight_cost_late(id: u64) -> u64 {
-            if id % 8 < 3 { 0 } else { 2_000 * US }
+        fn five_of_eight_cost_late<const PHASE: u64>(id: u64) -> u64 {
+            if (id + PHASE) % 8 < 3 { 0 } else { 2_000 * US }
         }
+        let loads: [Late; 8] = [
+            five_of_eight_cost_late::<0>,
+            five_of_eight_cost_late::<1>,
+            five_of_eight_cost_late::<2>,
+            five_of_eight_cost_late::<3>,
+            five_of_eight_cost_late::<4>,
+            five_of_eight_cost_late::<5>,
+            five_of_eight_cost_late::<6>,
+            five_of_eight_cost_late::<7>,
+        ];
+        for (phase, load) in loads.into_iter().enumerate() {
+            let mut sim = direct_entered(0, FULL, need_1200, 1_500 * US as i64);
+            let mut e = Vec::new();
+            let (_, t_low) = run_to_low(&mut sim, &mut e);
+            run_to(&mut sim, t_low + 2_000 * MS, &mut e);
+            assert_eq!(sim.pacer.floor(), Some(0));
+            assert_eq!(sim.pacer.lowered_from, None, "confirmed floor 0");
+
+            let before = sim.pacer.counts();
+            let start_t = sim.now;
+            sim.call_late_of = Some(load);
+            sim.stop = Some(|pacer| pacer.floor() != Some(0));
+            sim.run(600);
+            let after = sim.pacer.counts();
+            let elapsed = sim.now.saturating_sub(start_t);
+            let case = format!(
+                "frozen late share, phase {phase}: floor {:?}, elapsed {elapsed} ns, {after:?}",
+                sim.pacer.floor()
+            );
+            assert!(sim.stopped, "floor must rise from 0: {case}");
+            assert_eq!(sim.pacer.floor(), Some(1), "floor rose to 1: {case}");
+            assert_eq!(
+                after.rise_checks - before.rise_checks,
+                0,
+                "no rise checks ran: {case}"
+            );
+            assert_eq!(
+                after.floor_late_rises - before.floor_late_rises,
+                1,
+                "floor-0 late guard fired once: {case}"
+            );
+            assert!(
+                (1_900 * MS..=2_600 * MS).contains(&elapsed),
+                "raised around 2 s (got {elapsed} ns): {case}"
+            );
+            // The confirmed lowest of 0 gives way to 1, provisionally, with
+            // a recheck armed to re-test 0 (P-1).
+            assert_eq!(
+                (sim.pacer.base, sim.pacer.lowered_from, sim.pacer.recheck),
+                (Some(1), None, Some(Recheck::ARMED)),
+                "a provisional lowest of 1: {case}"
+            );
+            // What the guard is for: the floor it raises holds on the same
+            // load, and the stream stops repeating refreshes. Run 10 s past
+            // the rise.
+            print!("phase {phase}: ");
+            let rise = past_floor0_rise(&mut sim, &mut e, 10_000 * MS);
+            rise.assert_holds(&format!("frozen late share, phase {phase}"), &sim);
+            assert!(sim.pacer.lifted, "still provisional: {}", rise.trace);
+        }
+    }
+
+    /// A direct path at a confirmed lowest of 0, from frame [`LOAD_FROM`] on.
+    fn confirmed_at_0(need: fn(u64) -> i64) -> Sim {
+        let mut sim = direct_entered(0, FULL, need, 1_500 * US as i64);
+        let mut e = Vec::new();
+        let (_, t_low) = run_to_low(&mut sim, &mut e);
+        run_to(&mut sim, t_low + 2_000 * MS, &mut e);
+        assert_eq!((sim.pacer.base, sim.pacer.lowered_from), (Some(0), None));
+        sim.run(LOAD_FROM - sim.frames);
+        sim
+    }
+    const LOAD_FROM: u64 = 600;
+
+    /// When the floor is at 0 for good after frame `end`, ns after it.
+    fn back_at_0(sim: &Sim, end: usize) -> Option<u64> {
+        (end..sim.floors.len())
+            .rev()
+            .take_while(|&id| sim.floors[id] == Some(0))
+            .last()
+            .map(|back| sim.starts[back].target_ns - sim.starts[end].target_ns)
+    }
+
+    /// The guard's rise holds whatever the shape of the load (P-1, both
+    /// reviews of 2026-12-21): with few late calls, or late ones in a row
+    /// and then as many on time, a rise on a reading of 0, or one that three
+    /// readings of 0 took back, was gone after a frame, and 30 s repeated
+    /// 599 to 900 refreshes. Now a stream repeats at floor 0 only: before
+    /// the first rise, and in each re-test of 0 after it.
+    #[test]
+    fn the_floor0_guards_rise_holds_on_every_shape_of_load() {
+        for (late, of, by_us) in [
+            (1_u64, 4_u64, 2_000),
+            (1, 5, 2_000),
+            (1, 6, 2_000),
+            (1, 7, 2_000),
+            (1, 9, 2_000),
+            (2, 6, 2_000),
+            (10, 20, 2_000),
+            (20, 60, 2_000),
+            (60, 120, 3_000),
+        ] {
+            for phase in (0..of).step_by(usize::try_from(of.div_ceil(12)).expect("small")) {
+                let mut sim = confirmed_at_0(need_1200);
+                let before = sim.pacer.counts();
+                let load = LateLoad {
+                    from: LOAD_FROM,
+                    to: u64::MAX,
+                    late,
+                    of,
+                    by_us,
+                    phase,
+                };
+                sim.call_late_of = Some(load.set());
+                sim.run(30 * 120);
+                let after = sim.pacer.counts();
+                let from = usize::try_from(LOAD_FROM).expect("small");
+                let (repeats, rises, retests) = (
+                    repeated(&sim, from, sim.starts.len()),
+                    after.floor_late_rises - before.floor_late_rises,
+                    after.rechecks - before.rechecks,
+                );
+                let case = format!(
+                    "{load:?}: {repeats} repeats, {rises} rises, {retests} re-tests, {}",
+                    floor_trace(&sim, from)
+                );
+                assert!(rises >= 1, "the guard fires: {case}");
+                assert!(rises <= 1 + retests, "no rise undone: {case}");
+                assert!(retests <= 5, "a re-test every 4 s at most: {case}");
+                assert!(repeats <= 310, "{case}");
+            }
+        }
+    }
+
+    /// No load leaves a path a refresh deeper than it is (P-1; the manager's
+    /// condition, 2026-12-21): a direct path at a confirmed lowest of 0, a
+    /// load that raises the floor to 1, then clean frames. The path is back
+    /// at 0 for good on a re-test, so after no longer than the load lasted,
+    /// or [`RECHECK_FIRST_GAP`] for a shorter one, and 2 s for the re-test
+    /// itself. With an ordinary recheck, whose second unchanged reading ends
+    /// it, a late-called one's included, calls 3 to 5 ms late left four phases
+    /// of eight at 1 for good after 10 s, and at 4 ms all eight after 30 s;
+    /// either of the two rules alone is enough here.
+    #[test]
+    fn a_load_leaves_no_path_a_refresh_deeper() {
+        let mut raised = 0;
+        for (late, of, by_us, secs) in [
+            (5, 8, 2_000, 10_u64),
+            (5, 8, 3_000, 10),
+            (5, 8, 4_000, 10),
+            (5, 8, 5_000, 10),
+            (5, 8, 6_000, 10),
+            (1, 4, 2_000, 10),
+            (5, 8, 2_000, 30),
+            (5, 8, 4_000, 30),
+            (5, 8, 6_000, 30),
+            (1, 6, 2_000, 30),
+        ] {
+            for phase in 0..8 {
+                let mut sim = confirmed_at_0(need_1200);
+                let before = sim.pacer.counts();
+                let load = LateLoad {
+                    from: LOAD_FROM,
+                    to: LOAD_FROM + secs * 120,
+                    late,
+                    of,
+                    by_us,
+                    phase,
+                };
+                sim.call_late_of = Some(load.set());
+                sim.run(secs * 120);
+                let end = sim.floors.len();
+                raised += sim.pacer.counts().floor_late_rises - before.floor_late_rises;
+                sim.run((secs + 20) * 120);
+                let case = format!(
+                    "{load:?}: {}, {:?}, {:?}",
+                    floor_trace(&sim, end),
+                    sim.pacer.recheck,
+                    sim.pacer.counts()
+                );
+                let back =
+                    back_at_0(&sim, end).unwrap_or_else(|| panic!("back at 0 for good: {case}"));
+                assert!(
+                    back <= secs * 1_000 * MS + 2_000 * MS,
+                    "{back} ns after the load: {case}"
+                );
+                assert_eq!((sim.pacer.base, sim.pacer.lowered_from), (Some(0), None));
+                assert!(!sim.pacer.lifted, "0 confirmed again: {case}");
+            }
+        }
+        assert!(raised >= 60, "the loads raise the floor: {raised}");
+    }
+
+    /// Nor does a GPU load (P-1, the correctness review of 2026-12-21): the
+    /// GPU's time near the lead's ceiling makes a re-test's frame land late,
+    /// so the re-tests read the path unchanged as often as they run. Two such
+    /// readings end an ordinary recheck; the lifted lowest's go on, and find
+    /// 0 once the load is gone.
+    #[test]
+    fn a_gpu_load_ends_no_recheck_of_a_lifted_lowest() {
+        let mut lifted = 0;
+        for seed in 0..40 {
+            let mut sim = direct_entered(seed, FULL, direct_need, 1_500 * US as i64);
+            sim.run(960 - sim.frames);
+            if (sim.pacer.floor(), sim.pacer.base) != (Some(0), Some(0)) {
+                continue;
+            }
+            sim.gpu.push((960, 5 * MS));
+            sim.gpu.push((960 + 30 * 120, DIRECT_GPU));
+            sim.run(30 * 120);
+            if !sim.pacer.lifted {
+                continue;
+            }
+            lifted += 1;
+            assert_ne!(sim.pacer.recheck, Some(Recheck::Done), "seed {seed}");
+            let end = sim.floors.len();
+            sim.run(100 * 120);
+            assert!(
+                back_at_0(&sim, end).is_some(),
+                "seed {seed}: {}, {:?}, {:?}",
+                floor_trace(&sim, end),
+                sim.pacer.recheck,
+                sim.pacer.counts()
+            );
+        }
+        assert!(lifted >= 5, "the guard lifts some: {lifted}");
+    }
+
+    /// An app that pauses more often than a lifted lowest's wait still comes
+    /// back (P-1): after a load of two minutes the wait is a minute, but at the
+    /// margin held for 0 the frames after a pause read 0. Let down over the
+    /// load, the margin kept such an app a refresh deep for as long as it ran.
+    #[test]
+    fn pauses_do_not_put_a_lifted_lowests_retest_off() {
+        for between in [1_200, 5_400] {
+            for phase in 0..8 {
+                let mut sim = confirmed_at_0(need_1200);
+                let load = LateLoad {
+                    from: LOAD_FROM,
+                    to: LOAD_FROM + 120 * 120,
+                    late: 5,
+                    of: 8,
+                    by_us: 3_000,
+                    phase,
+                };
+                sim.call_late_of = Some(load.set());
+                sim.run(120 * 120);
+                assert!(sim.pacer.lifted, "{load:?}");
+                let end = sim.floors.len();
+                for _ in 0..200 * 120 / between {
+                    sim.after_idle(500 * MS);
+                    sim.run(between - 1);
+                }
+                assert!(
+                    back_at_0(&sim, end).is_some_and(|back| back <= 100_000 * MS),
+                    "a pause every {between} frames, {load:?}: {}, {:?}",
+                    floor_trace(&sim, end),
+                    sim.pacer.recheck
+                );
+            }
+        }
+    }
+
+    /// A lifted lowest's rechecks wait 4 s, then twice as long each time, to
+    /// eight minutes (P-1, the ruling of 2026-12-21), where every other's stop
+    /// doubling at a minute. A display that shows one frame now and then, a
+    /// caret's blink, runs none: a re-test needs a stream of frames.
+    #[test]
+    fn a_lifted_lowests_waits_double_to_eight_minutes() {
+        let mut sim = confirmed_at_0(need_1200);
+        sim.pacer.lift_lowest(1, Some(Recheck::ARMED));
+        for (lifted, seconds) in [
+            (true, [4, 8, 16, 32, 64, 128, 256, 480, 480]),
+            (false, [4, 8, 16, 32, 64, 64, 64, 64, 64]),
+        ] {
+            let mut pacer = sim.pacer.clone();
+            pacer.lifted = lifted;
+            for (step, wait) in seconds.into_iter().enumerate() {
+                let Some(Recheck::Armed { tries, fast, .. }) = pacer.recheck else {
+                    panic!("armed: {:?}", pacer.recheck);
+                };
+                assert_eq!(
+                    pacer.recheck_gap_ns(tries, fast),
+                    wait * 1_000 * MS,
+                    "lifted {lifted}, wait {step}"
+                );
+                pacer.recheck_read(false, false);
+            }
+        }
+        sim.pacer.lifted = true;
+        let before = sim.pacer.counts().rechecks;
+        for _ in 0..1_200 {
+            sim.after_idle(500 * MS);
+        }
+        assert_eq!(sim.pacer.counts().rechecks, before, "ten minutes of blinks");
+        assert!(sim.pacer.lifted);
+    }
+
+    /// A path comes back from a lift without missing its way up (P-1, the
+    /// second design review of 2026-12-21): the margin 0 needs is held while
+    /// the lowest is lifted, as at any floor above the path's lowest. When it
+    /// was let down over the load, each return climbed back to it a step for
+    /// every two misses, 38 of them here and about 70 after a GPU load.
+    #[test]
+    fn a_lift_keeps_the_margin_its_path_needs() {
+        for phase in 0..8 {
+            let mut sim = confirmed_at_0(need_1200);
+            let load = LateLoad {
+                from: LOAD_FROM,
+                to: LOAD_FROM + 30 * 120,
+                late: 5,
+                of: 8,
+                by_us: 3_000,
+                phase,
+            };
+            sim.call_late_of = Some(load.set());
+            sim.run(30 * 120);
+            assert!(sim.pacer.lifted, "{load:?}");
+            let end = sim.floors.len();
+            sim.run(60 * 120);
+            let repeats = repeated(&sim, end, sim.starts.len());
+            let case = format!("{load:?}: {repeats} repeats, {}", floor_trace(&sim, end));
+            assert!(back_at_0(&sim, end).is_some(), "{case}");
+            assert!(repeats <= 4, "{case}");
+        }
+    }
+
+    /// A slow first frame after each pause (F-1103, the correctness review of
+    /// 2026-12-22): a GPU that slept ends it late, it reads 1, and the frames
+    /// behind it queue there. So no frame after a pause reads 0, and only the
+    /// re-test brings the path back: with its wait started over at every
+    /// pause, 22 of 24 such apps stayed a refresh deep for as long as they
+    /// ran.
+    #[test]
+    fn a_pause_does_not_start_a_lifted_lowests_wait_over() {
+        for first_us in FIRST_AFTER_REST_US {
+            let mut lifted = 0;
+            for seed in 0..6 {
+                let mut sim = direct_entered(seed, FULL, direct_need, 1_500 * US as i64);
+                let load = LateLoad {
+                    from: 960,
+                    to: 960 + 30 * 120,
+                    late: 5,
+                    of: 8,
+                    by_us: 3_000,
+                    phase: seed,
+                };
+                sim.call_late_of = Some(load.set());
+                sim.run(960 + 30 * 120);
+                lifted += u32::from(sim.pacer.lifted);
+                let end = sim.floors.len();
+                for _ in 0..25 {
+                    slow_first_after_idle(&mut sim, 360, first_us);
+                }
+                assert!(
+                    back_at_0(&sim, end).is_some(),
+                    "seed {seed}, first frame {first_us} us: {}, {:?}",
+                    floor_trace(&sim, end),
+                    sim.pacer.recheck
+                );
+            }
+            assert!(lifted >= 4, "{lifted}");
+        }
+    }
+
+    /// The GPU time of a first frame after a rest, in us; the stream's frames
+    /// take [`DIRECT_GPU`]. Measured on a 165 Hz display (2026-12-22, from
+    /// runs of 2026-11-20 with rests of 2 s, 56 first frames): 3.5 ms at the
+    /// median, 4.6 at the 90th percentile, 5.6 at most, and 0.6 two frames
+    /// later. The built-in panel's are not measured. The sweep goes past both
+    /// ends, so that no rule hangs on one value: with a lifted wait started
+    /// over at every pause, windows stay deep from 4.5 ms on; with a cut-off
+    /// re-test's wait doubled, from 2 ms on.
+    const FIRST_AFTER_REST_US: [u64; 6] = [1_000, 2_000, 3_500, 4_600, 5_600, 8_000];
+
+    /// Half a second of rest, then `frames` frames, the first with `gpu_us`
+    /// of GPU time. The slow frame has to be the first after every rest:
+    /// placed by frame number it wanders into the middle of the bursts, and
+    /// such scenes showed no need for a rule that these need.
+    fn slow_first_after_idle(sim: &mut Sim, frames: u64, gpu_us: u64) {
+        let first = usize::try_from(sim.frames).expect("small");
+        sim.gpu.push((first, gpu_us * US));
+        sim.gpu.push((first + 1, DIRECT_GPU));
+        sim.after_idle(500 * MS);
+        sim.run(frames - 1);
+    }
+
+    /// A re-test a pause cuts off keeps its wait (F-1103, the same review):
+    /// behind slow first frames, bursts of twelve frames cut every one off,
+    /// and when each doubled the wait, ten seconds of load and nine minutes of
+    /// such bursts left the steady stream after them a refresh deep for
+    /// 452 s.
+    #[test]
+    fn a_retest_a_pause_cuts_off_keeps_its_wait() {
+        for first_us in FIRST_AFTER_REST_US {
+            for phase in 0..2 {
+                let mut sim = confirmed_at_0(need_1200);
+                let load = LateLoad {
+                    from: LOAD_FROM,
+                    to: LOAD_FROM + 10 * 120,
+                    late: 5,
+                    of: 8,
+                    by_us: 3_000,
+                    phase,
+                };
+                sim.call_late_of = Some(load.set());
+                sim.run(10 * 120);
+                assert!(sim.pacer.lifted, "{load:?}");
+                let until = sim.now + 530_000 * MS;
+                while sim.now < until {
+                    slow_first_after_idle(&mut sim, 12, first_us);
+                }
+                let steady = sim.floors.len();
+                sim.run(20 * 120);
+                assert!(
+                    back_at_0(&sim, steady).is_some_and(|back| back <= 10_000 * MS),
+                    "{load:?}, first frame {first_us} us: {}, {:?}",
+                    floor_trace(&sim, steady),
+                    sim.pacer.recheck
+                );
+            }
+        }
+    }
+
+    /// The same for bursts too short to read a re-test at all: the next pause
+    /// comes before it has a verdict. Frames of uneven needs, half a minute of
+    /// load and four minutes of four-frame bursts behind the slowest first
+    /// frame measured: the steady stream after them is back within the wait
+    /// the load has brought the re-test to, 32 s (22 s in the slowest of 24
+    /// draws). Doubled by each re-test cut off so, it was over 50 s in nine
+    /// of them, and 76 s at most.
+    #[test]
+    fn a_retest_with_no_verdict_before_a_pause_keeps_its_wait() {
+        let mut lifted = 0;
+        for seed in 0..8 {
+            let mut sim = direct_entered(seed, FULL, direct_need, 1_500 * US as i64);
+            let load = LateLoad {
+                from: 960,
+                to: 960 + 30 * 120,
+                late: 5,
+                of: 8,
+                by_us: 3_000,
+                phase: seed,
+            };
+            sim.call_late_of = Some(load.set());
+            sim.run(960 + 30 * 120);
+            lifted += u32::from(sim.pacer.lifted);
+            let until = sim.now + 240_000 * MS;
+            while sim.now < until {
+                slow_first_after_idle(&mut sim, 4, 5_600);
+            }
+            let steady = sim.floors.len();
+            sim.run(60 * 120);
+            assert!(
+                back_at_0(&sim, steady).is_some_and(|back| back <= 32_000 * MS),
+                "seed {seed}: {}, {:?}",
+                floor_trace(&sim, steady),
+                sim.pacer.recheck
+            );
+        }
+        assert!(lifted >= 4, "{lifted}");
+    }
+
+    /// Nor do bursts of a few frames (P-1, the second correctness review of
+    /// 2026-12-21): with the margin let down over the load, ten seconds of it
+    /// and five minutes of typing left the steady stream after them a refresh
+    /// deep for 202 s.
+    #[test]
+    fn short_bursts_do_not_put_a_lifted_lowests_retest_off() {
+        for burst in [4, 6, 12] {
+            for phase in 0..8 {
+                let mut sim = confirmed_at_0(need_1200);
+                let load = LateLoad {
+                    from: LOAD_FROM,
+                    to: LOAD_FROM + 10 * 120,
+                    late: 5,
+                    of: 8,
+                    by_us: 3_000,
+                    phase,
+                };
+                sim.call_late_of = Some(load.set());
+                sim.run(10 * 120);
+                assert!(sim.pacer.lifted, "{load:?}");
+                let until = sim.now + 300_000 * MS;
+                while sim.now < until {
+                    sim.after_idle(300 * MS);
+                    sim.run(burst - 1);
+                }
+                let steady = sim.floors.len();
+                sim.run(300 * 120);
+                assert!(
+                    back_at_0(&sim, steady).is_some_and(|back| back <= 20_000 * MS),
+                    "bursts of {burst}, {load:?}: {}, {:?}",
+                    floor_trace(&sim, steady),
+                    sim.pacer.recheck
+                );
+            }
+        }
+    }
+
+    /// The lift holds over a deeper rise (P-1, the same review): a spike in
+    /// the load takes the floor to 2, the path comes back to 1, and that 1 is
+    /// confirmed. It is not the path's, so its rechecks still do not end;
+    /// when they did, 43 paths in 80 stayed a refresh deep for good.
+    #[test]
+    fn a_deeper_spike_does_not_end_the_lift() {
+        let mut deeper = 0;
+        for seed in 0..40 {
+            let mut sim = direct_entered(seed, FULL, direct_need, 1_500 * US as i64);
+            sim.run(960 - sim.frames);
+            if (sim.pacer.floor(), sim.pacer.base) != (Some(0), Some(0)) {
+                continue;
+            }
+            let at = |frames: usize| 960 + frames;
+            sim.gpu.push((at(0), 5 * MS));
+            sim.gpu.push((at(10 * 120), 15 * MS));
+            sim.gpu.push((at(13 * 120), 5 * MS));
+            sim.gpu.push((at(30 * 120), DIRECT_GPU));
+            sim.run(30 * 120);
+            let end = sim.floors.len();
+            // A re-test that found 0 under the load ended the lift itself.
+            if !sim.floors.iter().any(|&floor| floor >= Some(2)) || !sim.pacer.lifted {
+                continue;
+            }
+            deeper += 1;
+            sim.run(200 * 120);
+            assert!(
+                back_at_0(&sim, end).is_some(),
+                "seed {seed}: {}, {:?}, {:?}",
+                floor_trace(&sim, end),
+                sim.pacer.recheck,
+                sim.pacer.counts()
+            );
+        }
+        assert!(deeper >= 5, "the lift outlasts a floor of 2: {deeper}");
+    }
+
+    /// A recheck's frame called late gives no verdict (P-1): entered under a
+    /// load, on a path whose lowest nothing has tested yet, two such readings
+    /// would end its rechecks a refresh deep.
+    #[test]
+    fn a_recheck_called_late_gives_no_verdict() {
+        let mut blind = 0;
+        for (late, of, by_us, secs) in [(5, 8, 4_000, 30), (5, 8, 3_000, 10)] {
+            for phase in 0..8 {
+                let mut sim = direct_entered(0, FULL, need_1200, 1_500 * US as i64);
+                let load = LateLoad {
+                    from: ENTRY_FRAMES,
+                    to: ENTRY_FRAMES + secs * 120,
+                    late,
+                    of,
+                    by_us,
+                    phase,
+                };
+                sim.call_late_of = Some(load.set());
+                sim.run(ENTRY_FRAMES + secs * 120);
+                let end = sim.floors.len();
+                blind += sim.pacer.counts().recheck_call_blind;
+                sim.run(100 * 120);
+                assert!(
+                    back_at_0(&sim, end).is_some(),
+                    "{load:?}: {}, {:?}, {:?}",
+                    floor_trace(&sim, end),
+                    sim.pacer.recheck,
+                    sim.pacer.counts()
+                );
+            }
+        }
+        assert!(blind > 0, "some rechecks were called late");
+    }
+
+    /// The reading the floor-0 guard raises on is judged against the floor
+    /// it raises (P-1): a refresh late at floor 0, it is at floor 1, so no
+    /// skip drains it; and a rise check its frame carried goes with floor 0,
+    /// where, as deep as its level, it would raise the floor again.
+    #[test]
+    fn the_floor0_guards_reading_is_judged_against_the_floor_it_raises() {
         let mut sim = direct_entered(0, FULL, need_1200, 1_500 * US as i64);
         let mut e = Vec::new();
         let (_, t_low) = run_to_low(&mut sim, &mut e);
         run_to(&mut sim, t_low + 2_000 * MS, &mut e);
-        assert_eq!(sim.pacer.floor(), Some(0));
-        assert_eq!(sim.pacer.lowered_from, None, "confirmed floor 0");
+        assert_eq!(
+            (sim.pacer.floor(), sim.pacer.base, sim.pacer.lowered_from),
+            (Some(0), Some(0), None),
+            "a confirmed lowest of 0"
+        );
+        let ids: Vec<u64> = sim.pacer.unread.iter().flatten().map(|u| u.id).collect();
+        let id = *ids.iter().min().expect("a frame in flight");
+        for measure in [None, Some(Measure::Check)] {
+            let mut pacer = sim.pacer.clone();
+            pacer.skip_due = 0;
+            pacer.judge_from = None;
+            let frame = pacer
+                .unread
+                .iter_mut()
+                .flatten()
+                .find(|unread| unread.id == id)
+                .expect("the frame");
+            assert!(!frame.after_idle && frame.lead.measure.is_none());
+            frame.lead.measure = measure;
+            // Its G-time as predicted: late, the miss is not the GPU's, and
+            // the check would settle.
+            frame.gpu_ns = frame.lead.gpu_predicted_ns;
+            assert!(frame.gpu_ns.is_some());
+            let presented = frame.target_ns + PANEL.period_ns;
+            pacer.check = measure.map(|_| RiseCheck {
+                level: 1,
+                step_from_ns: None,
+                floor: 0,
+                planned: true,
+                left: false,
+            });
+            // The guard's second late second closes on this reading.
+            pacer.floor0_late = Some(Floor0Late {
+                start_ns: NonZeroU64::new(presented - FLOOR0_LATE_BUCKET_NS).expect("not 0"),
+                last_e: pacer.reserve().reserve_ns().expect("E"),
+                total: 100,
+                late: 60,
+                bad_secs: FLOOR0_LATE_FROZEN_SECS - 1,
+                no_e_secs: FLOOR0_LATE_FROZEN_SECS - 1,
+            });
+            let before = pacer.counts();
+            let reading = pacer.on_reading(id, Some(presented)).expect("a reading");
+            let after = pacer.counts();
+            let case = format!("{measure:?}: {reading:?}, {after:?}");
+            assert_eq!((reading.late, reading.floor), (1, 1), "{case}");
+            if measure.is_some() {
+                assert_eq!(reading.landing, Landing::CompositorMiss, "{case}");
+            }
+            assert_eq!(
+                (after.floor_late_rises, after.floor_rises),
+                (before.floor_late_rises + 1, before.floor_rises + 1),
+                "the guard's rise alone: {case}"
+            );
+            assert_eq!(after.rise_checks_deep, before.rise_checks_deep, "{case}");
+            assert_eq!(
+                (pacer.skip_due, after.skips),
+                (0, before.skips),
+                "at the floor it raised, nothing to drain: {case}"
+            );
+            assert!(pacer.check.is_none(), "{case}");
+        }
+    }
 
-        let before = sim.pacer.counts();
-        let start_t = sim.now;
-        sim.call_late_of = Some(five_of_eight_cost_late);
-        sim.stop = Some(|pacer| pacer.floor() != Some(0));
+    /// The guard waits for a late reading to raise on (P-1): one on time has
+    /// no queue behind it, and the next reading of 0 would take the rise
+    /// back. It waits a second at most: a load that has ended raises nothing.
+    #[test]
+    fn the_floor0_guard_raises_on_a_late_reading_only() {
+        let sim = confirmed_at_0(need_1200);
+        let at = sim.now;
+        let e = sim.pacer.reserve().reserve_ns().expect("E");
+        let closing = |start_ns: u64| Floor0Late {
+            start_ns: NonZeroU64::new(start_ns).expect("not 0"),
+            last_e: e,
+            total: 100,
+            late: 60,
+            bad_secs: FLOOR0_LATE_FROZEN_SECS - 1,
+            no_e_secs: FLOOR0_LATE_FROZEN_SECS - 1,
+        };
+        let mut pacer = sim.pacer.clone();
+        pacer.floor0_late = Some(closing(at - FLOOR0_LATE_BUCKET_NS));
+        assert!(!pacer.track_floor0_late(0, at, true), "on time");
+        assert_eq!((pacer.floor(), pacer.lifted), (Some(0), false));
+        let mut ended = pacer.clone();
+        assert!(pacer.track_floor0_late(1, at + PANEL.period_ns, true));
+        assert_eq!((pacer.floor(), pacer.lifted), (Some(1), true), "late");
+        let later = at + FLOOR0_LATE_BUCKET_NS;
+        assert!(!ended.track_floor0_late(0, later, true), "a second on time");
+        assert!(ended.floor0_late.is_none(), "it stops waiting");
+        assert!(!ended.track_floor0_late(1, later + PANEL.period_ns, true));
+        assert_eq!(ended.floor(), Some(0));
+    }
+
+    /// A path left while its lowest is lifted keeps the 0 it was confirmed
+    /// at, and so does the display's remembered depth (P-1).
+    #[test]
+    fn a_lifted_lowest_is_not_kept_for_the_path_or_the_display() {
+        let mut sim = confirmed_at_0(need_1200);
+        let load = LateLoad {
+            from: LOAD_FROM,
+            to: u64::MAX,
+            late: 5,
+            of: 8,
+            by_us: 3_000,
+            phase: 0,
+        };
+        sim.call_late_of = Some(load.set());
+        sim.stop = Some(|pacer| pacer.lifted);
         sim.run(600);
-        let after = sim.pacer.counts();
-        let elapsed = sim.now.saturating_sub(start_t);
-        let case = format!(
-            "frozen late share: floor {:?}, elapsed {elapsed} ns, {after:?}",
-            sim.pacer.floor()
-        );
-        assert!(sim.stopped, "floor must rise from 0: {case}");
-        assert_eq!(sim.pacer.floor(), Some(1), "floor rose to 1: {case}");
+        assert!(sim.stopped && sim.pacer.base == Some(1));
+        let mut pacer = sim.pacer.clone();
+        pacer.set_path(PacePath::WINDOWED);
+        assert!(!pacer.lifted, "the lift stays on the path left");
+        pacer.set_path(FULL);
+        assert_eq!(pacer.base, Some(0), "its own lowest is back");
+        let mut pacer = sim.pacer.clone();
+        pacer.follow(LG);
+        assert!(!pacer.lifted);
         assert_eq!(
-            after.rise_checks - before.rise_checks,
-            0,
-            "no rise checks ran: {case}"
+            pacer.reserve.depth(pacer.depth_key(PANEL), PANEL.period_ns),
+            Some(0),
+            "the display is remembered as deep as it was confirmed"
         );
-        assert_eq!(
-            after.floor_late_rises - before.floor_late_rises,
-            1,
-            "floor-0 late guard fired once: {case}"
-        );
+    }
+
+    /// The floor-0 guard's rise, run `past` beyond it on the same load
+    /// (P-1, the council of 2026-12-21: both guard tests stopped at the
+    /// instant of the rise, so neither saw it undone). Printed: the floor
+    /// trace from the rise.
+    fn past_floor0_rise(sim: &mut Sim, e: &mut Vec<Option<i64>>, past: u64) -> Floor0Rise {
+        let from = sim.floors.len();
+        let at_rise = sim.pacer.counts();
+        // The repeats over the guard's last two buckets before it rose.
+        let floor0_ns = 2 * FLOOR0_LATE_BUCKET_NS;
+        let window_from = sim.starts[from - 1].target_ns - floor0_ns;
+        let before = sim
+            .starts
+            .partition_point(|start| start.target_ns < window_from);
         assert!(
-            (1_900 * MS..=2_600 * MS).contains(&elapsed),
-            "raised around 2 s (got {elapsed} ns): {case}"
+            sim.floors[before..].iter().all(|&floor| floor == Some(0)),
+            "floor 0 over the guard's last two buckets"
         );
+        let repeats_before = repeated(sim, before, from);
+        sim.stop = None;
+        sim.stopped = false;
+        let first = sim.starts[0].target_ns;
+        let until = sim.starts[from - 1].target_ns - first + past;
+        run_to(sim, until, e);
+        let trace = floor_trace(sim, from);
+        println!("floor trace from the rise: {trace}");
+        Floor0Rise {
+            from,
+            at_rise,
+            repeats_before,
+            floor0_ns,
+            past,
+            trace,
+        }
+    }
+
+    /// A floor-0 guard rise and what came after it ([`past_floor0_rise`]).
+    struct Floor0Rise {
+        /// The first frame started after the rise.
+        from: usize,
+        at_rise: PaceCounts,
+        /// Refreshes repeated at floor 0 over the guard's last two buckets
+        /// before it rose, and their length.
+        repeats_before: u64,
+        floor0_ns: u64,
+        past: u64,
+        trace: String,
+    }
+
+    impl Floor0Rise {
+        /// The guard's rise holds (P-1): the floor stays at 1 until a
+        /// recheck could re-test 0 ([`RECHECK_FIRST_GAP`]) or the run ends,
+        /// the stream repeats at most a quarter as many refreshes a second
+        /// while it stands there as over the guard's last two buckets at 0,
+        /// and the span run takes at most one more guard rise and two more
+        /// floor changes (one re-test of 0 and its refutation), not two
+        /// every ~2 s.
+        fn assert_holds(&self, name: &str, sim: &Sim) {
+            let counts = sim.pacer.counts();
+            let end = sim.floors.len();
+            let left = (self.from..end)
+                .find(|&id| sim.floors[id] != Some(1))
+                .unwrap_or(end);
+            let held_ns = sim.starts[left - 1].target_ns - sim.starts[self.from].target_ns;
+            let repeats_held = repeated(sim, self.from, left);
+            let case = format!(
+                "{name}: floor 1 held {held_ns} ns ({} frames, {repeats_held} repeats), \
+                 {} repeats over the {} ns at 0 before; guard rises {}, floor changes {} \
+                 over {} ns; trace {}; {counts:?}",
+                left - self.from,
+                self.repeats_before,
+                self.floor0_ns,
+                counts.floor_late_rises - self.at_rise.floor_late_rises,
+                counts.floor_changes - self.at_rise.floor_changes,
+                self.past,
+                self.trace,
+            );
+            assert!(
+                left == end || held_ns >= RECHECK_FIRST_GAP_NS,
+                "the guard's rise holds until a recheck: {case}"
+            );
+            assert!(
+                u128::from(repeats_held) * u128::from(self.floor0_ns) * 4
+                    <= u128::from(self.repeats_before) * u128::from(held_ns),
+                "the rise cuts the repeats a second at least fourfold: {case}"
+            );
+            assert!(
+                counts.floor_late_rises - self.at_rise.floor_late_rises <= 1,
+                "no guard rise every ~2 s: {case}"
+            );
+            assert!(
+                counts.floor_changes - self.at_rise.floor_changes <= 2,
+                "no floor flap every ~2 s: {case}"
+            );
+        }
+    }
+
+    /// The floor as each frame from `from` on started, run-length coded:
+    /// `floor x frames @ ms r repeats`, from frame `from`'s target.
+    fn floor_trace(sim: &Sim, from: usize) -> String {
+        let zero = sim.starts[from].target_ns;
+        let mut runs: Vec<(Option<i64>, usize, usize)> = Vec::new();
+        for id in from..sim.floors.len() {
+            match runs.last_mut() {
+                Some((floor, _, count)) if *floor == sim.floors[id] => *count += 1,
+                _ => runs.push((sim.floors[id], id, 1)),
+            }
+        }
+        runs.iter()
+            .map(|&(floor, id, count)| {
+                format!(
+                    "{floor:?}x{count}@{}ms r{}",
+                    (sim.starts[id].target_ns - zero) / MS,
+                    repeated(sim, id, id + count)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Condition 9.3 (slow-creep cap branch): when E creeps slowly enough at
@@ -13242,6 +14385,8 @@ mod tests {
             (15_500 * MS..=17_500 * MS).contains(&elapsed),
             "creep cap fired around 16 s (got {elapsed} ns): {case}"
         );
+        let rise = past_floor0_rise(&mut sim, &mut e, 10_000 * MS);
+        rise.assert_holds("slow creep", &sim);
     }
 
     /// F-1078 round 2 (T14, both council reviews). A present deadline's
