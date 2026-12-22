@@ -52,7 +52,7 @@ const CAP: DeltaCapacity = DeltaCapacity {
 /// One threshold, at 520 points wide.
 const AT_520: Tiers = Tiers::points(TierAxis::Width, &[520.0], 0.0);
 
-/// A 6×3 tile with that threshold.
+/// A 6×3 tile with [`AT_520`]'s threshold.
 const WIDE: TileKind = TileKind(0);
 /// A 3×2 tile with a 24-point header.
 const HEADED: TileKind = TileKind(1);
@@ -62,7 +62,8 @@ const CLIPPED: TileKind = TileKind(2);
 const LIST: TileKind = TileKind(3);
 /// A 6×3 tile with one threshold at 1000 device pixels wide.
 const PIXELS: TileKind = TileKind(4);
-/// A 6×3 tile with that threshold and 40 points of hysteresis.
+/// A 6×3 tile with a threshold at 520 points wide and 40 points of
+/// hysteresis.
 const STICKY: TileKind = TileKind(5);
 /// A 3×2 tile with no handles.
 const BARE: TileKind = TileKind(6);
@@ -813,7 +814,7 @@ fn the_bars_controls_fail_it() {
 /// the same frame, in the same frame node, with one content Build, and
 /// the content is never left at no size.
 #[test]
-fn adr_027s_520_point_switch_lands_in_one_frame_with_one_content_build() {
+fn the_520_point_switch_lands_in_one_frame_with_one_content_build() {
     let mut window = Window::with(1_000, 800, 1.0, &[(1, WIDE, None)]);
     let frame = window.tile(1);
     assert_eq!(window.rect(frame)[2], 484.0);

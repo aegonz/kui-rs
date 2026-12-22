@@ -417,7 +417,7 @@ fn tab_focus_order_editing_and_form_submission() {
 }
 
 #[test]
-fn adr027_size_boundary_typing_relayouts_nothing() {
+fn typing_in_a_field_relayouts_nothing() {
     let env = Env::PANEL.with_viewport(Viewport {
         width: 1280,
         height: 800,

@@ -277,6 +277,32 @@ fn a_parents_close_covers_a_live_childs_task() {
     });
 }
 
+/// A child dropped before the parent's close, a closed window's, still has
+/// its grace: the close waits for the task it runs, which ends by itself.
+/// This is what saves a write as the app quits.
+#[test]
+fn a_parents_close_waits_for_a_dropped_childs_grace() {
+    let runtime = paused();
+    runtime.block_on(async {
+        let start = tokio::time::Instant::now();
+        let root = Scope::new(&Handle::current());
+        let mut window = root.child().with_grace(Duration::from_secs(10));
+        let wrote = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&wrote);
+        window
+            .spawn(|_| async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                done.store(true, Ordering::SeqCst);
+            })
+            .expect("an open scope");
+        tokio::task::yield_now().await;
+        drop(window);
+        root.close(Duration::from_secs(10)).await;
+        about(start.elapsed(), 2);
+        assert!(wrote.load(Ordering::SeqCst), "the write went out");
+    });
+}
+
 /// `cancel` is permanent: a later spawn is refused and its closure dropped
 /// unrun, here and in a child made before the cancel.
 #[test]
