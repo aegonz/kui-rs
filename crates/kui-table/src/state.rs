@@ -416,6 +416,72 @@ pub enum RowsChange {
     /// Only inserts and removes: an anchored view (scrolled down, or the
     /// pointer over the rows) keeps its rows where they are on screen.
     Shifted,
+    /// Another filter, a search typed on or cleared. The view goes by the
+    /// first of these that holds, wherever the pointer is:
+    ///
+    /// | Before | After |
+    /// |---|---|
+    /// | **Selected:** the cursor's row, still among the rows, was in view, or the old filter hid it | That row: at its place on screen, as far as the rows around it reach; or brought into view |
+    /// | **Scrolled** down | The first row in view that stayed, at its place on screen; with none, the cursor's row if it is among the rows, else the top |
+    /// | **Neither** | The top |
+    ///
+    /// So a row found by a search is still there once the search is cleared.
+    /// (Told as a shift, a scrolled view would be left at the end of fewer
+    /// rows.) A fed table does the same when its worker's query changes.
+    Filtered,
+}
+
+/// How far from a row that left a fed table's order the rows beside it are
+/// looked for, either way: past it, no row is near.
+const BESIDE_REACH: usize = 1_024;
+
+/// Where the cursor's row stood when the rows left it out: between two rows
+/// that stayed, each the nearest one on its side as each new order found it.
+/// Rows that come back between them later are not known to be nearer: the
+/// order does not say on which side of a hidden row they are.
+#[derive(Clone, Copy, Debug)]
+struct Gone {
+    /// The cursor's key it tells of.
+    cursor: RowKey,
+    above: Option<RowKey>,
+    below: Option<RowKey>,
+}
+
+/// The place of `cursor`, which `now` leaves out, between two rows that `now`
+/// holds. `gone` is its place so far, if it was out of `was` too: each of the
+/// two stands while its row stays, and moves on, away from the cursor's, once
+/// it leaves.
+#[cold]
+fn beside(
+    was: &Publication,
+    now: &Publication,
+    cursor: RowKey,
+    gone: Option<Gone>,
+) -> Option<Gone> {
+    let (above, below) = match was.pos_of(cursor) {
+        Some(at) => (Some(at), Some(at)),
+        None => {
+            let gone = gone.filter(|gone| gone.cursor == cursor)?;
+            let at = |key: Option<RowKey>| was.pos_of(key?);
+            (at(gone.above), at(gone.below))
+        }
+    };
+    let order = was.order();
+    let stays = |&key: &RowKey| now.pos_of(key).is_some();
+    let reach = BESIDE_REACH + 1;
+    let above = above.and_then(|at| {
+        let up = order[..=at as usize].iter().rev();
+        up.take(reach).copied().find(stays)
+    });
+    let below = below.and_then(|at| {
+        let down = order[at as usize..].iter();
+        down.take(reach).copied().find(stays)
+    });
+    (above.is_some() || below.is_some()).then_some(Gone {
+        cursor,
+        above,
+        below,
+    })
 }
 
 /// Whether a [`TableState::select`] or reveal found a mounted slot for its key.
@@ -722,6 +788,11 @@ fn range_of(
     Some((a.min(b)..=a.max(b)).map(move |p| order.at(p).keys[0]))
 }
 
+/// Whether the view an anchor tells of was scrolled down from the top.
+fn scrolled(&(top, within): &(u32, f32)) -> bool {
+    top > 0 || within > 0.0
+}
+
 /// A click's or a key's change to a multi-select table's set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gesture {
@@ -867,6 +938,11 @@ pub(crate) struct Book {
     /// selection or an apply after its frame: a publication applied for the
     /// same frame reveals it at its new position.
     revealed: Option<(RowKey, Option<u8>)>,
+    /// Where the cursor's row stood, once the rows left it out: what an
+    /// arrow moves from ([`TableState::nav_beside`]). It counts only while
+    /// the cursor is the key it names, so a cursor that moves clears nothing;
+    /// a fed table's next publication does.
+    gone: Option<Gone>,
     /// Every key a live slot shows (both bands), and a keyless rung's
     /// position, to its slot: open addressing, a power of two at least
     /// four times the pool, rebuilt by each realize that changes a slot.
@@ -1264,6 +1340,7 @@ impl TableState {
                 mirror_owed: false,
                 mirror: (u32::MAX, NO_KEY),
                 revealed: None,
+                gone: None,
                 map: vec![NO_ENTRY; (4 * n).max(4).next_power_of_two()].into_boxed_slice(),
                 next: vec![FREE; n].into_boxed_slice(),
                 kept: vec![false; n].into_boxed_slice(),
@@ -1343,9 +1420,11 @@ impl TableState {
     /// keeps the scroll position (the same positions stay in view, their
     /// keys may change); [`RowsChange::Shifted`] (only inserts and
     /// removes) keeps the rows on screen where they are while the view is
-    /// anchored. Without it, `set_rows` reads a re-sort from two realized
-    /// rows that swapped places, which depends on which rows the pool
-    /// realized.
+    /// anchored; [`RowsChange::Filtered`] (another filter) keeps the cursor's
+    /// row in view, else a row that was in view, else shows the first rows.
+    /// Without it, `set_rows` reads a re-sort from two realized rows that
+    /// swapped places, which depends on which rows the pool realized, and a
+    /// filter as a shift.
     ///
     /// # Panics
     ///
@@ -1368,8 +1447,15 @@ impl TableState {
         let anchor = self.anchor_before();
         let pointer_row = self.pointer_row();
         let hover_row = self.hover_row();
+        let filtered = change == Some(RowsChange::Filtered);
+        let stood = self.sel_rect.current().pos;
+        let hidden = filtered && self.cursor_pos().is_none();
         {
+            let cursor = self.cursor_cell.current().key;
             let book = self.book.get_mut();
+            // A place kept for another cursor would name a key the app may
+            // since have given to another row.
+            book.gone = book.gone.filter(|gone| Some(gone.cursor) == cursor);
             let Order::Keyed(order) = &mut book.order else {
                 panic!("TableState::set_rows on a fed table: its order is the worker's");
             };
@@ -1395,13 +1481,27 @@ impl TableState {
         }
         let count = u32::try_from(self.book.get_mut().order.len())
             .expect("TableState::set_rows: more than u32::MAX rows");
+        let (held, anchor) = if filtered {
+            (self.cursor_in_view(), anchor.filter(scrolled))
+        } else {
+            (None, anchor)
+        };
         self.list.set_count(marks, count);
         let past = count > self.pool();
         self.past_pool.set(marks, past);
-        if let Some(anchor) = anchor
-            && change != Some(RowsChange::Reordered)
-        {
-            self.apply_anchor(marks, anchor, change.is_none());
+        let kept = held.is_some_and(|held| self.hold_cursor(marks, held))
+            || (hidden && self.show_cursor(marks))
+            || match anchor {
+                Some(anchor) if change != Some(RowsChange::Reordered) => {
+                    self.apply_anchor(marks, anchor, change)
+                }
+                _ => false,
+            };
+        if filtered && !kept && anchor.is_some() {
+            self.start_over(marks);
+        }
+        if stood != FREE {
+            self.note_gone(stood);
         }
         self.follow_keys(marks, count);
         let vh = self.list.viewport_now();
@@ -1495,7 +1595,7 @@ impl TableState {
         };
         msg.take_into(shown);
         let count = shown.count();
-        let reordered = shown.reordered();
+        let (reordered, refiltered) = (shown.reordered(), shown.refiltered());
         // Step 8: the head's mark names the order now on glass, so it
         // changes in the frame that shows it.
         let sort = shown.sort();
@@ -1512,6 +1612,17 @@ impl TableState {
             let changed = set.release(released);
             (changed, changed)
         });
+        // The order before this one.
+        let was = msg.publication();
+        let hidden = refiltered && cursor.key.is_some_and(|k| was.pos_of(k).is_none());
+        // Kept only while the cursor is on the hidden row: the rows beside it
+        // may be released, and their keys given to others, once no apply
+        // follows them. Another sort puts it elsewhere, no one here knows
+        // where.
+        book.gone = cursor
+            .key
+            .filter(|&key| shown.pos_of(key).is_none() && was.sort() == sort)
+            .and_then(|key| beside(was, shown, key, book.gone));
         book.stale = true;
         if lost {
             self.cursor_cell.set(
@@ -1523,15 +1634,24 @@ impl TableState {
             );
         }
         self.sort_cell.set(marks, sort);
+        let (held, anchor) = if refiltered {
+            (self.cursor_in_view(), anchor.filter(scrolled))
+        } else {
+            (None, anchor)
+        };
         self.list.set_count(marks, count);
         // Step 4: the totals row's cell, marked only when a sum changed, so
         // it repaints that row alone, once a publication at most.
         write_totals(&mut self.totals_cell, marks, &totals);
         self.past_pool.set(marks, count > pool);
-        if let Some(anchor) = anchor
-            && !reordered
-        {
-            self.anchor_fed(marks, anchor);
+        let kept = held.is_some_and(|held| self.hold_cursor(marks, held))
+            || (hidden && self.show_cursor(marks))
+            || match anchor {
+                Some(anchor) if !reordered => self.anchor_fed(marks, anchor, refiltered),
+                _ => false,
+            };
+        if refiltered && !kept && anchor.is_some() {
+            self.start_over(marks);
         }
         self.follow_keys(marks, count);
         if let Some((key, band)) = revealed
@@ -1547,15 +1667,22 @@ impl TableState {
     /// A fed table's anchor after a publication of inserts and removes
     /// only: the top row's key, else the next key below it still in the
     /// order, keeps its screen row, so nothing below it moves. Read from
-    /// the slots, which show the old order still.
-    fn anchor_fed(&mut self, marks: &mut Marks, (top, within): (u32, f32)) {
+    /// the slots, which show the old order still. After another filter
+    /// (`in_view`) only a key in view counts: one realized below the view
+    /// would keep a place nobody saw. Whether one of them stayed.
+    fn anchor_fed(&mut self, marks: &mut Marks, (top, within): (u32, f32), in_view: bool) -> bool {
+        let in_view_to = if in_view {
+            self.view_end((top, within))
+        } else {
+            u32::MAX
+        };
         let book = self.book.get_mut();
         let Range { start, end } = book.realized;
         let Order::Fed(publication) = &book.order else {
-            return;
+            return false;
         };
         if top < start || top >= end {
-            return;
+            return false;
         }
         book.by_old.fill(u16::MAX);
         for (s, &p) in book.next.iter().enumerate() {
@@ -1565,7 +1692,7 @@ impl TableState {
                 book.by_old[(p - start) as usize] = s;
             }
         }
-        let to = (top..end).find_map(|old| {
+        let to = (top..end.min(in_view_to)).find_map(|old| {
             let s = book.by_old[(old - start) as usize];
             let key = *book.shown.get(usize::from(s))?;
             let p = publication.pos_of(key)?;
@@ -1574,6 +1701,126 @@ impl TableState {
         if let Some(row) = to {
             self.list.set_pos(marks, ListPos { row, within });
         }
+        to.is_some()
+    }
+
+    /// Where the cursor's row is on screen, whole or in part: the rows from
+    /// the view's top to it, and how far past its own top the top row is
+    /// drawn. Read before a filter's new rows are counted in.
+    fn cursor_in_view(&mut self) -> Option<(u32, f32)> {
+        let pos = self.sel_rect.current().pos;
+        let (top, within) = self.view_top();
+        if pos == FREE || pos < top {
+            return None;
+        }
+        let down = pos - top;
+        let y = f64::from(down) * f64::from(self.list.pitch_now()) - f64::from(within);
+        (y < f64::from(self.list.viewport_now())).then_some((down, within))
+    }
+
+    /// The position past the last row in view, whole or in part, for a view
+    /// with `within` of its `top` row above it. The view is read as it was
+    /// ([`Self::anchor_before`]): the new count may have pulled it back since.
+    fn view_end(&mut self, (top, within): (u32, f32)) -> u32 {
+        let viewport = self.list.viewport_now();
+        if viewport <= 0.0 {
+            return u32::MAX;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "positive; `as` saturates"
+        )]
+        let rows = ((within + viewport) / self.list.pitch_now()).ceil() as u32;
+        top.saturating_add(rows)
+    }
+
+    /// The cursor's position among the rows, a write not realized yet
+    /// included: a scan of an app-ordered table's.
+    fn cursor_pos(&mut self) -> Option<u32> {
+        let cursor = *self.cursor_cell.current();
+        let order = &self.book.get_mut().order;
+        order.find(cursor.key?, Some(cursor.band))
+    }
+
+    /// Bring the cursor's row into view, with 2 rows past it. Whether it is
+    /// among the rows.
+    fn show_cursor(&mut self, marks: &mut Marks) -> bool {
+        let Some(p) = self.cursor_pos() else {
+            return false;
+        };
+        self.list.reveal(marks, p, 2);
+        true
+    }
+
+    /// Through another filter, the cursor's row at the place on screen it
+    /// had ([`Self::cursor_in_view`]), as far as the rows above and below it
+    /// reach now. Whether it is among them.
+    fn hold_cursor(&mut self, marks: &mut Marks, (down, within): (u32, f32)) -> bool {
+        let Some(p) = self.cursor_pos() else {
+            return false;
+        };
+        let pos = match p.checked_sub(down) {
+            Some(row) => ListPos { row, within },
+            None => ListPos {
+                row: 0,
+                within: 0.0,
+            },
+        };
+        self.list.set_pos(marks, pos);
+        true
+    }
+
+    /// A view that kept none of its rows through another filter: to the
+    /// cursor's row where it is among them, else to the top.
+    fn start_over(&mut self, marks: &mut Marks) {
+        self.list.set_pos(
+            marks,
+            ListPos {
+                row: 0,
+                within: 0.0,
+            },
+        );
+        let _ = self.show_cursor(marks);
+    }
+
+    /// After an app-ordered table's new rows, not realized yet, with the
+    /// cursor's row at `stood` before them: if they leave it out, its place
+    /// between two rows that stayed, among those realized before.
+    fn note_gone(&mut self, stood: u32) {
+        let Cursor {
+            key: Some(cursor),
+            band,
+        } = *self.cursor_cell.current()
+        else {
+            return;
+        };
+        let b = usize::from(band.min(1));
+        let book = self.book.get_mut();
+        let Order::Keyed(order) = &book.order else {
+            return;
+        };
+        // Near where it was, where a shift leaves it: no scan.
+        let near = stood.saturating_sub(8) as usize..order.len().min(stood as usize + 9);
+        let holds = |rows: &[Slot]| rows.iter().any(|row| row.keys[b] == cursor);
+        if order.get(near).is_some_and(holds) || holds(order) {
+            return;
+        }
+        let Range { start, end } = book.realized;
+        self.map_moved(start);
+        let book = self.book.get_mut();
+        let stayed = |old: u32| {
+            let s = usize::from(book.by_old[(old - start) as usize]);
+            let p = book.moved.get(s).copied().filter(|&p| p != FREE)?;
+            Some(book.order.at(p).keys[b]).filter(|&key| key != NO_KEY)
+        };
+        let above = (start..stood).rev().find_map(stayed);
+        let below = (stood + 1..end).find_map(stayed);
+        book.gone = (above.is_some() || below.is_some()).then_some(Gone {
+            cursor,
+            above,
+            below,
+        });
     }
 
     /// The slot that shows `key` in a fed table's row table: a placed one,
@@ -1684,28 +1931,82 @@ impl TableState {
         if count == 0 || (self.list.drawn_now() <= 0.0 && !pointer_over) {
             return None;
         }
+        Some(self.view_top())
+    }
+
+    /// The top row, and how far past its top the viewport is drawn.
+    #[inline]
+    fn view_top(&mut self) -> (u32, f32) {
         let top = self.top_row();
         let pitch = self.list.pitch_now();
         #[expect(clippy::cast_possible_truncation, reason = "under a pitch")]
         let within = (self.list.drawn_now() - f64::from(top) * f64::from(pitch)) as f32;
-        Some((top, within))
+        (top, within)
     }
 
     /// Keep the anchored rows on screen after a `set_rows` that only
     /// inserted and removed rows; a re-sort keeps the position. Read over
     /// the rows realized before it (the top row among them), whose slots
     /// the key map still names: one pass over the new order, no scratch
-    /// the size of the rows.
-    fn apply_anchor(&mut self, marks: &mut Marks, (top, within): (u32, f32), guess: bool) {
-        let book = self.book.get_mut();
-        let Range { start, end } = book.realized;
+    /// the size of the rows. After another filter only a row in view counts,
+    /// as in [`Self::anchor_fed`]. Whether one of them stayed.
+    fn apply_anchor(
+        &mut self,
+        marks: &mut Marks,
+        (top, within): (u32, f32),
+        change: Option<RowsChange>,
+    ) -> bool {
+        let in_view_to = if change == Some(RowsChange::Filtered) {
+            self.view_end((top, within))
+        } else {
+            u32::MAX
+        };
+        let Range { start, end } = self.book.get_mut().realized;
         if top < start || top >= end {
-            return;
+            return false;
         }
+        self.map_moved(start);
+        let book = self.book.get_mut();
+        let len = (end - start) as usize;
+        // Not told: a re-sort is read from two rows that stayed and
+        // swapped places.
+        let mut last = None;
+        let told = if change.is_none() { 0 } else { len };
+        for &s in &book.by_old[told..len] {
+            if s == u16::MAX {
+                continue;
+            }
+            let p = book.moved[usize::from(s)];
+            if p == FREE {
+                continue;
+            }
+            if last.is_some_and(|l| p < l) {
+                return false;
+            }
+            last = Some(p);
+        }
+        // The top row, else the next row below it that stayed, kept at its
+        // screen row.
+        let to = (top..end.min(in_view_to)).find_map(|old| {
+            let s = book.by_old[(old - start) as usize];
+            let p = *book.moved.get(usize::from(s))?;
+            (p != FREE).then(|| p.saturating_sub(old - top))
+        });
+        if let Some(row) = to {
+            self.list.set_pos(marks, ListPos { row, within });
+        }
+        to.is_some()
+    }
+
+    /// Where the rows realized from `start` on, which an app-ordered table
+    /// still names in its slots, went in its new order: each slot's new
+    /// position in `moved`, and the slots by their old one in `by_old`.
+    fn map_moved(&mut self, start: u32) {
+        let book = self.book.get_mut();
         // Each realized row's new position: the copy nearest its old one (a
         // key shown twice is a caller bug a debug build stops).
-        // Only an app-ordered table anchors here: a fed one anchors in its
-        // publication's apply, from the order's inverse.
+        // Only an app-ordered table asks: a fed one reads its publication's
+        // inverse.
         let Order::Keyed(order) = &book.order else {
             return;
         };
@@ -1733,34 +2034,6 @@ impl TableState {
                 let s = s as u16;
                 book.by_old[(p - start) as usize] = s;
             }
-        }
-        let len = (end - start) as usize;
-        // Not told: a re-sort is read from two rows that stayed and
-        // swapped places.
-        let mut last = None;
-        let told = if guess { 0 } else { len };
-        for &s in &book.by_old[told..len] {
-            if s == u16::MAX {
-                continue;
-            }
-            let p = book.moved[usize::from(s)];
-            if p == FREE {
-                continue;
-            }
-            if last.is_some_and(|l| p < l) {
-                return;
-            }
-            last = Some(p);
-        }
-        // The top row, else the next row below it that stayed, kept at its
-        // screen row.
-        let to = (top..end).find_map(|old| {
-            let s = book.by_old[(old - start) as usize];
-            let p = *book.moved.get(usize::from(s))?;
-            (p != FREE).then(|| p.saturating_sub(old - top))
-        });
-        if let Some(row) = to {
-            self.list.set_pos(marks, ListPos { row, within });
         }
     }
 
@@ -2996,6 +3269,39 @@ impl TableState {
         }
         let slot = map_slot(&self.book.get_mut().map, u64::from(target))?;
         (self.slots[usize::from(slot)].current().keys[b] == target).then_some(slot)
+    }
+
+    /// A key's move with the cursor on a row the table no longer shows
+    /// ([`NavOutcome::Lost`]: a filter hides it): to the row below where it
+    /// stood ([`Gone`]) or, for a move up, the one above; with none on that
+    /// side, the one on the other. Home and End go to the ends. With no row
+    /// near that stayed, the first in view, as with no cursor.
+    /// ([`Self::nav`], a writer's, answers `Lost` and leaves the move to the
+    /// app.)
+    pub(crate) fn nav_beside(&mut self, marks: &mut Marks, verb: Nav) -> NavOutcome {
+        let Cursor { key, band } = *self.cursor_cell.current();
+        let b = usize::from(band.min(1));
+        let to = if matches!(verb, Nav::Home | Nav::End) {
+            let order = &self.book.get_mut().order;
+            order.end(b, verb == Nav::End).map(|p| order.at(p).keys[b])
+        } else {
+            let gone = self.book.get_mut().gone.filter(|g| Some(g.cursor) == key);
+            let sides = gone.map_or([None; 2], |gone| match verb {
+                Nav::Up | Nav::PageUp => [gone.above, gone.below],
+                _ => [gone.below, gone.above],
+            });
+            // An app-ordered table's may have left since.
+            let mut there = |key: &RowKey| self.pos_in_band(*key, Some(band)).is_some();
+            sides.into_iter().flatten().find(|key| there(key))
+        };
+        let Some(key) = to else {
+            return self.nav_select_first_visible(marks, band);
+        };
+        let _ = self.select_at(marks, Some(key), band, true);
+        NavOutcome::Moved(Cursor {
+            key: Some(key),
+            band,
+        })
     }
 
     fn nav_select_first_visible(&mut self, marks: &mut Marks, preferred_band: u8) -> NavOutcome {

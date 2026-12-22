@@ -616,6 +616,50 @@ fn reordered_flag() {
     assert!(h.last().reordered(), "a sort change");
 }
 
+/// A publication says that the query changed since the last one the UI
+/// took, whatever else did: a change that waited for a publication is told
+/// by the first that comes, and only by that one. A tick, an insert and a
+/// re-sort are none.
+///
+/// Breaks if a query change is not told, is told twice, or is lost while
+/// no publication is taken.
+#[test]
+fn refiltered_flag() {
+    let mut h = Harness::new(2_000);
+    let mut rng = Rng::new(9);
+    for _ in 0..1_000 {
+        let row = row(&mut rng);
+        h.insert(row);
+    }
+    assert!(h.step());
+    assert!(!h.last().refiltered(), "rows alone");
+    h.set_query(Some(Below(4)));
+    assert!(h.step());
+    assert!(h.last().refiltered(), "a query change");
+    let row = Row {
+        group: 0,
+        ..row(&mut rng)
+    };
+    h.insert(row);
+    assert!(h.step());
+    assert!(!h.last().refiltered(), "told once: an insert after it");
+    h.sort_by(SortSpec::asc(VALUE));
+    assert!(h.step());
+    assert!(!h.last().refiltered(), "a sort change");
+    // A query change and more work before the next publication.
+    h.set_query(Some(Below(2)));
+    h.work();
+    let row = Row { group: 0, ..row };
+    h.insert(row);
+    h.sort_by(SortSpec::desc(VALUE));
+    assert!(h.step());
+    assert!(h.last().refiltered(), "it waited for the publication");
+    assert!(h.last().reordered(), "control: with the re-sort");
+    h.set_query(None);
+    assert!(h.step());
+    assert!(h.last().refiltered(), "no query is a query change too");
+}
+
 /// A key whose radix key is equal but whose tie input changed (text
 /// past the 8-byte prefix) moves to its new place, with `reordered` set;
 /// and a change between blank and value moves the key, both ways.

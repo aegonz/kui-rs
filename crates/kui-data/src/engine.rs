@@ -32,13 +32,16 @@
 //!   filter away: the filter ends first, since it is still wanted.
 //! - **Publications.** The engine fills a [`Publication`] only when the
 //!   order, a total, the sort changed or keys were released since the last
-//!   accepted one; `released` and `reordered` accumulate until one is.
+//!   accepted one; `released`, `reordered` and `refiltered` accumulate
+//!   until one is.
 //! - **The reordered flag** is about the keys in both the last accepted
 //!   order and the next: each key notes whether it was in the accepted
 //!   one. A sort change sets the flag; so does a key in it that moves while
 //!   the query keeps it, or that comes back into the query after moving
 //!   while out of it. An insert, a remove, a key that leaves for good and
 //!   a query change do not.
+//! - **The refiltered flag** says that a newer query made the order: a view
+//!   that was over rows it left out has nothing to go by there.
 //!
 //! Every list is indexed by key and grows with the highest key, on the
 //! caller's thread; at a fixed key count nothing allocates once a take as
@@ -184,6 +187,7 @@ pub struct Engine<S: RowSpec> {
     /// Since the last accepted publication.
     released: Vec<u32>,
     reordered: bool,
+    refiltered: bool,
     /// Keys whose `PASS` changed (each once, by `FLIP`).
     flipped: Vec<u32>,
     /// The last accepted publication.
@@ -239,6 +243,7 @@ impl<S: RowSpec> Engine<S> {
             // The UI may still show another engine's box: whatever it holds,
             // the first order has nothing to do with it.
             reordered: true,
+            refiltered: false,
             flipped: Vec::new(),
             // The UI's default box holds the empty order already.
             sent_version: version,
@@ -357,7 +362,13 @@ impl<S: RowSpec> Engine<S> {
         if out.hold_order(&self.order, self.version, self.flags.len()) {
             self.stats.order_copies += 1;
         }
-        out.hold_rest(&self.totals, self.sort, self.reordered, &self.released, seq);
+        out.hold_rest(
+            &self.totals,
+            self.sort,
+            (self.reordered, self.refiltered),
+            &self.released,
+            seq,
+        );
     }
 
     /// The last fill was pushed: start accumulating afresh. The released
@@ -368,6 +379,7 @@ impl<S: RowSpec> Engine<S> {
         self.sent_totals = self.totals;
         self.sent_sort = self.sort;
         self.reordered = false;
+        self.refiltered = false;
         for &key in &self.flipped {
             let f = &mut self.flags[key as usize];
             *f = (*f & !(SENT | FLIP | AWAY)) | flag(*f & PASS != 0, SENT);
@@ -745,6 +757,7 @@ impl<S: RowSpec> Engine<S> {
         }
         self.totals = sums;
         self.need_filter = false;
+        self.refiltered = true;
         self.order_dirty = true;
         if sort_waits {
             return Err(Ran::Restart);

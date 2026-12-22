@@ -338,6 +338,9 @@ impl<S, R, P, A, RA, SO, SE, RZ> Table<S, R, P, A, RA, SO, SE, RZ> {
     /// focusable: a click never focuses it, and a primary click clears a
     /// focused entry field's focus as one on empty space does
     /// ([`NodeFlags::BLUR_OUTSIDE`]).
+    ///
+    /// While a filter hides the cursor's row, a key moves on from where that
+    /// stood: to the nearest row on its side that stayed.
     #[must_use]
     pub const fn keys(mut self, keys: NavKeys) -> Self {
         self.keys = keys;
@@ -1155,6 +1158,10 @@ where
                     let st = lens.get_mut(s);
                     let before = st.cursor_current();
                     outcome = st.nav_at(marks, verb);
+                    if outcome == NavOutcome::Lost {
+                        // The cursor's row is hidden: on from beside it.
+                        outcome = st.nav_beside(marks, verb);
+                    }
                     // The set holds band 0's keys: a move in a ladder's
                     // other band leaves it as it is. A plain up or down
                     // arrow at the edge keeps the cursor and makes its row

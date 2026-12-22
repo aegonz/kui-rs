@@ -3815,6 +3815,118 @@ fn write_rows_as(
     phases.frame(false, delta);
 }
 
+/// An app-ordered table told of a filter ([`RowsChange::Filtered`]): with
+/// no row in view left, it goes to its cursor's row, else to the top; one
+/// that stayed keeps its place. A shift keeps the position, as before.
+///
+/// Breaks if a said filter leaves the view at the end of what is left.
+#[test]
+fn a_said_filter_shows_the_first_rows_left() {
+    // Row 1,003 is in view; of the other list row 1,005 is the first below.
+    let in_view: Vec<u32> = (0..2_000).filter(|k| k % 10 == 3).collect();
+    let below: Vec<u32> = (0..2_000).filter(|k| k % 10 == 5).collect();
+    // The rows written, how the change is told, the cursor's row, the top.
+    let few: Vec<u32> = (0..20).collect();
+    for (rows, change, cursor, want) in [
+        (&few, RowsChange::Filtered, None, 0),
+        (&few, RowsChange::Filtered, Some(15), 13),
+        (&few, RowsChange::Shifted, None, 15),
+        (&in_view, RowsChange::Filtered, None, 97),
+        (&below, RowsChange::Filtered, None, 0),
+        (&below, RowsChange::Shifted, None, 95),
+    ] {
+        let (mut phases, st, _, _, mut delta) = mount_interactive(
+            2_000,
+            24,
+            (0..2_000_u32).map(Slot::row),
+            (400, 120), // head 20 + scroll viewport 100 (5 visible rows)
+            &kui_widgets::probe::THEME,
+            &[],
+        );
+        if let Some(key) = cursor {
+            phases.lease().update(st, |s, marks| {
+                let _ = s.table.select(marks, Some(key), 0);
+            });
+        }
+        // To the top (the select scrolled), then 1,000 rows down.
+        for dy in [1.0e9, -20_000.0] {
+            let at = Point::new(50.0, 10.0);
+            wheel(&mut phases, at, dy, Instant::now(), &mut delta);
+        }
+        let top = |phases: &mut Phases| {
+            let lease = phases.lease();
+            lease.state(st).expect("shelf").table.pos(&lease).row
+        };
+        assert_eq!(top(&mut phases), 1_000, "control: scrolled");
+        write_rows_as(&mut phases, st, rows, change, &mut delta);
+        assert_eq!(top(&mut phases), want, "{change:?}, cursor {cursor:?}");
+    }
+}
+
+/// The cursor's row, which the app's own filter took out, comes into view
+/// when the filter goes, the view at the top.
+///
+/// Breaks if an app-ordered table forgets which row was selected.
+#[test]
+fn a_said_filter_cleared_shows_a_hidden_cursor() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        2_000,
+        24,
+        (0..2_000_u32).map(Slot::row),
+        (400, 120), // head 20 + scroll viewport 100 (5 visible rows)
+        &kui_widgets::probe::THEME,
+        &[],
+    );
+    phases.lease().update(st, |s, marks| {
+        let _ = s.table.select(marks, Some(1_200), 0);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let few: Vec<u32> = (0..20).collect();
+    let all: Vec<u32> = (0..2_000).collect();
+    let top = |phases: &mut Phases| {
+        let lease = phases.lease();
+        lease.state(st).expect("shelf").table.pos(&lease).row
+    };
+    write_rows_as(&mut phases, st, &few, RowsChange::Filtered, &mut delta);
+    assert_eq!(top(&mut phases), 0, "control: hidden, at the top");
+    write_rows_as(&mut phases, st, &all, RowsChange::Filtered, &mut delta);
+    assert_eq!(top(&mut phases), 1_198, "5 rows, 2 of them past it");
+}
+
+/// An app-ordered table told that its filter is gone keeps the cursor's
+/// row where it is on screen; told of a shift, at the top, it shows the top.
+///
+/// Breaks if a said filter goes by the top row alone.
+#[test]
+fn a_said_filter_cleared_keeps_the_cursors_row() {
+    let hits: Vec<u32> = (0..2_000).filter(|k| k % 100 == 53).collect();
+    let all: Vec<u32> = (0..2_000).collect();
+    for (change, want) in [(RowsChange::Filtered, 251), (RowsChange::Shifted, 0)] {
+        let (mut phases, st, _, _, mut delta) = mount_interactive(
+            2_000,
+            24,
+            hits.iter().copied().map(Slot::row),
+            (400, 120), // head 20 + scroll viewport 100 (5 visible rows)
+            &kui_widgets::probe::THEME,
+            &[],
+        );
+        // The third hit, row 253, on screen row 2.
+        phases.lease().update(st, |s, marks| {
+            let _ = s.table.select(marks, Some(253), 0);
+        });
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let top = |phases: &mut Phases| {
+            let lease = phases.lease();
+            lease.state(st).expect("shelf").table.pos(&lease).row
+        };
+        assert_eq!(top(&mut phases), 0, "control: at the top");
+        write_rows_as(&mut phases, st, &all, change, &mut delta);
+        assert_eq!(top(&mut phases), want, "{change:?}");
+    }
+}
+
 /// A caller that says what changed scrolls the same whether the rows
 /// fit the pool or not. Row 0 moved to the end shifts every other row up
 /// one, with no swap among the rows a 12-slot pool realizes, so `set_rows`

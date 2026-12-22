@@ -1459,6 +1459,21 @@ fn a_row_gone_before_the_worker_saw_it_leaves_nothing_selected() {
     assert_eq!(fed.tx.get(other), Some(row_of_key(201)), "still there");
 }
 
+/// An arrow with the cursor's row out of the query makes the set the row
+/// it moves to, as any plain arrow does.
+///
+/// Breaks if the move leaves the set on the hidden row.
+#[test]
+fn an_arrow_from_a_hidden_row_selects_the_row_beside_it() {
+    let mut fed = Fed::new(200);
+    fed.click(5, NONE); // group 1
+    fed.control.set_query(Some(Below(1))); // group 0 only: rows 0, 4, 8, ..
+    fed.publish();
+    assert_eq!(fed.selected_all(), [fed.keys[5]], "control: hidden");
+    fed.press(Key::Named(NamedKey::ArrowDown), NONE);
+    assert_eq!(fed.selected_all(), [fed.keys[8]]);
+}
+
 /// A fed table drops a key the worker released from its set, the anchor
 /// too; the other keys stay selected.
 #[test]

@@ -46,6 +46,8 @@ pub struct Publication {
     /// Keys present in this order and the last one applied may have
     /// changed their relative order.
     reordered: bool,
+    /// The query changed since the last publication the worker pushed.
+    refiltered: bool,
     /// The keys removed since the last publication the worker pushed.
     released: Vec<u32>,
     /// This publication's number: 1, 2, ... (0 for a box never filled).
@@ -109,6 +111,14 @@ impl Publication {
         self.reordered
     }
 
+    /// Whether the query changed since the last publication the UI applied.
+    /// Unlike a few inserts and removes, that may leave out every row in
+    /// view, so a view that finds none of them here starts afresh.
+    #[must_use]
+    pub const fn refiltered(&self) -> bool {
+        self.refiltered
+    }
+
     /// The keys removed since the last publication. The UI drops them from
     /// its selection and watched rows. The worker frees them (the row table
     /// may hand them out again) once the UI has applied this publication;
@@ -166,13 +176,14 @@ impl Publication {
         &mut self,
         totals: &[i128; MAX_TOTALS],
         sort: SortSpec,
-        reordered: bool,
+        (reordered, refiltered): (bool, bool),
         released: &[u32],
         seq: u64,
     ) {
         self.totals = *totals;
         self.sort = sort;
         self.reordered = reordered;
+        self.refiltered = refiltered;
         self.released.clear();
         self.released.extend_from_slice(released);
         self.seq = seq;
@@ -186,6 +197,7 @@ impl std::fmt::Debug for Publication {
             .field("count", &self.order.len())
             .field("sort", &self.sort)
             .field("reordered", &self.reordered)
+            .field("refiltered", &self.refiltered)
             .field("released", &self.released.len())
             .finish_non_exhaustive()
     }

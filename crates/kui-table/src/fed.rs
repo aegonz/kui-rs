@@ -238,7 +238,8 @@ impl<S, R: Copy + PartialEq + Send + 'static> FedSource<S, R> {
     /// publications: swap the publication in (the retired one goes back to
     /// the worker), then the cursor, the order the head marks, the count,
     /// the anchor, a reveal made for the same frame, the window and its
-    /// slots (design 1.5 §3.6.3).
+    /// slots (design 1.5 §3.6.3). After another query the view goes where
+    /// [`crate::RowsChange::Filtered`] says.
     ///
     /// # Panics
     ///

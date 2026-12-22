@@ -3407,6 +3407,115 @@ fn selection_by_identity() {
     );
 }
 
+/// An app-ordered table whose app takes the cursor's row out (a filter of
+/// its own): an arrow moves to the row beside where it stood, from rows
+/// that shifted meanwhile too, and `on_pick` hears it.
+///
+/// Breaks if the keys do nothing until the user clicks a row.
+#[test]
+fn an_arrow_moves_on_from_a_row_the_app_took_out() {
+    for (key, want) in [(NamedKey::ArrowDown, 12), (NamedKey::ArrowUp, 8)] {
+        let (mut phases, st, source, mut delta) = mount_keyed(
+            40,
+            16,
+            (0..40).map(Slot::row),
+            (400, 220),
+            NavKeys::ARROWS,
+            false,
+            &kui_widgets::probe::THEME,
+        );
+        let now = Instant::now();
+        // Focus by a click on the head, which selects nothing.
+        click_point(&mut phases, Point::new(10.0, 5.0), now);
+        let _ = source.select(&mut phases.lease(), Some(10), 0);
+        frame(&mut phases, &mut delta);
+        let write = |phases: &mut Phases, rows: &[u32]| {
+            phases.lease().update(st, |s, marks| {
+                s.table.set_rows(marks, rows.iter().copied().map(Slot::row));
+            });
+        };
+        let kept: Vec<u32> = (0..40).filter(|k| !(9..=11).contains(k)).collect();
+        write(&mut phases, &kept);
+        frame(&mut phases, &mut delta);
+        // Two rows more above it, the row still out.
+        let more: Vec<u32> = [38, 39]
+            .into_iter()
+            .chain(kept.iter().copied().filter(|&k| k < 38))
+            .collect();
+        write(&mut phases, &more);
+        frame(&mut phases, &mut delta);
+        for pressed in [true, false] {
+            let at = now + Duration::from_millis(50);
+            send_key(
+                &mut phases,
+                Key::Named(key),
+                pressed,
+                false,
+                Modifiers::NONE,
+                at,
+            );
+        }
+        let lease = phases.lease();
+        let shelf = lease.state(st).expect("shelf");
+        assert_eq!(shelf.table.cursor(&lease).key, Some(want), "{key:?}");
+        let picks = shelf.picks.get(&lease);
+        assert_eq!(picks.last().and_then(|p| p.cursor.key), Some(want));
+    }
+}
+
+/// The place beside a row the app took out is dropped once the cursor is
+/// another row: the app may give the key of the row beside it to a new one.
+///
+/// Breaks if the arrow goes to the row that has that key now.
+#[test]
+fn a_place_is_dropped_once_an_app_moves_the_cursor() {
+    let (mut phases, st, source, mut delta) = mount_keyed(
+        40,
+        16,
+        (0..40).map(Slot::row),
+        (400, 220),
+        NavKeys::ARROWS,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let now = Instant::now();
+    click_point(&mut phases, Point::new(10.0, 5.0), now);
+    let _ = source.select(&mut phases.lease(), Some(5), 0);
+    frame(&mut phases, &mut delta);
+    let write = |phases: &mut Phases, rows: &[u32], delta: &mut FrameDelta| {
+        phases.lease().update(st, |s, marks| {
+            s.table.set_rows(marks, rows.iter().copied().map(Slot::row));
+        });
+        frame(phases, delta);
+    };
+    // Row 5 goes, between 4 and 6; the cursor moves on, and 4 and 6 go too.
+    let kept: Vec<u32> = (0..40).filter(|&k| k != 5).collect();
+    write(&mut phases, &kept, &mut delta);
+    let _ = source.select(&mut phases.lease(), Some(8), 0);
+    frame(&mut phases, &mut delta);
+    let kept: Vec<u32> = (0..40).filter(|k| !(4..=6).contains(k)).collect();
+    write(&mut phases, &kept, &mut delta);
+    // Their keys come back on new rows at the end; row 5 is selected again.
+    let reused: Vec<u32> = kept.iter().copied().chain([4, 6]).collect();
+    write(&mut phases, &reused, &mut delta);
+    let _ = source.select(&mut phases.lease(), Some(5), 0);
+    frame(&mut phases, &mut delta);
+    for pressed in [true, false] {
+        let at = now + Duration::from_millis(50);
+        send_key(
+            &mut phases,
+            Key::Named(NamedKey::ArrowDown),
+            pressed,
+            false,
+            Modifiers::NONE,
+            at,
+        );
+    }
+    let lease = phases.lease();
+    let cursor = lease.state(st).expect("shelf").table.cursor(&lease);
+    assert_eq!(cursor.key, Some(0), "the first row in view");
+}
+
 /// Test 20: an insert above a scrolled view keeps the rows on screen: the
 /// position follows the top key, its offset kept. With the top row gone,
 /// the next row below it that stayed holds its screen row. At the top with

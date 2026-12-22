@@ -24,8 +24,8 @@ use kui_data::testing::{Control, Pump, Turn};
 use kui_data::{PubMsg, SortSpec};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_table::{
-    Cell, Col, FedParts, FedSource, Level, Nav, NavKeys, RowInk, RowKey, Source, Table, TableState,
-    Tone,
+    By, Cell, Col, FedParts, FedSource, Level, Nav, NavKeys, Picked, RowInk, RowKey, Source, Table,
+    TableState, Tone,
 };
 use kui_text::{DeclaredStyles, StyleId, TextStyle};
 use kui_widgets::{Component, Ui};
@@ -35,6 +35,8 @@ kui_core::state! {
         table: TableState,
         cells: Box<[Local<Row>]>,
         rows: Untracked<RowSlots<Row>>,
+        // What `on_pick` was handed.
+        picks: Local<Vec<Picked>>,
     }
 }
 
@@ -103,6 +105,10 @@ static COLS: [Col; 2] = [
 /// themselves.
 fn asked(_cx: &mut ActionCx<'_>, _st: StateId<Shelf>, (): (), _sort: SortSpec) {}
 
+fn picked(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), picked: Picked) {
+    cx.update(st, |s, marks| s.picks.edit(marks, |v| v.push(picked)));
+}
+
 #[derive(PartialEq)]
 struct Screen {
     table: kui_core::phase::Lens<Shelf, TableState>,
@@ -116,7 +122,8 @@ impl Component for Screen {
     fn view(&self, ui: &mut Ui<'_>) {
         let table = Table::fed(&COLS, self.table, &FED, row_cell, row_ink)
             .styles(self.figures, self.text)
-            .keys(self.keys);
+            .keys(self.keys)
+            .on_pick(Action::new(self.table.state(), (), picked));
         if self.sortable {
             ui.add(table.on_sort(Action::new(self.table.state(), (), asked)));
         } else {
@@ -162,6 +169,12 @@ impl Fed {
     }
 
     fn mount(n: u32, pool: u16, keys: NavKeys, sortable: bool) -> Self {
+        let rows: Vec<Row> = (0..n).map(row_of_key).collect();
+        Self::of_rows(&rows, pool, keys, sortable)
+    }
+
+    /// A table of `rows`, whose keys are in their order.
+    fn of_rows(rows: &[Row], pool: u16, keys: NavKeys, sortable: bool) -> Self {
         let fonts = Arc::new(kui_text::testing::plex_sans());
         let base = TextStyle::default().font_size(12.0).line_height(1.25);
         let mut declared = DeclaredStyles::new();
@@ -197,6 +210,7 @@ impl Fed {
                 table: TableState::fed(cx, pool, 20.0),
                 cells: (0..pool).map(|_| cx.local(WAITING)).collect(),
                 rows: Untracked::new(slots),
+                picks: cx.local(Vec::new()),
             });
             lease.own_row_table(table.feed, st, drained);
             lease.own_inbox(inbox, st, applied);
@@ -221,9 +235,8 @@ impl Fed {
             now: Instant::now(),
             wakes,
         };
-        let rows: Vec<Row> = (0..n).map(row_of_key).collect();
         fed.tx
-            .extend(&rows, &mut fed.keys)
+            .extend(rows, &mut fed.keys)
             .expect("room for the rows");
         fed.phases.frame(true, &mut fed.delta);
         fed.wait_for_numeric(figures);
@@ -385,8 +398,54 @@ impl Fed {
         self.with(|lease, s| s.table.pos(lease).row)
     }
 
+    /// How far past the top row's top the view is drawn.
+    fn within(&mut self) -> f32 {
+        self.with(|lease, s| s.table.pos(lease).within)
+    }
+
     fn cursor(&mut self) -> Option<RowKey> {
         self.with(|lease, s| s.table.cursor(lease).key)
+    }
+
+    /// The keys `on_pick` was handed for the key presses so far.
+    fn picks(&mut self) -> Vec<RowKey> {
+        self.with(|lease, s| {
+            let picks = s.picks.get(lease).iter();
+            picks
+                .filter(|p| p.by == By::Key)
+                .filter_map(|p| p.cursor.key)
+                .collect()
+        })
+    }
+
+    /// The rows in view, top first, by their place in [`Self::keys`].
+    fn in_view(&mut self) -> Vec<u32> {
+        let top = self.top_row();
+        let mut rows: Vec<(u32, u32)> = Vec::new();
+        for i in 0..self.keys.len() {
+            if let Some(p) = self.placed(self.keys[i])
+                && (top..top + 10).contains(&p)
+            {
+                rows.push((p, u32::try_from(i).unwrap()));
+            }
+        }
+        rows.sort_unstable();
+        rows.into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// A click on the row at screen row `v`, which takes the focus, then a
+    /// frame.
+    fn click_row(&mut self, v: u32) {
+        #[expect(clippy::cast_precision_loss, reason = "a few rows")]
+        let y = 20.0 + (v as f32 + 0.5) * 20.0;
+        self.click_only(Point::new(50.0, y));
+        self.frame();
+    }
+
+    /// A press of `key`, then a frame.
+    fn key(&mut self, key: NamedKey) {
+        self.key_only(key);
+        self.frame();
     }
 
     /// The position each shown key's slot is placed at, by key.
@@ -1272,4 +1331,395 @@ fn the_head_paints_the_order_in_the_frame_that_applies_it() {
         same, plain_same,
         "a publication in the same order paints no head"
     );
+}
+
+// ---------------------------------------------------------------------
+// A search: the query changes under a scrolled view or a cursor.
+
+/// `n` rows, every one of group 1 but the `hits`, which are of group 0:
+/// the query `Below(1)` keeps those alone.
+fn rows_with_hits(n: u32, hits: impl Fn(u32) -> bool) -> Vec<Row> {
+    (0..n)
+        .map(|k| Row {
+            group: u16::from(!hits(k)),
+            ..row_of_key(k)
+        })
+        .collect()
+}
+
+/// A search on a table scrolled far down shows its first hit, not the end
+/// of the hits, where the clamped scroll would leave it. With the selected
+/// row among the hits, that row is in view.
+///
+/// Breaks if a search leaves the view where the old rows were.
+#[test]
+fn a_search_while_scrolled_shows_the_first_hit() {
+    // 40 hits, none near row 5,000.
+    let hit = |k: u32| k % 2_500 == 1_200;
+    let rows = rows_with_hits(100_000, hit);
+    let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+    fed.wheel(-100_000.0);
+    assert_eq!(fed.top_row(), 5_000, "control: scrolled");
+    fed.control.set_query(Some(Below(1)));
+    fed.publish();
+    assert_eq!(fed.top_row(), 0, "the first hit is on top");
+    let first: Vec<u32> = (0..100_000).filter(|&k| hit(k)).take(10).collect();
+    assert_eq!(fed.in_view(), first);
+
+    let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+    let selected = fed.keys[51_200];
+    fed.select(selected);
+    fed.frame();
+    fed.wheel(1.0e9);
+    fed.wheel(-100_000.0);
+    assert_eq!(fed.top_row(), 5_000, "control: away from the selected row");
+    fed.control.set_query(Some(Below(1)));
+    fed.publish();
+    assert_eq!(fed.placed(selected), Some(20), "the 21st hit is shown");
+    assert!(
+        fed.in_view().contains(&51_200),
+        "the selected row is in view"
+    );
+
+    // A hit just below the view is not one the user saw: the first hits show.
+    let rows = rows_with_hits(100_000, |k| k % 2_500 == 12);
+    let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+    fed.wheel(-1_000_000.0);
+    assert_eq!(fed.top_row(), 50_000, "control: scrolled");
+    assert!(fed.placed(fed.keys[50_012]).is_some(), "control: realized");
+    fed.control.set_query(Some(Below(1)));
+    fed.publish();
+    assert_eq!(fed.top_row(), 0);
+}
+
+/// A search that keeps a row in view keeps it where it is on screen, and a
+/// query cleared while scrolled keeps the rows in view where they are. A
+/// view at the top stays there, whatever is selected or under the pointer.
+///
+/// Breaks if every query change jumps to the top or to the selected row.
+#[test]
+fn a_search_keeps_a_row_that_stayed() {
+    let rows = rows_with_hits(10_000, |k| k % 100 == 3);
+    let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+    fed.select(fed.keys[9_903]);
+    fed.frame();
+    fed.wheel(1.0e9);
+    fed.wheel(-100_000.0);
+    assert_eq!(fed.top_row(), 5_000, "control: scrolled");
+    let stayed = fed.keys[5_003];
+    fed.control.set_query(Some(Below(1)));
+    fed.publish();
+    assert_eq!(fed.placed(stayed), Some(50), "control: the 51st hit");
+    assert_eq!(fed.top_row(), 47, "three rows down the view, as before");
+    fed.control.set_query(None);
+    fed.publish();
+    let top = fed.keys[4_703];
+    assert_eq!(fed.placed(top), Some(fed.top_row()), "the top row stays");
+
+    // The selected row just below the view is none the user saw either.
+    let rows = rows_with_hits(10_000, |k| k % 100 == 3 || k == 5_011);
+    let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+    fed.select(fed.keys[5_011]);
+    fed.frame();
+    fed.wheel(1.0e9);
+    fed.wheel(-100_000.0);
+    assert!(fed.placed(fed.keys[5_011]).is_some(), "control: realized");
+    fed.control.set_query(Some(Below(1)));
+    fed.publish();
+    assert_eq!(fed.top_row(), 47, "row 5,003 keeps its place");
+
+    // At the top with no hit near it, the pointer over the rows, another
+    // row selected.
+    let rows = rows_with_hits(10_000, |k| k % 100 == 53);
+    let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+    fed.select(fed.keys[9_953]);
+    fed.frame();
+    fed.wheel(1.0e9);
+    fed.point_at(Point::new(50.0, 100.0));
+    fed.control.set_query(Some(Below(1)));
+    fed.publish();
+    assert_eq!(fed.top_row(), 0);
+}
+
+/// Search, click a hit, clear the search: the row clicked is still where
+/// it was on screen, with the pointer off the rows by then, whether the
+/// hits were scrolled or not. With no row selected, the hits scrolled, the
+/// top one stays.
+///
+/// Breaks if a cleared search goes by the top row alone, or leaves a view
+/// at the top there.
+#[test]
+fn a_cleared_search_keeps_the_row_it_found() {
+    let hit = |k: u32| k % 100 == 53;
+    let rows = rows_with_hits(10_000, hit);
+    for (down, screen_row) in [(0.0, 3), (0.0, 9), (600.0, 4), (606.0, 4)] {
+        let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+        fed.control.set_query(Some(Below(1)));
+        fed.publish();
+        fed.wheel(-down);
+        fed.click_row(screen_row);
+        let found = fed.cursor().expect("a row clicked");
+        let at = fed.placed(found).expect("in view") - fed.top_row();
+        assert_eq!(at, screen_row, "control");
+        let within = fed.within();
+        fed.control.set_query(None);
+        fed.publish();
+        let place = fed.placed(found).expect("still in view");
+        assert!(place > 200, "control: far down the whole table");
+        assert_eq!(place - fed.top_row(), screen_row, "scrolled {down}");
+        assert_eq!(fed.within(), within, "to the point");
+        // And the way there again: the search anew.
+        fed.control.set_query(Some(Below(1)));
+        fed.publish();
+        let place = fed.placed(found).expect("a hit still");
+        assert_eq!(place - fed.top_row(), screen_row.min(place), "{down}");
+    }
+    let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+    fed.control.set_query(Some(Below(1)));
+    fed.publish();
+    fed.wheel(-600.0);
+    assert_eq!(fed.top_row(), 30, "control: scrolled");
+    fed.control.set_query(None);
+    fed.publish();
+    assert_eq!(fed.top_row(), 3_053, "the hit that was on top");
+}
+
+/// Clear a search at the top of its hits: the selected row, which the search
+/// hid, comes back into view; with none selected, the top of all the rows
+/// shows. The pointer over the rows changes neither.
+///
+/// Breaks if the selected row stays out of view, or if the hits' place or the
+/// pointer's decides.
+#[test]
+fn a_cleared_search_brings_the_selected_row_back() {
+    let rows = rows_with_hits(10_000, |k| k % 2_500 == 1_200);
+    for pointer in [false, true] {
+        for selected in [Some(5_002), None] {
+            let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+            fed.wheel(-100_000.0);
+            if let Some(row) = selected {
+                fed.select(fed.keys[row]);
+                fed.frame();
+            }
+            fed.control.set_query(Some(Below(1)));
+            fed.publish();
+            assert_eq!(fed.top_row(), 0, "control: the first hit");
+            if pointer {
+                fed.point_at(Point::new(50.0, 50.0));
+            }
+            fed.control.set_query(None);
+            fed.publish();
+            match selected {
+                Some(_) => assert!(fed.in_view().contains(&5_002), "pointer {pointer}"),
+                None => assert_eq!(fed.top_row(), 0, "pointer {pointer}"),
+            }
+        }
+    }
+}
+
+/// A search and a re-sort in one publication show the first hit too.
+///
+/// Breaks if a re-sort hides that the query changed.
+#[test]
+fn a_search_with_a_resort_shows_the_first_hit() {
+    let rows = rows_with_hits(10_000, |k| k % 250 == 120);
+    let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+    fed.wheel(-100_000.0);
+    assert_eq!(fed.top_row(), 5_000, "control: scrolled");
+    fed.control.set_query(Some(Below(1)));
+    fed.control.sort_by(SortSpec::desc(VALUE));
+    fed.publish();
+    assert_eq!(fed.top_row(), 0);
+    assert_eq!(fed.in_view()[0], 9_870, "the first hit of the new order");
+}
+
+/// An arrow key with the selected row out of the query moves to the row
+/// beside where it stood: down to the next that stayed, up to the one
+/// before. It is a move like any other: `on_pick` hears it, and the row
+/// comes into view. Home and End go to the ends.
+///
+/// Breaks if the keys do nothing while the selected row is hidden.
+#[test]
+fn an_arrow_moves_on_from_a_row_the_query_hides() {
+    // Rows 9, 10 and 11 are hidden among the ones in view.
+    let rows = rows_with_hits(200, |k| !(9..=11).contains(&k));
+    for (key, want) in [
+        (NamedKey::ArrowDown, 12),
+        (NamedKey::ArrowUp, 8),
+        (NamedKey::PageDown, 12),
+        (NamedKey::PageUp, 8),
+        (NamedKey::Home, 0),
+        (NamedKey::End, 199),
+    ] {
+        let keys = NavKeys::ARROWS | NavKeys::PAGE | NavKeys::HOME_END;
+        let mut fed = Fed::of_rows(&rows, 24, keys, false);
+        fed.wheel(-80.0);
+        fed.click_row(6);
+        assert_eq!(fed.cursor(), Some(fed.keys[10]), "control: row 10");
+        fed.control.set_query(Some(Below(1)));
+        fed.publish();
+        assert_eq!(fed.placed(fed.keys[10]), None, "control: hidden");
+        assert_eq!(fed.cursor(), Some(fed.keys[10]), "control: the cursor");
+        fed.key(key);
+        assert_eq!(fed.cursor(), Some(fed.keys[want]), "{key:?}");
+        assert_eq!(fed.picks(), [fed.keys[want]], "{key:?}");
+        assert!(
+            fed.in_view().contains(&u32::try_from(want).unwrap()),
+            "{key:?}: in view"
+        );
+    }
+}
+
+/// The same when an edit takes the selected row out of the query: a list
+/// of open items, one after another done with. Rows that come in above
+/// meanwhile, and a neighbour that leaves too, do not lose the place.
+///
+/// Breaks if the place is kept as a position, or from one publication
+/// alone.
+#[test]
+fn an_arrow_moves_on_from_a_row_edited_out_of_the_query() {
+    let rows = rows_with_hits(200, |_| true);
+    let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+    fed.control.set_query(Some(Below(1)));
+    fed.publish();
+    fed.control.sort_by(SortSpec::asc(VALUE));
+    fed.publish();
+    fed.click_row(5);
+    let done = |fed: &mut Fed, row: usize| {
+        let out = Row {
+            group: 1,
+            ..rows[row]
+        };
+        fed.tx.upsert(fed.keys[row], out).unwrap();
+        fed.publish();
+    };
+    done(&mut fed, 5);
+    assert_eq!(fed.cursor(), Some(fed.keys[5]), "control: still the cursor");
+    fed.key(NamedKey::ArrowDown);
+    assert_eq!(fed.cursor(), Some(fed.keys[6]), "the next one");
+
+    // Out again; then three rows come in above, and the next one leaves.
+    done(&mut fed, 6);
+    let above: Vec<Row> = (1..=3)
+        .map(|i| Row {
+            value: -10 * i,
+            ..rows[0]
+        })
+        .collect();
+    fed.tx.extend(&above, &mut Vec::new()).unwrap();
+    fed.publish();
+    done(&mut fed, 7);
+    fed.key(NamedKey::ArrowDown);
+    assert_eq!(fed.cursor(), Some(fed.keys[8]));
+    // The last of all: up from below it, down stays on the last.
+    let mut fed = Fed::of_rows(&rows[..4], 24, NavKeys::ARROWS, false);
+    fed.control.set_query(Some(Below(1)));
+    fed.publish();
+    fed.click_row(3);
+    done(&mut fed, 3);
+    fed.key(NamedKey::ArrowDown);
+    assert_eq!(fed.cursor(), Some(fed.keys[2]), "the last row now");
+}
+
+/// Another, wider search with the selected row still hidden: up goes to a
+/// row above where it stood, down to one below. After another sort there is
+/// no such place, and a key takes the first row in view.
+///
+/// Breaks if a key goes the wrong way, or far away by the old sort's places.
+#[test]
+fn an_arrow_keeps_its_side_through_another_search() {
+    // Row 10 is in no search; the first keeps every twentieth other row.
+    let rows: Vec<Row> = (0..200)
+        .map(|k| Row {
+            group: match k {
+                10 => 2,
+                k if k % 20 == 0 => 0,
+                _ => 1,
+            },
+            ..row_of_key(k)
+        })
+        .collect();
+    for (key, side, sorted) in [(NamedKey::ArrowUp, 0, 191), (NamedKey::ArrowDown, 20, 191)] {
+        for sort in [false, true] {
+            let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+            fed.wheel(-80.0);
+            fed.click_row(6);
+            assert_eq!(fed.cursor(), Some(fed.keys[10]), "control: row 10");
+            fed.control.set_query(Some(Below(1)));
+            fed.publish();
+            fed.control.set_query(Some(Below(2)));
+            if sort {
+                fed.control.sort_by(SortSpec::desc(VALUE));
+            }
+            fed.publish();
+            if sort {
+                fed.wheel(1.0e9);
+                fed.wheel(-160.0);
+            }
+            fed.key(key);
+            let want = if sort { sorted } else { side };
+            assert_eq!(fed.cursor(), Some(fed.keys[want]), "{key:?}, {sort}");
+        }
+    }
+}
+
+/// The place beside a hidden row is dropped once the cursor leaves that row:
+/// the row it was beside may go meanwhile, and its key to another row.
+///
+/// Breaks if the place is kept for a cursor that comes back.
+#[test]
+fn a_place_is_dropped_once_the_cursor_leaves_it() {
+    // Row 10 is hidden, row 11 beside it.
+    let rows = rows_with_hits(200, |k| k != 10);
+    let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+    fed.control.sort_by(SortSpec::asc(VALUE));
+    fed.publish();
+    fed.wheel(-80.0);
+    fed.click_row(6);
+    assert_eq!(fed.cursor(), Some(fed.keys[10]), "control: row 10");
+    fed.control.set_query(Some(Below(1)));
+    fed.publish();
+    fed.click_row(0);
+    assert_eq!(fed.cursor(), Some(fed.keys[4]), "control: away from it");
+    // Row 11 goes, and its key to a row at the end.
+    fed.tx.remove(fed.keys[11]).unwrap();
+    fed.publish();
+    fed.turn();
+    let last = Row {
+        value: 1_000_000,
+        ..rows[0]
+    };
+    let reused = fed.tx.insert(last).unwrap();
+    assert_eq!(reused, fed.keys[11], "control: the key is reused");
+    fed.publish();
+    // The app selects the hidden row again.
+    fed.select(fed.keys[10]);
+    fed.frame();
+    fed.key(NamedKey::ArrowDown);
+    assert_eq!(fed.cursor(), Some(fed.keys[4]), "the first row in view");
+}
+
+/// The selected row comes back with the query: the keys move from it
+/// again. With no row that stayed near it, a key takes the first row in
+/// view, as with no cursor.
+///
+/// Breaks if the place outlives the hiding, or a far one drags the view.
+#[test]
+fn the_selected_row_back_or_nothing_near_it() {
+    let rows = rows_with_hits(10_000, |k| k % 2_500 == 1_200);
+    let mut fed = Fed::of_rows(&rows, 24, NavKeys::ARROWS, false);
+    fed.wheel(-100_000.0);
+    fed.click_row(2);
+    assert_eq!(fed.cursor(), Some(fed.keys[5_002]), "control");
+    fed.control.set_query(Some(Below(1)));
+    fed.publish();
+    fed.control.set_query(None);
+    fed.publish();
+    fed.key(NamedKey::ArrowDown);
+    assert_eq!(fed.cursor(), Some(fed.keys[5_003]), "from the row itself");
+
+    fed.control.set_query(Some(Below(1)));
+    fed.publish();
+    fed.key(NamedKey::ArrowDown);
+    assert_eq!(fed.cursor(), Some(fed.keys[1_200]), "the first hit in view");
 }

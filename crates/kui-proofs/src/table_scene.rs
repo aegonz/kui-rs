@@ -19,7 +19,9 @@ use kui_core::layout::{Align, EdgeInsets, Size};
 use kui_core::numeric::Num;
 use kui_core::phase::{Action, ActionCx, Config, Lease, Marks, Rd, StateId, Untracked, lane};
 use kui_data::{MAX_TOTALS, PubMsg, RowSpec, Worker};
-use kui_table::{Cell, Col, FedParts, FedSource, Level, RowInk, Table, TableState, Tone, Totals};
+use kui_table::{
+    Cell, Col, FedParts, FedSource, Level, NavKeys, RowInk, Table, TableState, Tone, Totals,
+};
 use kui_text::{FontLibrary, StyleId, TextStyle};
 use kui_theme_rubber::THEME;
 use kui_widgets::{Button, Component, Label, Lay, Root, Token, Ui};
@@ -272,6 +274,8 @@ impl Component for TableGallery {
                 ui.add(
                     Table::fed(&COLS, Shelf::table(st), &FED, cell, ink)
                         .styles(FIGURES, TEXT)
+                        // To try a filter with a row selected.
+                        .keys(NavKeys::ARROWS | NavKeys::PAGE | NavKeys::HOME_END)
                         .totals(Totals::new("All", sums))
                         .pinned(1)
                         .flex(1),
