@@ -88,7 +88,10 @@ const fn max_word_bytes(words: &'static [&'static str]) -> u32 {
 /// let led = Led::new(Tone::Positive);
 /// assert_eq!(led.source, Tone::Positive);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Made with [`Led::new`] or [`Led::of`]: more fields will come.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Led<Src = Tone> {
     /// Static [`Tone`] / [`ChipValue`] or reactive cell lens read in `Paint`.
     pub source: Src,

@@ -145,7 +145,7 @@ impl Component for View {
             }
             Show::Mixed => {
                 ui.add(Icon::new(Glyph::Close));
-                ui.add(first.weight(IconWeight::Regular));
+                ui.add(first.clone().weight(IconWeight::Regular));
                 ui.add(first);
             }
         });

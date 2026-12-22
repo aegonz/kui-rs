@@ -81,7 +81,10 @@ impl<A: ScrollAt<Model = ListState>> ListAt for A {}
 
 /// A virtual list named with [`Ui::list`]: its state, and the scroll
 /// container's chassis and scrollbar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Made with [`Self::of`]: more fields will come.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct List<A: ListAt = StateId<ListState>> {
     /// The list's state: count, pitch, position, window.
     pub state: A,

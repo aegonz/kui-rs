@@ -545,17 +545,17 @@ impl Gallery {
         let spinner = Spinner::new().active(waiting);
         panel(ui, 0, "Spinner: 12, 16, 24, 32 and 48 points", |ui| {
             for (key, size) in (0_u64..).zip([12.0, 16.0, 24.0, 32.0, 48.0]) {
-                ui.add(spinner.size(size).key(key));
+                ui.add(spinner.clone().size(size).key(key));
             }
         });
         panel(ui, 1, "In steps, eight a second", |ui| {
             for (key, size) in (0_u64..).zip([12.0, 16.0, 24.0, 32.0, 48.0]) {
-                ui.add(spinner.size(size).stepped().key(key));
+                ui.add(spinner.clone().size(size).stepped().key(key));
             }
         });
         panel(ui, 2, "In text and accent ink, and beside a label", |ui| {
-            ui.add(spinner.size(24.0).ink(Token::Text));
-            ui.add(spinner.size(24.0).ink(Token::Accent));
+            ui.add(spinner.clone().size(24.0).ink(Token::Text));
+            ui.add(spinner.clone().size(24.0).ink(Token::Accent));
             ui.row().gap(8.0).cross(Cross::Center).show(|ui| {
                 ui.add(spinner);
                 ui.add(Label::text("Loading the list", LABEL));

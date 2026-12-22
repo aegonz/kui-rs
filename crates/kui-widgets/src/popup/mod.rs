@@ -82,13 +82,21 @@ pub struct Popup<S, M, E = ()> {
     answers: bool,
 }
 
-impl<S, M: Copy, E: Copy> Clone for Popup<S, M, E> {
+// By hand: a derive would ask `S: Clone`. It is not `Copy`, as a pop-up will
+// carry a name, and a name is a `Text`.
+impl<S, M: Copy, E: Clone> Clone for Popup<S, M, E> {
     fn clone(&self) -> Self {
-        *self
+        Self {
+            spec: self.spec,
+            on_dismiss: self.on_dismiss,
+            opaque: self.opaque,
+            pressed: self.pressed,
+            tab: self.tab,
+            enter: self.enter.clone(),
+            answers: self.answers,
+        }
     }
 }
-
-impl<S, M: Copy, E: Copy> Copy for Popup<S, M, E> {}
 
 impl<S, M> Popup<S, M> {
     const fn of(spec: PopupSpec, on_dismiss: Action<S, M, Dismissed>) -> Self {

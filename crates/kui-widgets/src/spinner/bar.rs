@@ -65,7 +65,7 @@ const RESERVE: RecordReserve = RecordReserve::NONE
 /// }
 /// # let _ = view;
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BusyBar<A = bool> {
     active: A,
     after: Duration,

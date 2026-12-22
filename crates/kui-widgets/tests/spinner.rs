@@ -93,7 +93,7 @@ impl Component for View {
                 ui.add(at_once.size(size).ink(Token::Text));
             }
             Show::Two => {
-                ui.add(at_once);
+                ui.add(at_once.clone());
                 if *ui.read(&ui.state(self.st).second) {
                     ui.add(at_once);
                 }

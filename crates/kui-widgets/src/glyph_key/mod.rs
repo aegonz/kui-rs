@@ -13,6 +13,7 @@ use crate::feel::{Finish, Layout, Part, PartDraw, paint_part};
 use crate::icon::{Glyph, IconSize, paint_icon};
 use crate::kinds;
 use crate::look::{WidgetInput, WidgetProps};
+use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
 
@@ -47,6 +48,12 @@ pub(crate) fn side(layout: &Layout, size: IconSize, scale: f32) -> f32 {
 /// that names no icons it is a blank key, so give it a label nearby where
 /// a theme may have none.
 ///
+/// It has no word of its own to show, so it takes its **name** when it is
+/// made: what it does, in the user's language ("Close"). Nothing reads it
+/// yet: a test, a tip, a web page and a screen reader will. A name that is
+/// not a constant is made once in the app's state, never in a view
+/// ([`Text`]).
+///
 /// ```
 /// use kui_core::cells::Local;
 /// use kui_core::phase::{Action, Marks, StateId};
@@ -63,24 +70,28 @@ pub(crate) fn side(layout: &Layout, size: IconSize, scale: f32) -> f32 {
 /// }
 ///
 /// fn view(ui: &mut Ui<'_>, banner: StateId<Banner>) {
-///     ui.add(GlyphKey::new(Glyph::Close, Action::on(banner, hide)));
+///     ui.add(GlyphKey::new(Glyph::Close, "Close", Action::on(banner, hide)));
 /// }
 /// # let _ = view;
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GlyphKey<C = ()> {
     glyph: Glyph,
+    /// What it does, in words: nothing on the screen says it.
+    name: Text,
     on_click: C,
     size: IconSize,
     enabled: bool,
 }
 
 impl<C: Click> GlyphKey<C> {
-    /// A key showing `glyph` at 16 points, running `on_click`.
+    /// A key showing `glyph` at 16 points, called `name`, running
+    /// `on_click`.
     #[must_use]
-    pub const fn new(glyph: Glyph, on_click: C) -> Self {
+    pub fn new(glyph: Glyph, name: impl Into<Text>, on_click: C) -> Self {
         Self {
             glyph,
+            name: name.into(),
             on_click,
             size: IconSize::S16,
             enabled: true,

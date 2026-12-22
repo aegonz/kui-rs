@@ -132,7 +132,7 @@ const RESERVE: RecordReserve = RecordReserve::NONE.records(KindId::Line, SPOKES.
 ///
 /// [`MotionMode`]: kui_core::anim::MotionMode
 /// [`Mute::MOTION`]: crate::Mute::MOTION
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Spinner<A = bool> {
     size: f32,
     ink: Token,

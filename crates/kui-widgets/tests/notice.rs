@@ -234,12 +234,15 @@ impl Component for View {
             }
             Show::Key(enabled) => {
                 ui.row().show(|ui| {
-                    ui.add(GlyphKey::new(Glyph::Close, Action::on(st, close)).enabled(enabled));
+                    ui.add(
+                        GlyphKey::new(Glyph::Close, "Close", Action::on(st, close))
+                            .enabled(enabled),
+                    );
                 });
             }
             Show::KeyFromNode => {
                 ui.row().show(|ui| {
-                    ui.add(GlyphKey::new(Glyph::Close, FromNode(st)));
+                    ui.add(GlyphKey::new(Glyph::Close, "Close", FromNode(st)));
                 });
             }
             Show::Empty => {

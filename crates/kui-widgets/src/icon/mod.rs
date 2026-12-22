@@ -464,7 +464,10 @@ impl<S: State, C: CopyCell<IconId>> IconSource for LensAt<S, C> {
 /// }
 /// # let _ = view;
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// It is `Clone` and not `Copy`: a name is a [`Text`](crate::Text), and an
+/// icon that says something will carry one.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Icon<S> {
     source: S,
     size: IconSize,

@@ -163,3 +163,19 @@ fn a_modal_kind_takes_the_feels_dim_and_the_others_none() {
         assert_eq!(other.spec(&METRICS).dim.to_bits(), 0.0_f32.to_bits());
     }
 }
+
+/// A clone is the same pop-up: an alert is answered by a cancel, a menu
+/// hands Tab back, and both keep their place and their press.
+#[test]
+fn a_clone_is_the_same_pop_up() {
+    let st = state();
+    let on = Action::<Menu, (), Dismissed>::on(st, closed);
+    let anchor = super::Anchor::Window(super::Edge::Top);
+    for popup in [Popup::alert(on), Popup::menu(anchor, on).tab_hands_back()] {
+        let clone = popup.clone();
+        assert_eq!(clone.answers(), popup.answers());
+        assert_eq!(clone.tab(), popup.tab());
+        assert_eq!(clone.pressed(), popup.pressed());
+        assert_eq!(clone.spec(&METRICS), popup.spec(&METRICS));
+    }
+}

@@ -21,6 +21,10 @@ use crate::theme::{Token, Tone};
 use crate::ui::{Lay, Ui};
 use crate::widget::{Component, Widget};
 
+/// The close key's name: the key shows only its glyph. In English until
+/// the words of KUI's own controls can be translated, all in one place.
+const CLOSE: &str = "Close";
+
 /// The space between a notice's face and what it holds, in points. It is
 /// the widget's, not its recipe's: a component's build cannot read the
 /// recipe, so a theme's `NOTICE` layout names this constant.
@@ -239,7 +243,7 @@ impl<A: Click, X: Click> Notice<A, X> {
                 ui.add(Button::labeled(label.clone(), self.style, *on_click));
             }
             if let Some(on_close) = self.close {
-                ui.add(GlyphKey::new(Glyph::Close, on_close));
+                ui.add(GlyphKey::new(Glyph::Close, CLOSE, on_close));
             }
         });
     }

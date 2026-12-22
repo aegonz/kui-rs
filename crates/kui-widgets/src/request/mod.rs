@@ -628,7 +628,7 @@ where
         let spinner = Spinner::new().after(after);
         ui.column().stretch().show(|ui| {
             if self.status == StatusAt::Above {
-                self.status_line(ui, remote, retry, answering, spinner);
+                self.status_line(ui, remote, retry, answering, spinner.clone());
             }
             ui.stack().flex(1).show(|ui| match remote.value() {
                 Some(value) if self.view.is_empty(value) => {
@@ -636,7 +636,7 @@ where
                 }
                 Some(value) => ui.keyed(CONTENT, |ui| self.view.view(ui, value)),
                 None => ui.keyed(BLOCK, |ui| {
-                    self.block(ui, remote, retry, answering, spinner);
+                    self.block(ui, remote, retry, answering, spinner.clone());
                 }),
             });
             if self.status == StatusAt::Below {

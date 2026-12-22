@@ -1025,3 +1025,33 @@ fn themes_root_installs_theme_look_and_exposes_component() {
         Some(&Tag(42))
     );
 }
+
+/// The controls that hold a name, or will, are not `Copy`: a name is a
+/// [`crate::Text`]. Each line stops compiling, as ambiguous, once its type
+/// is `Copy`.
+#[test]
+fn a_control_that_may_hold_a_name_is_not_copy() {
+    use crate::list::List;
+    use crate::{BusyBar, Glyph, GlyphKey, Icon, Led, Popup, Spinner};
+    trait AmbiguousIfCopy<A> {
+        fn some_item() {}
+    }
+    impl<T: ?Sized> AmbiguousIfCopy<()> for T {}
+    impl<T: Copy> AmbiguousIfCopy<u8> for T {}
+    <GlyphKey as AmbiguousIfCopy<_>>::some_item();
+    <Icon<Glyph> as AmbiguousIfCopy<_>>::some_item();
+    <List as AmbiguousIfCopy<_>>::some_item();
+    <Popup<Model, ()> as AmbiguousIfCopy<_>>::some_item();
+    <Led as AmbiguousIfCopy<_>>::some_item();
+    <Spinner as AmbiguousIfCopy<_>>::some_item();
+    <BusyBar as AmbiguousIfCopy<_>>::some_item();
+}
+
+/// A key keeps the name it is made with.
+#[test]
+fn an_icon_key_keeps_its_name() {
+    use crate::{Glyph, GlyphKey};
+    let named = |name: &'static str| GlyphKey::new(Glyph::Close, name, ());
+    assert_eq!(named("Close"), named("Close"));
+    assert_ne!(named("Close"), named("Clear"));
+}
