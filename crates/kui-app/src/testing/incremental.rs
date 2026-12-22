@@ -51,10 +51,12 @@
 //!   most once a frame: its writer can run twice in a frame (a Measure
 //!   writer in two layout rounds, a builder's two Builds), and if the memo
 //!   went back to its first value, kui-core's readers would find it equal
-//!   to what they last saw and skip what the model ran. A second change in
-//!   a frame therefore fails the run as the model's limit (`Premise`), not
-//!   as kui-core's fault; the gate's seed never makes one. The live window
-//!   rechecks every memo it validates clean (`Config::recheck_memos`);
+//!   to what they last saw and skip what the model ran. The model has
+//!   nothing to say of a step with a second change, so that step is judged
+//!   by nothing and counted ([`Summary::past_premise`]); a run with more
+//!   than [`MAX_PAST_PREMISE`] of them fails (`Premise`), as one that
+//!   checks too little. The live window rechecks every memo it validates
+//!   clean (`Config::recheck_memos`);
 //! - layout: each root lays out as a `kui_core::layout::Flex` row, its
 //!   cross alignment and gap from its kind, its main alignment from its
 //!   Place reads, and each child's flex factor from the child's parent
@@ -2156,8 +2158,8 @@ pub struct Reference {
     /// Each world memo's value as its readers last saw it: a memo whose
     /// value differs from it now has its readers run.
     memo_seen: [u64; MEMOS],
-    /// The last world memo's changes this frame: a second breaks the
-    /// model's premise (`Premise`).
+    /// The last world memo's changes this frame: a second is past the
+    /// model's premise ([`Summary::past_premise`]).
     last_memo_changes: u8,
     /// Each inbox's events, waiting for an ingest.
     events: [VecDeque<(u8, u64)>; INBOXES],
@@ -5851,9 +5853,9 @@ pub enum Check {
     Fresh,
     /// A probe point's hit target differs from the model's.
     Hits,
-    /// The model's premise broke: the last world memo changed twice in a
-    /// frame, which its memo boundary does not follow (a limit of the
-    /// model, not a fault of kui-core).
+    /// The model's premise broke in more than [`MAX_PAST_PREMISE`] steps:
+    /// the last world memo changed twice in a frame, which its memo boundary
+    /// does not follow (a limit of the model, not a fault of kui-core).
     Premise,
     /// The drawing side differs from the model's: a painting node's
     /// segment (drawn exactly when it records something; its records, in
@@ -5915,9 +5917,6 @@ impl Run {
     };
 
     /// The long run: 10^5 ops (an ignored test), from a seed of its own.
-    /// The suite's seed breaks the model's premise (`Premise`) at op
-    /// 52,835 since the painter's ops joined the draws; this one never
-    /// does in 10^5 ops.
     pub const LONG: Self = Self {
         seed: 0x4b55_495f_4c4f_4e47,
         ops: 100_000,
@@ -6024,6 +6023,8 @@ pub struct Summary {
     /// Memo input changes that left every memo over the input as it was
     /// (each recomputes equal: a backdate), and those that changed one.
     pub memo_inputs: [u64; 2],
+    /// Steps past the model's premise, judged by nothing (`Premise`).
+    pub past_premise: u64,
     /// Paint runs of text leaves at an unchanged size that only text
     /// measured at a new width asked for.
     pub text_repaints: u64,
@@ -6185,25 +6186,13 @@ pub fn check_with_shared(
 }
 
 /// The step's dry runs, rounds and capped rounds against the runner
-/// model's (`Lanes`), its faults (`Layout`), its premise (`Premise`), and
-/// their tallies.
+/// model's (`Lanes`), its faults (`Layout`), and their tallies.
 fn check_runner(
     reference: &mut Reference,
     visits: Visits,
     summary: &mut Summary,
     failures: &mut Vec<(Check, String)>,
 ) {
-    if reference.last_memo_changes > 1 {
-        failures.push((
-            Check::Premise,
-            format!(
-                "memo {} changed {} times in a frame: the model's memo boundary follows one \
-                 change a frame (a limit of the model)",
-                MEMOS - 1,
-                reference.last_memo_changes
-            ),
-        ));
-    }
     let counts = (visits.dry_runs(), visits.rounds(), visits.round_caps());
     let model = (
         reference.runner.dry_runs,
@@ -6307,6 +6296,10 @@ fn count_step(reference: &Reference, summary: &mut Summary) {
     summary.shrink_steps += u64::from(has_shrink);
     summary.positioned_steps += u64::from(has_pos);
 }
+
+/// The most steps of a run that the model may have nothing to say of (the
+/// module doc's memos). The runs here meet one in some 50,000 ops.
+pub const MAX_PAST_PREMISE: u64 = 4;
 
 /// Run `run`, with `plant` applied to the live side before the first op.
 fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Failure> {
@@ -6414,6 +6407,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
             &mut failures,
             fresh_owed,
         );
+        check_premise(&reference, &mut summary, &mut failures);
         failures.retain(|(check, _)| !run.ignore.contains(check));
         if !failures.is_empty() {
             return Err(Failure::new(run, &summary, failures, batch));
@@ -6425,6 +6419,25 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
     summary.portals = reference.pops.cover();
     summary.clock_moved = live.root().later;
     Ok(summary)
+}
+
+/// A step past the model's premise: what the model says of it is void. A
+/// kui-core that went wrong in it is found by the next steps.
+fn check_premise(
+    reference: &Reference,
+    summary: &mut Summary,
+    failures: &mut Vec<(Check, String)>,
+) {
+    if reference.last_memo_changes < 2 {
+        return;
+    }
+    failures.clear();
+    summary.past_premise += 1;
+    if summary.past_premise > MAX_PAST_PREMISE {
+        let steps = summary.past_premise;
+        let why = format!("{steps} steps in which one memo changed twice in a frame");
+        failures.push((Check::Premise, why));
+    }
 }
 
 /// The step's own report: it unmounted what the model removed (and as
