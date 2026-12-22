@@ -527,13 +527,12 @@ impl ChartState {
         &mut self.plot_size
     }
 
-    /// The stamp of its plot as it is now, of chart `st`'s state, for a
-    /// chart that shares the app's hover cell: what a hover its pointer
-    /// made is held against, by its own readout and the others'.
+    /// Its plot's stamp as it is now ([`Hover::current`]), for a chart that
+    /// shares the app's hover cell; `st` is its own state.
     pub(crate) fn plot_stamp(&self, rd: &Rd<'_, lane::Paint>, st: StateId<Self>) -> Stamp {
         let [cats, stacks] = *rd.memo(&self.shape);
         Stamp {
-            writer: Some(st),
+            writer: st,
             size: *rd.local(&self.plot_size),
             cats,
             stacks,

@@ -368,9 +368,8 @@ impl<S: State> Body for ReadoutBody<S> {
         }
         let size = cx.size();
         let data = rd.local(rd.field(props.data));
-        // The plot the hover was made over, as it is now. On the app's cell
-        // that is any chart's, by what that chart's state keeps, and gone
-        // with it; else this chart's, as big as this node.
+        // The plot that made the hover, as it is now: on the app's cell
+        // another chart's too, through its state; else this one.
         let plot = if props.shared {
             hover
                 .writer()

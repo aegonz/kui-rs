@@ -508,17 +508,6 @@ impl<'f, L: Lane> Rd<'f, L> {
             .unwrap_or_else(|| panic!("{} read state {id:?}, which was removed", L::NAME))
     }
 
-    /// The state `id`, to read its cells through, or `None` when it was
-    /// removed: for a state this reader does not own, whose owner may have
-    /// unmounted. No edge of its own, as [`Self::state`] records none.
-    ///
-    /// A removal marks no reader of the state's cells: a reader that read
-    /// one sees `None` when it next runs for another reason.
-    #[must_use]
-    pub fn try_state<S: State>(&self, id: StateId<S>) -> Option<&'f S> {
-        self.states.get(id)
-    }
-
     /// The window's states, for a lookup that reads no cell
     /// ([`super::Kids::owned`]).
     pub(super) const fn states(&self) -> &'f States {
@@ -580,6 +569,22 @@ impl<'f, L: Lane> Rd<'f, L> {
             "a memo's compute has no node: it is shared by its readers"
         );
         self.node
+    }
+}
+
+impl<'f> Rd<'f, lane::Paint> {
+    /// The state `id`, to read its cells through, or `None` when it was
+    /// removed: for a state this reader does not own, whose owner may have
+    /// unmounted.
+    ///
+    /// A removal marks no reader of the state's cells: a reader that read
+    /// one sees `None` when it next runs for another reason. So nothing may
+    /// depend on it alone to disappear. In Paint only: a state goes between
+    /// a frame's Place and its Paint, and a memo would keep what it made of
+    /// a state that is gone.
+    #[must_use]
+    pub fn try_state<S: State>(&self, id: StateId<S>) -> Option<&'f S> {
+        self.states.get(id)
     }
 }
 

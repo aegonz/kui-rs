@@ -11,10 +11,11 @@
 //! still pointer, no move comes. So the plot keeps, beside the hit, a
 //! stamp: which chart wrote it, the plot's size and the data's category
 //! and stack counts. A readout draws only while the stamp matches that
-//! plot as it is: a resize, or data that shrinks, under a still pointer
-//! hides it until the next move. A value that changes under a still
-//! pointer keeps it, with the new value. A wheel over the plot clears the
-//! cell and passes on, so the page still scrolls.
+//! plot as it is: a resize, or another number of categories or stacks,
+//! under a still pointer hides it until the plot is as it was, or the next
+//! move. A value that changes under a still pointer keeps it, with the new
+//! value, and so does a plot that only moved. A wheel over the plot clears
+//! the cell and passes on, so the page still scrolls.
 //!
 //! **Charts that share a cell.** Another chart reading the cell shows the
 //! hovered category while its data has it, whatever its own plot's size
@@ -24,10 +25,13 @@
 //! plot's size in its own state as Place gives it, and every readout on
 //! the cell, that chart's own included, holds the stamp against that size
 //! and that chart's data in its Paint. Only events write the app's cell:
-//! a frame leaves it, and so the app's own readers of it, alone. A chart
-//! that has unmounted made no hover worth showing: its readers hide it
-//! when they next paint, and its plot, told that the pointer left, then
-//! clears the cell.
+//! a frame leaves it, and so the app's own readers of it, alone.
+//!
+//! Two cases are a frame late. When the chart that made it unmounts, a
+//! reader that does not repaint keeps its card until the plot is told that
+//! the pointer left, which clears the cell (F-1334). When it is put to
+//! sleep, on a page that is hidden, its Place does not run, and the same
+//! event after that frame clears the cell.
 //!
 //! **What the readout reads.** It draws from `Hover::shown`: the
 //! pointer's hit without the stack under it, so a move from one segment of
@@ -67,14 +71,19 @@ pub struct Hover {
     /// data no longer holds. The charts show it only while it holds; the
     /// next move writes it afresh.
     pub at: Option<Hit>,
-    stamp: Stamp,
+    /// The plot whose pointer made it; `None` for one the app set.
+    ///
+    /// To hand what one cell holds to another, make it the app's own,
+    /// [`Self::of`] its hit: copied whole, it still follows the plot that
+    /// made it.
+    made: Option<Stamp>,
 }
 
 impl Hover {
     /// Over nothing.
     pub const NONE: Self = Self {
         at: None,
-        stamp: Stamp::NONE,
+        made: None,
     };
 
     /// A hover an app sets: the readout shows `hit` while the data has its
@@ -84,14 +93,17 @@ impl Hover {
     pub const fn of(hit: Hit) -> Self {
         Self {
             at: Some(hit),
-            stamp: Stamp::NONE,
+            made: None,
         }
     }
 
     /// The pointer's hover over a plot stamped `stamp`.
     pub(crate) const fn pointer(at: Option<Hit>, stamp: Stamp) -> Self {
         match at {
-            Some(_) => Self { at, stamp },
+            Some(_) => Self {
+                at,
+                made: Some(stamp),
+            },
             None => Self::NONE,
         }
     }
@@ -102,7 +114,7 @@ impl Hover {
     #[must_use]
     pub(crate) fn shown(self) -> Self {
         match self.at {
-            Some(hit) if self.stamp.writer.is_some() => Self {
+            Some(hit) if self.made.is_some() => Self {
                 at: Some(Hit {
                     series: None,
                     ..hit
@@ -114,8 +126,8 @@ impl Hover {
     }
 
     /// The chart whose plot made it; none for an app's.
-    pub(crate) const fn writer(&self) -> Option<StateId<ChartState>> {
-        self.stamp.writer
+    pub(crate) fn writer(&self) -> Option<StateId<ChartState>> {
+        self.made.map(|stamp| stamp.writer)
     }
 
     /// What to show over data of `cats` categories by `stacks`: the hit,
@@ -125,38 +137,30 @@ impl Hover {
     pub(crate) fn current(&self, [cats, stacks]: [u32; 2], plot: Option<Stamp>) -> Option<Hit> {
         let hit = self.at?;
         let ok = hit.index < cats
-            && match self.stamp.writer {
+            && match self.made {
                 None => hit.series.is_none_or(|s| s < stacks),
-                Some(_) => plot == Some(self.stamp),
+                Some(_) => plot == self.made,
             };
         ok.then_some(hit)
     }
 }
 
-/// A hover's stamp: the chart whose plot made it, the plot's size and the
-/// data's counts then; no chart and zero for an app's.
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
+/// A pointer hover's stamp: the chart whose plot made it, the plot's size
+/// and the data's counts then.
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Stamp {
-    pub(crate) writer: Option<StateId<ChartState>>,
+    pub(crate) writer: StateId<ChartState>,
     pub(crate) size: [f32; 2],
     pub(crate) cats: u32,
     pub(crate) stacks: u32,
 }
 
 impl Stamp {
-    /// No stamp: an app's hover.
-    pub(crate) const NONE: Self = Self {
-        writer: None,
-        size: [0.0; 2],
-        cats: 0,
-        stacks: 0,
-    };
-
     /// The stamp of chart `writer`'s plot, `size` big over `data`.
     pub(crate) fn of(writer: StateId<ChartState>, size: Size, data: &Cats) -> Self {
         let [cats, stacks] = counts(data);
         Self {
-            writer: Some(writer),
+            writer,
             size: [size.width, size.height],
             cats,
             stacks,
@@ -208,7 +212,7 @@ mod tests {
 
     fn stamp(writer: StateId<ChartState>, w: f32, cats: u32, stacks: u32) -> Stamp {
         Stamp {
-            writer: Some(writer),
+            writer,
             size: [w, 100.0],
             cats,
             stacks,

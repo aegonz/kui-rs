@@ -260,8 +260,8 @@ pub struct Shape {
     /// column, where a lone chart takes its default height; the `chart/`
     /// workloads keep that tree.
     pub fill: bool,
-    /// The charts' column gives way in a row, which asks it, and so each
-    /// chart, its size in dry runs before it lays it out.
+    /// The charts are asked their size in dry runs before they are laid
+    /// out: their column gives way in a row.
     pub asked: bool,
     /// The screen's view reads the board's hover, as an app's may.
     pub reads_hover: bool,

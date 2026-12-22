@@ -767,6 +767,11 @@ fn a_shared_hover_stays_while_its_plot_is_as_it_was() {
     load.write(0, |c| c.set_one(3, 1, amount(3, 1) + 500));
     let visits = load.frame();
     assert_eq!(visits.lane(PLACE), 0, "a new amount places nothing");
+    assert_eq!(
+        visits.lane(PAINT),
+        2,
+        "it repaints its own plot and card, and not the other chart's"
+    );
     assert_eq!((load.card(0).1, load.card(1).1), (own, peer));
     shown_on_both(&load);
     raise_100_times(&mut load, 1);
@@ -809,12 +814,47 @@ fn a_shared_hover_goes_with_the_chart_that_made_it() {
     assert_eq!(cards(&load), 0, "it hides it when it next paints");
     load.phases_mut().rehover(std::time::Instant::now());
     load.frame();
-    let now = load.shared_hover();
-    assert_eq!(
-        cards(&load),
-        if now.at.is_some() { 2 } else { 0 },
-        "{now:?}"
-    );
+    assert_eq!(load.shared_hover().at, None, "the old plot was told");
+    assert_eq!(cards(&load), 0);
+}
+
+/// The second chart makes the shared hover, over the first one's category:
+/// both show it, and both hide it when the second's plot gets narrower.
+#[test]
+fn the_second_chart_makes_a_shared_hover_as_the_first_does() {
+    let mut load = shared_board(|s| s);
+    let at = load.over(3);
+    let below = load.card(1).1;
+    load.hover_on(3);
+    let made_by_first = load.shared_hover();
+    // The second chart stands under the first, as wide.
+    let down = load.off(1)[1] - load.off(0)[1];
+    load.move_to([at[0], at[1] + down]);
+    load.frame();
+    shown_on_both(&load);
+    assert_ne!(load.shared_hover(), made_by_first, "another chart's");
+    assert_eq!(load.shared_hover().at.map(|h| h.index), Some(3));
+    raise_100_times(&mut load, 1);
+    load.frame();
+    assert_ne!(load.card(1).1, below, "its plot changed size");
+    hidden_on_both(&mut load);
+}
+
+/// The data under a still pointer loses its last category: both charts hide
+/// the hover in that frame, over whatever category it was.
+#[test]
+fn a_shared_hover_hides_on_every_chart_when_a_category_goes() {
+    let mut load = shared_board(|s| s);
+    load.hover_on(3);
+    shown_on_both(&load);
+    load.write(0, |c| {
+        let kept = board_cats(11, 8);
+        let changed = *c != kept;
+        *c = kept;
+        changed
+    });
+    load.frame();
+    hidden_on_both(&mut load);
 }
 
 /// A shared hover shows on a chart of another size: the second chart's
