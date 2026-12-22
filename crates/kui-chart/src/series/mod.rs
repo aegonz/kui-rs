@@ -54,7 +54,7 @@ use tree::{NONE, TREE_MIN, Tree};
 /// The most points a series holds.
 pub const MAX_LEN: usize = 1 << 31;
 
-/// Why [`Series::push`] refused a point.
+/// Why [`Series::push`] or [`Series::set_last`] refused a point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
     /// Its x is before the last point's: a series runs forward in x.

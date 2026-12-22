@@ -544,6 +544,54 @@ fn a_zoom_inside_the_margin_smooths_as_a_fresh_window_does() {
     }
 }
 
+/// The same where points are unevenly spaced, on a zoom and on a pan that
+/// keep their buckets: the part of the series in view decides, not the
+/// points the window holds from the last view, nor a point far beyond it.
+#[test]
+fn uneven_points_smooth_by_the_view_alone() {
+    let steps = |parts: &[(f64, f64, f64)]| {
+        let mut rng = Rng(14);
+        let mut out = Vec::new();
+        for &(from, to, step) in parts {
+            let mut x = from;
+            while x <= to {
+                out.push((x, rng.unit()));
+                x += step;
+            }
+        }
+        series(out.into_iter())
+    };
+    let sparse_then_dense = steps(&[(0.0, 1_650.0, 5.0), (1_700.0, 3_000.0, 0.5)]);
+    let then_denser = steps(&[(0.0, 1_650.0, 5.0), (1_700.0, 2_300.0, 0.1)]);
+    let one_far = steps(&[(-1e6, -1e6, 1.0), (1_000.0, 20_000.0, 1.5)]);
+    let cases = [
+        (
+            &sparse_then_dense,
+            0.0..1_900.0,
+            false,
+            400.0..1_400.0,
+            true,
+        ),
+        (&then_denser, 300.0..1_300.0, true, 500.0..1_500.0, false),
+        (&one_far, 1_000.0..2_900.0, false, 1_500.0..2_600.0, false),
+    ];
+    for (n, (s, from, first, to, then)) in cases.into_iter().enumerate() {
+        let mut base = Base::new();
+        let mut view =
+            |x: std::ops::Range<f64>| base.follow([0.0, 0.0, 1_000.0, 100.0], x, 0.0..1.0);
+        let mut live = Window::for_series(s, 1_000.0).smooth(true);
+        s.window(&mut live, &view(from), DRAW_1X);
+        assert!(!live.stats().whole, "case {n}");
+        assert_eq!(live.stats().smoothed, first, "case {n}, at first");
+        let map = view(to);
+        s.window(&mut live, &map, DRAW_1X);
+        assert_eq!(live.stats().smoothed, then, "case {n}, then");
+        let mut fresh = Window::for_series(s, 1_000.0).smooth(true);
+        s.window(&mut fresh, &map, DRAW_1X);
+        assert_eq!(fresh.stats().smoothed, then, "case {n}, a fresh window");
+    }
+}
+
 /// The base stays within reach of a pan and moves past it.
 #[test]
 fn the_base_moves_only_past_its_reach() {
@@ -672,8 +720,9 @@ fn a_series_within_its_plots_density_goes_whole_and_a_resize_writes_nothing() {
 
 /// What a window costs by count. Over 2/3 of 1,000,000 even points: at most
 /// 40 reads a bucket on a 200 px plot (about 180 points a bucket, which a
-/// plain scan reads whole), and on a 2,000 px one (about 18 a bucket) no
-/// more than the points it covers. An append writes at most 5 tree nodes.
+/// plain scan reads whole). On a 2,000 px one (about 12 a bucket, too few for
+/// the tree to save a read) at most 32 buckets a px of the view and its
+/// margins, and two points a bucket. An append writes at most 5 tree nodes.
 /// 100,000 bursty points over 2,000 px send two a bucket at most, under a
 /// tenth of the series.
 #[test]
@@ -709,15 +758,13 @@ fn a_window_reads_and_sends_a_few_points_a_bucket() {
     let sent = s.window(&mut window, &wide, DRAW_1X).points.len();
     let stats = window.stats();
     assert!(!stats.whole && stats.buckets > 40_000);
-    let covered = (s.xs().iter())
-        .filter(|&&x| x >= all.start && x <= all.end)
-        .count();
-    let reads = usize::try_from(stats.reads).unwrap();
-    assert!(reads <= covered, "{reads} reads of {covered} points");
+    // The view and a quarter of it on each side: 3,000 px.
     let buckets = usize::try_from(stats.buckets).unwrap();
+    assert!(buckets <= 32 * 3_000 + 2, "{buckets} buckets");
     assert!(
-        sent <= 2 * buckets + 3,
-        "{sent} points of {buckets} buckets"
+        sent <= 64 * 3_000 + 8,
+        "{sent} points of {} in {buckets} buckets",
+        s.len()
     );
 
     assert_eq!(s.stats().tree_nodes, 66_669);

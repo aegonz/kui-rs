@@ -355,27 +355,18 @@ impl Window {
                 || extent
                     .as_ref()
                     .is_none_or(|x| cover[0] <= x.start && x.end <= cover[1]));
-        let smooth_whole = whole
-            && self.smooth
-            && extent
-                .as_ref()
-                .is_some_and(|x| sparse(series.len(), x.end - x.start, scale.px_per_unit[0]));
+        // Asked at each call of the series and this view alone, never of the
+        // points it holds: what is drawn does not depend on what was shown.
+        let smooth = self.smooth && sparse(series, cover, scale.px_per_unit[0]);
+        let smoothed = smooth.then_some(scale.rounded);
         if let Some(held) = self.held
             && held.stamp == series.stamp()
             && held.base == map.base
+            && held.smoothed == smoothed
             && match held.thinned {
-                None => whole && held.smoothed == smooth_whole.then_some(scale.rounded),
-                // A zoom inside the margin moves the density across the
-                // smoothing limit too, so that is asked again of the points
-                // it was asked of when they were written.
+                None => whole,
                 Some((k, kept)) => {
-                    let thinned = held.smoothed.map_or(&self.points, |_| &self.raw);
-                    let smooth = self.smooth && sparse_points(thinned, scale.px_per_unit[0]);
-                    !whole
-                        && k == scale.bucket
-                        && kept[0] <= start
-                        && end <= kept[1]
-                        && held.smoothed == smooth.then_some(scale.rounded)
+                    !whole && k == scale.bucket && kept[0] <= start && end <= kept[1]
                 }
             }
         {
@@ -408,11 +399,6 @@ impl Window {
             thin(series, &mut emit, cover, scale.bucket, &mut stats);
             Some((scale.bucket, cover))
         };
-        let smooth = if whole {
-            smooth_whole
-        } else {
-            self.smooth && sparse_points(&self.points, scale.px_per_unit[0])
-        };
         if smooth {
             self.smooth_written(scale.rounded.map(|k| 2.0f64.powi(k)));
         }
@@ -423,7 +409,7 @@ impl Window {
             stamp: series.stamp(),
             base: map.base,
             thinned,
-            smoothed: smooth.then_some(scale.rounded),
+            smoothed,
         });
         self.stats = stats;
         self.points()
@@ -440,21 +426,16 @@ impl Window {
     }
 }
 
-/// [`sparse`] of `points`, by their first and last x.
-fn sparse_points(points: &[[f32; 2]], px_per_x: f64) -> bool {
-    match points {
-        [first, .., last] => sparse(
-            points.len(),
-            f64::from(last[0]) - f64::from(first[0]),
-            px_per_x,
-        ),
-        _ => false,
-    }
-}
-
-/// Whether `points` points over `extent` units of x, at `px_per_x`, hold
-/// at most half a point a px (and more than two, so a curve can bend).
-fn sparse(points: usize, extent: f64, px_per_x: f64) -> bool {
+/// Whether `series` holds, at `px_per_x`, at most half a point a px over the
+/// part of `cover` it spans (and more than two there, so a curve can bend).
+/// Points beyond `cover` do not count, however far or near.
+fn sparse(series: &Series, cover: [f64; 2], px_per_x: f64) -> bool {
+    let Some(all) = series.x_range() else {
+        return false;
+    };
+    let xs = series.xs();
+    let points = xs.partition_point(|&x| x <= cover[1]) - xs.partition_point(|&x| x < cover[0]);
+    let extent = all.end.min(cover[1]) - all.start.max(cover[0]);
     points > 2 && real(points) <= SMOOTH_MAX_PER_PX * extent * px_per_x
 }
 
