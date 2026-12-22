@@ -466,10 +466,10 @@ pub mod prelude {
     // and its status line (kui-widgets; its `Loading` choice is named from
     // there, too general a name for every app's scope).
     pub use kui_widgets::{Request, RequestView, StatusAt};
-    // A form control's value: a checkbox or a switch, bound to a cell or
-    // handing each change to the app, whole or as the value alone
-    // (kui-widgets).
-    pub use kui_widgets::{Change, Checkbox, Switch, To};
+    // A form control's value: a checkbox, a switch or a list of radio
+    // buttons, bound to a cell or handing each change to the app, whole or
+    // as the value alone (kui-widgets).
+    pub use kui_widgets::{Change, Checkbox, RadioList, Switch, To};
     // How far something is, and a meter of what has a limit (kui-widgets).
     pub use kui_widgets::Progress;
     // An icon: one of a set's ([`IconId`](kui_types::icon::IconId); the

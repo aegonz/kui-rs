@@ -124,6 +124,7 @@ mod pad;
 pub mod panels;
 pub mod popup;
 mod progress;
+mod radio;
 // Neutral probe theme for `kui-widgets`'s own tests, doctests, and `ab` loads.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -215,6 +216,7 @@ pub(crate) mod kinds {
         TOAST = 49;
         SWITCH = 51;
         PROGRESS = 52;
+        RADIO_LIST = 53;
     }
 
     /// The panels catalog's kinds ([`CatalogId::PANELS`]): the action pad
@@ -307,6 +309,7 @@ pub use pad::{
 };
 pub use popup::{Dismissed, OnEnter, Popover, Popup, PopupState};
 pub use progress::{Progress, ProgressBody};
+pub use radio::{MAX_RADIO_OPTIONS, RadioList, RadioListBody, RadioOptions};
 pub use readout::{
     BlockerCell, BlockerSource, BlockerValue, FinishCell, FinishSource, MAX_READOUT_ROWS, Readout,
     ReadoutBody, ReadoutChipRow, ReadoutChipRowBody, ReadoutHeadBody, ReadoutHeadSpec, ReadoutRow,
