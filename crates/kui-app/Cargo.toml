@@ -81,6 +81,9 @@ kui-persist = { path = "../kui-persist", optional = true }
 kui-session = { path = "../kui-session", optional = true }
 
 [dev-dependencies]
+# The checked-in locale captures (`kui_locale::testing::fixture`) for the
+# start take's calendar test.
+kui-locale = { workspace = true, features = ["testing"] }
 # The tests run the harness, and the exit flush (`session`).
 kui-app = { path = ".", features = ["testing", "session"] }
 # The exit flush's tests keep values of their own in kui-persist stores.

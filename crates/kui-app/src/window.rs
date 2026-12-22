@@ -727,6 +727,26 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
     true
 }
 
+/// [`unrooted_for_window`] at the window's opening viewport and motion cap,
+/// holding the OS's locale facts the window opens with (`facts`), so setup
+/// reads them.
+fn unrooted_opening(
+    config: Config,
+    wake: &Arc<WakeSlot>,
+    cover: &Arc<Cover>,
+    viewport: Viewport,
+    appearance: SystemAppearance,
+    facts: Option<&kui_locale::LocaleFacts>,
+) -> kui_core::phase::Unrooted {
+    let mut unrooted = unrooted_for_window(config, wake, cover);
+    unrooted.set_viewport(viewport.width, viewport.height, viewport.scale);
+    unrooted.set_motion_cap(os_motion_cap(appearance));
+    if let Some(facts) = facts {
+        unrooted.set_facts(facts);
+    }
+    unrooted
+}
+
 /// Build the window's unrooted phases wired to its paint/feed wake closures.
 fn unrooted_for_window(
     config: Config,
@@ -974,6 +994,12 @@ impl<'w> AppearanceCx<'w> {
 /// not mounted, a column fitted to its text. A node that formats in a
 /// phase follows the facts with no handler. A covered window runs it too,
 /// with no frame until it shows.
+///
+/// Setup already reads the user's locale and today, so nothing runs it as
+/// the window opens; except when the OS did not answer within a second of
+/// the window's opening: setup then read the ASCII locale, and the answer
+/// runs the handlers when it comes. Text setup formatted and kept is right
+/// after that only if a handler formats it again.
 pub struct LocaleCx<'w> {
     lease: Lease<'w>,
     change: LocaleChange,
@@ -1295,13 +1321,26 @@ impl CoreWindow {
         root: impl FnOnce(&mut SetupCx<'_>) -> B,
         drawing: Option<Drawing>,
     ) -> Self {
+        Self::open(viewport, wake, config, appearance, None, root, drawing)
+    }
+
+    /// [`Self::new_with_appearance`], opening with the OS's locale facts
+    /// (`facts`): setup and the first frame both read them. `None` leaves
+    /// the ASCII locale and no date until an event brings the facts.
+    pub(crate) fn open<B: Body>(
+        viewport: Viewport,
+        wake: &Arc<WakeSlot>,
+        config: Config,
+        appearance: SystemAppearance,
+        facts: Option<&kui_locale::LocaleFacts>,
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
+        drawing: Option<Drawing>,
+    ) -> Self {
         let delta = FrameDelta::with_capacity(delta_capacity(&config));
         let cover = Arc::new(Cover::default());
         #[cfg(feature = "metrics")]
         let counts = WindowCounts::shared(wake);
-        let mut unrooted = unrooted_for_window(config, wake, &cover);
-        unrooted.set_viewport(viewport.width, viewport.height, viewport.scale);
-        unrooted.set_motion_cap(os_motion_cap(appearance));
+        let mut unrooted = unrooted_opening(config, wake, &cover, viewport, appearance, facts);
         #[cfg(feature = "metrics")]
         let (body, handlers, setup_bg, timings, probe) = {
             let mut cx = SetupCx {

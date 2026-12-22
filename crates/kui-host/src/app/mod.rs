@@ -11,7 +11,10 @@
 //! quit requests ([`quit`]) and the quit signals ([`signals`]), the app
 //! event route (links with the app's URL schemes and opened files:
 //! [`app_events`]), the app going to the background ([`background`]),
-//! the app's identity and data folder ([`identity`]),
+//! the app's identity and data folder ([`identity`]), the live locale
+//! route ([`locale_route`]: the reader thread that reads the user's locale
+//! facts, at the start and when they may have moved; on macOS, with
+//! `locale_os`'s reads, and `wall_timer`'s timer at the day's end),
 //! the event clock, the input translator
 //! ([`translate`]), the text client's snapshot slot ([`ime_slot`]) and
 //! its answers on the main thread ([`ime_overlay`]), and vsync-source
@@ -38,6 +41,9 @@ mod job_queue;
 #[cfg(feature = "metrics")]
 mod job_times;
 #[cfg(target_os = "macos")]
+pub mod locale_os;
+pub mod locale_route;
+#[cfg(target_os = "macos")]
 pub mod locale_source;
 #[cfg(any(test, feature = "testing"))]
 mod memory_keychain;
@@ -59,4 +65,6 @@ pub mod ui_thread;
 #[doc(hidden)]
 pub mod vsync_select;
 pub mod wake;
+#[cfg(target_os = "macos")]
+mod wall_timer;
 pub mod window_loop;

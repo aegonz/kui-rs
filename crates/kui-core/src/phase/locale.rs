@@ -45,7 +45,7 @@ use std::sync::Arc;
 use kui_locale::{CivilDate, Locale, LocaleChange, LocaleFacts};
 
 use super::lane::Lane;
-use super::{Lease, Marks, Phases, Rd};
+use super::{Lease, Marks, Phases, Rd, Unrooted};
 use crate::cells::Local;
 
 /// Today until the host first reads it: 1970-01-01 ([`CivilDate::EPOCH`]),
@@ -127,6 +127,11 @@ impl Facts {
     }
 }
 
+/// `today`, unless the host has not read it yet.
+fn known(today: CivilDate) -> Option<CivilDate> {
+    (today != CivilDate::EPOCH).then_some(today)
+}
+
 impl<'f, L: Lane> Rd<'f, L> {
     /// The window's locale: the OS's, or the one an app pinned
     /// ([`Lease::pin_locale`]). A change to it re-runs this reader in `L`.
@@ -135,12 +140,20 @@ impl<'f, L: Lane> Rd<'f, L> {
         self.local(&self.states().facts().locale).as_ref()
     }
 
-    /// Today in the system time zone. It changes at midnight, and when the
-    /// zone or the clock moves; a change re-runs this reader in `L`. Until
-    /// the host's first facts it is 1970-01-01 ([`CivilDate::EPOCH`]).
+    /// Today in the system time zone. It changes when the host reports
+    /// another day: at midnight, or as the clock or the zone moves; a change
+    /// re-runs this reader in `L`. Until the host's first facts it is
+    /// 1970-01-01 ([`CivilDate::EPOCH`]): [`Self::known_today`] tells.
     #[must_use]
     pub fn today(&self) -> CivilDate {
         *self.local(&self.states().facts().today)
+    }
+
+    /// [`Self::today`], or `None` until the host's first facts: for what
+    /// must not work with a wrong day (a limit at today, a year left out).
+    #[must_use]
+    pub fn known_today(&self) -> Option<CivilDate> {
+        known(self.today())
     }
 
     /// The time zone's change count. A node that turns stored instants
@@ -233,6 +246,17 @@ impl Phases {
     }
 }
 
+impl Unrooted {
+    /// Give the window the host's `facts` before setup runs, as the
+    /// window opens: setup then formats with the OS's locale and today.
+    /// No node exists yet, so nothing is propagated; the first frame
+    /// writes everything. A later value applies only when newer
+    /// ([`LocaleFacts::seq`]).
+    pub fn set_facts(&mut self, facts: &LocaleFacts) {
+        let _ = self.0.apply_facts(facts);
+    }
+}
+
 impl Lease<'_> {
     /// The window's locale, as its nodes read it: the OS's, or the one
     /// pinned ([`Self::pin_locale`]).
@@ -246,6 +270,21 @@ impl Lease<'_> {
     #[must_use]
     pub fn today(&self) -> CivilDate {
         *self.phases.states.facts().today.value()
+    }
+
+    /// [`Self::today`], or `None` until the host's first facts
+    /// ([`Rd::known_today`]).
+    #[must_use]
+    pub fn known_today(&self) -> Option<CivilDate> {
+        known(self.today())
+    }
+
+    /// How many times the system time zone changed, as the window's nodes
+    /// read it ([`LocaleFacts::zone`]): a reader of local times that holds
+    /// another count shows them again.
+    #[must_use]
+    pub fn zone(&self) -> u32 {
+        *self.phases.states.facts().zone.value()
     }
 
     /// Show `pinned` in place of the OS's locale (an app's "format as"

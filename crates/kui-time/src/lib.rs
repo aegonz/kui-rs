@@ -12,9 +12,12 @@
 //!   style draws it from its figure table.
 //! - [`prewarm`] loads the zone data and resolves [`Zone::Local`] off the UI
 //!   thread at start. The process then keeps that zone: it changes only
-//!   when [`refresh_local`] runs. KUI's windows do not call it yet, so until
-//!   they do, a change of the system's zone shows after a restart or the
-//!   app's own call.
+//!   when [`refresh_local`] runs. On macOS, a KUI app run with the `clock`
+//!   feature calls it when its locale reader finds the system zone moved
+//!   (another zone, or new rules under the same name), on that reader's
+//!   thread, before its windows hear of the change. The reader looks as
+//!   the app starts, at midnight, when the clock is set and when a window
+//!   shows again, not at the moment the zone moves.
 //!
 //! **Floors.** An instant is floored (Euclidean, towards the past) to the
 //! second before its offset is looked up, and to the finest unit shown
@@ -111,10 +114,11 @@ pub fn prewarm() {
 /// made again.
 ///
 /// Nothing else reads the system's zone again: until this runs, every new
-/// cache gets the zone resolved first. KUI's windows do not call it yet;
-/// one that hears the zone change is to call it, then bump its own zone
-/// epoch, off Paint. Until then a zone change shows after a restart, or
-/// after the app's own call.
+/// cache gets the zone resolved first. On macOS, a KUI app's run calls it
+/// when its locale reader finds the system zone moved (another zone, or
+/// new rules under the same name), on that reader's thread, before its
+/// windows bump their zone epoch (off Paint); a process outside such a run
+/// calls it itself.
 ///
 /// It reads files and the environment; calling it twice stores the same
 /// zone twice. It holds the slot's lock from the reset to the store, so of

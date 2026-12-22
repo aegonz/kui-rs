@@ -138,6 +138,9 @@ use kui_host::app::host_calls::{
 use kui_host::app::host_seam::MainWindow;
 use kui_host::app::host_seam::ProcessExecutor;
 use kui_host::app::ime_slot::{ImeWake, ime_slot};
+#[cfg(target_os = "macos")]
+use kui_host::app::locale_os::{ClockSetObserver, OsReads};
+use kui_host::app::locale_route::{LocaleKinds, LocaleRoute, StartTake};
 use kui_host::app::menu::{CommandWords, MenuBar};
 use kui_host::app::menu_titles::MenuTitles;
 use kui_host::app::quit::{QuitKind, QuitRequests};
@@ -161,6 +164,7 @@ use kui_host::window::{
     InputPreferences, ScrollTrackJumpsObserver, SystemAppearance, SystemColorScheme,
     SystemPreferencesObserver, WindowPresentation, system_low_power, system_reduce_motion,
 };
+use kui_locale::LocaleFacts;
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
 };
@@ -513,6 +517,56 @@ where
     run_scoped(options, |_| (), move |setup, _| root(setup), |_, _| {})
 }
 
+/// The GPU every window draws with: a Metal instance (the platform's
+/// primary backends elsewhere), the high-performance adapter and the device
+/// the windows share, its upload route logged.
+///
+/// # Errors
+///
+/// [`RunError::NoAdapter`] when no adapter or device is found.
+fn open_gpu() -> Result<(wgpu::Instance, wgpu::Adapter, Arc<DeviceShared>), RunError> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::PRIMARY
+        },
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .map_err(|error| RunError::NoAdapter(NoAdapter::NotFound(error.to_string())))?;
+    let shared = DeviceShared::from_adapter(&adapter, &DeviceOptions::default())
+        .map_err(RunError::NoAdapter)?;
+    // The upload route keys on the backend (Metal), while the recorded rule
+    // is to route by memory model, changed once a discrete GPU can be
+    // measured. The device type gives the memory model (on Metal,
+    // integrated means unified memory), so a discrete GPU on the mapped
+    // route shows here.
+    let info = shared.adapter_info();
+    tracing::info!(
+        adapter = %info.name,
+        backend = ?info.backend,
+        device_type = ?info.device_type,
+        route = shared.route().name(),
+        "GPU device ready"
+    );
+    // Release builds compile `info!` out, so the one case the rule above
+    // waits on, a GPU that is not integrated on the mapped route, also
+    // warns.
+    if shared.route() == UploadRoute::Mapped && info.device_type != wgpu::DeviceType::IntegratedGpu
+    {
+        tracing::warn!(
+            adapter = %info.name,
+            device_type = ?info.device_type,
+            "the mapped upload route on a GPU that is not integrated: the route is measured on unified memory only"
+        );
+    }
+    Ok((instance, adapter, shared))
+}
+
 /// [`run`], with an app scope and an exit hook (host-seam note §3.3).
 ///
 /// - **`scope`** runs once on the main thread, after the event loop and
@@ -582,6 +636,10 @@ where
     B: Body,
 {
     let attributes = window_attributes(&options)?;
+    // The OS's locale facts, first: the start read runs on the reader's
+    // thread while the GPU comes up. A window that opens before it ends
+    // waits for it, before the app's setup (`LiveLocale::opening`).
+    let locale = LiveLocale::start();
     // The clock's zone data, off the main thread while the GPU comes up:
     // Jiff's bundled tzdb and the system zone, so a clock's first frame
     // parses nothing. A process that cannot start a thread goes on; its
@@ -590,45 +648,7 @@ where
     let _ = std::thread::Builder::new()
         .name("kui-time-prewarm".to_owned())
         .spawn(kui_time::prewarm);
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: if cfg!(target_os = "macos") {
-            wgpu::Backends::METAL
-        } else {
-            wgpu::Backends::PRIMARY
-        },
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))
-    .map_err(|error| RunError::NoAdapter(NoAdapter::NotFound(error.to_string())))?;
-    let shared = DeviceShared::from_adapter(&adapter, &DeviceOptions::default())
-        .map_err(RunError::NoAdapter)?;
-    // The upload route keys on the backend (Metal), while the recorded rule
-    // is to route by memory model, changed once a discrete GPU can be
-    // measured. The device type gives the memory model (on Metal,
-    // integrated means unified memory), so a discrete GPU on the mapped
-    // route shows here.
-    let info = shared.adapter_info();
-    tracing::info!(
-        adapter = %info.name,
-        backend = ?info.backend,
-        device_type = ?info.device_type,
-        route = shared.route().name(),
-        "GPU device ready"
-    );
-    // Release builds compile `info!` out, so the one case the rule above
-    // waits on, a GPU that is not integrated on the mapped route, also
-    // warns.
-    if shared.route() == UploadRoute::Mapped && info.device_type != wgpu::DeviceType::IntegratedGpu
-    {
-        tracing::warn!(
-            adapter = %info.name,
-            device_type = ?info.device_type,
-            "the mapped upload route on a GPU that is not integrated: the route is measured on unified memory only"
-        );
-    }
+    let (instance, adapter, shared) = open_gpu()?;
     #[cfg_attr(
         not(target_os = "macos"),
         expect(unused_mut, reason = "set only on macOS")
@@ -646,6 +666,15 @@ where
     let host = ProcessExecutor::system();
     #[cfg(not(target_os = "macos"))]
     let host = ProcessExecutor::unsupported();
+    // The locale route tells the loop of each value it hands on; one
+    // found before this is told now.
+    if let Some(live) = &locale {
+        let proxy = event_loop.create_proxy();
+        live.route.set_post(move || {
+            // An event loop that has exited ignores it.
+            let _ = proxy.send_event(Notice::LocaleRead);
+        });
+    }
     let proxy = event_loop.create_proxy();
     let signals = SignalQuit::install(move || {
         // An event loop that has exited ignores it.
@@ -688,6 +717,7 @@ where
         ending: Ending::default(),
         exit_by: None,
         signals,
+        locale,
         open: None,
         session,
         background: crate::persist::watch_background(),
@@ -744,6 +774,9 @@ enum Notice {
     /// first-present hook): the session's restore is on screen. Sent only
     /// when the run has a session.
     FirstFrame,
+    /// The locale route handed on new facts: the window is given the
+    /// newest ([`Open::follow_locale`]).
+    LocaleRead,
 }
 
 /// Wakes the main thread to make a window's host calls: through its text
@@ -797,16 +830,24 @@ impl HostCallSink for CallsSink {
 }
 
 /// Makes the window's core, on the main thread, from its viewport, its
-/// loop's wake slot, its settings, its opening appearance, its drawing and
+/// loop's wake slot, its settings, its opening appearance, its drawing,
 /// the remembered values its session restored (given to the window before
-/// the app's setup reads them).
+/// the app's setup reads them) and the OS's locale facts it opens with.
 type MakeCore = Box<
-    dyn FnOnce(Viewport, &Arc<WakeSlot>, Config, SystemAppearance, Drawing, Restored) -> CoreWindow,
+    dyn FnOnce(
+        Viewport,
+        &Arc<WakeSlot>,
+        Config,
+        SystemAppearance,
+        Drawing,
+        Restored,
+        Option<LocaleFacts>,
+    ) -> CoreWindow,
 >;
 
 /// The first window's maker: `root` runs as its setup with the app's
 /// `scope`, after the remembered values its session restored are in the
-/// window's table, so setup reads them.
+/// window's table, so setup reads them, and with the OS's locale facts.
 fn make_core<S, B>(
     root: impl FnOnce(&mut SetupCx<'_>, &Arc<S>) -> B + 'static,
     scope: Arc<S>,
@@ -816,12 +857,26 @@ where
     B: Body,
 {
     Box::new(
-        move |viewport, wake: &Arc<WakeSlot>, config, appearance, drawing, restored: Restored| {
+        move |viewport,
+              wake: &Arc<WakeSlot>,
+              config,
+              appearance,
+              drawing,
+              restored: Restored,
+              facts: Option<LocaleFacts>| {
             let root = move |setup: &mut SetupCx<'_>| {
                 restored.restore(setup);
                 root(setup, &scope)
             };
-            CoreWindow::new_with_appearance(viewport, wake, config, appearance, root, Some(drawing))
+            CoreWindow::open(
+                viewport,
+                wake,
+                config,
+                appearance,
+                facts.as_ref(),
+                root,
+                Some(drawing),
+            )
         },
     )
 }
@@ -867,6 +922,11 @@ struct App {
     /// The quit signals' watch: armed as the exit begins, so one Ctrl-C
     /// ends an exit that hangs; dropped once the loop has run.
     signals: Option<SignalQuit>,
+    /// The OS's locale facts, read on their own thread (`None` off macOS, or
+    /// when the thread did not start): the region's formats once, as the run
+    /// starts; today and the time zone also at each midnight, when the clock
+    /// is set and when the window shows again.
+    locale: Option<LiveLocale>,
     open: Option<Open>,
     /// The window's session (design 1.12 §3.7): read before the app's
     /// scope, applied as the window opens, finished at its first frame;
@@ -1170,6 +1230,10 @@ struct Open {
     reduce_motion: bool,
     /// The OS Low Power Mode flag the loop was last given (`F-219`).
     low_power: bool,
+    /// The number of the newest locale facts the loop took
+    /// ([`kui_locale::LocaleFacts::seq`]): the window opened with them, or
+    /// the channel took them ([`Self::follow_locale`]).
+    locale_sent: u64,
     /// The OS notifications for Reduce Motion and Low Power Mode, observed
     /// while the window is open (`None` off macOS).
     _preferences: Option<SystemPreferencesObserver>,
@@ -1273,6 +1337,93 @@ impl TextNumbers {
 /// How soon the main thread tries the channel again while its outbox
 /// holds events.
 const OUTBOX_RETRY: Duration = Duration::from_millis(2);
+
+/// The longest opening a window waits for the start read of the user's
+/// locale.
+///
+/// The read takes about 15 ms and starts before the GPU, so a window
+/// usually waits for nothing. One that opens first waits for the read
+/// itself: a window that opens late shows the right formats, one that does
+/// not wait shows the wrong ones and then changes them. The cap is only for
+/// a read that hangs.
+const LOCALE_START_CAP: Duration = Duration::from_secs(1);
+
+/// The run's live locale (macOS).
+///
+/// The reader thread, what a window opens with, and the OS's notice that
+/// the clock was set. Dropped as the run ends: the route then hands nothing
+/// more on.
+struct LiveLocale {
+    route: LocaleRoute,
+    #[cfg(target_os = "macos")]
+    _clock_set: ClockSetObserver,
+}
+
+impl LiveLocale {
+    /// The reader thread, then the start read on it. `None` off macOS, or
+    /// when no thread starts.
+    fn start() -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let route = LocaleRoute::spawn(OsReads::new(zone_moved))?;
+            let kicks = route.clone();
+            let clock_set = ClockSetObserver::new(move || kicks.kick(LocaleKinds::DAY));
+            route.kick(LocaleKinds::ALL);
+            Some(Self {
+                route,
+                _clock_set: clock_set,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    /// The facts a window opens with, waited for at most
+    /// [`LOCALE_START_CAP`], once, on the main thread before the app's
+    /// setup, so what setup formats is right too. Past the cap the window
+    /// opens on what was read so far, logged; the read is then handed over
+    /// as an event when it ends ([`Notice::LocaleRead`]), and the app's
+    /// locale handlers run.
+    fn opening(&self) -> Option<LocaleFacts> {
+        let take = self.route.wait_start(LOCALE_START_CAP);
+        note_start_take(&take);
+        take.facts
+    }
+
+    /// The window shows again: it may have been covered through a midnight
+    /// or a move to another time zone, with the machine asleep. Read again
+    /// off this thread; an equal read sends nothing.
+    fn shown_again(&self) {
+        self.route.kick(LocaleKinds::ZONE.union(LocaleKinds::DAY));
+    }
+}
+
+/// Log what opening the window waited for the locale.
+fn note_start_take(take: &StartTake) {
+    if take.ended {
+        tracing::debug!(waited = ?take.waited, "the user's locale was read");
+    } else {
+        tracing::warn!(
+            waited = ?take.waited,
+            "the OS did not give the user's locale: the window opens with ASCII formats, until it does"
+        );
+    }
+}
+
+impl Drop for LiveLocale {
+    fn drop(&mut self) {
+        self.route.close();
+    }
+}
+
+/// The system time zone moved: the clock's zone is read again on the
+/// locale reader's thread, before the window hears of it, so a clock
+/// painted for the new zone already reads it.
+#[cfg(target_os = "macos")]
+fn zone_moved() {
+    #[cfg(feature = "clock")]
+    kui_time::refresh_local();
+}
 
 /// How many events the outbox holds before it drops pointer moves (a UI
 /// thread that stopped draining); every other event is still kept.
@@ -1824,6 +1975,9 @@ impl App {
             .as_deref()
             .map(RunSession::restored_values)
             .unwrap_or_default();
+        // The user's locale facts, before the app's setup reads them.
+        let facts = self.locale.as_ref().and_then(LiveLocale::opening);
+        let locale_sent = facts.as_ref().map_or(0, |facts| facts.seq);
         let mut core = make(
             first,
             &wake,
@@ -1831,6 +1985,7 @@ impl App {
             appearance,
             drawing,
             restored,
+            facts,
         )
         .with_occluded(occluded)
         .with_max_drawable_px(max_drawable_px)
@@ -1981,6 +2136,7 @@ impl App {
             display: display_target,
             presentation: WindowPresentation::Windowed,
             reduce_motion: appearance.reduce_motion,
+            locale_sent,
             low_power: appearance.low_power,
             _preferences: preferences,
             input_preferences: InputPreferences::default(),
@@ -2414,6 +2570,18 @@ impl Open {
         }
     }
 
+    /// Give the loop `LocaleChanged` with `newest`, the locale route's
+    /// newest facts, on a `Notice::LocaleRead`, unless the loop already has
+    /// them or newer: the number kept moves only when the channel took the
+    /// event, so a refusal is sent again on the next notice. Only a closed
+    /// channel refuses it; a full one keeps it in order.
+    fn follow_locale(&mut self, newest: LocaleFacts) {
+        let mut sent = self.locale_sent;
+        if sync_locale(&mut sent, newest, |event| self.send(event)) {
+            self.locale_sent = sent;
+        }
+    }
+
     /// Give the loop `InputPreferencesChanged` when `now`, the OS input
     /// settings, differ from the last it took (F-928): all of them read as
     /// the window opens, the track-click choice as its observer reports a
@@ -2451,6 +2619,25 @@ impl Open {
         }
         self.outbox.send(event)
     }
+}
+
+/// Send `LocaleChanged(newest)` through `send` when `newest` is past the
+/// last facts taken (`last_sent`, by number), and keep its number only when
+/// `send` took it. Whether it sent one that was taken.
+fn sync_locale(
+    last_sent: &mut u64,
+    newest: LocaleFacts,
+    send: impl FnOnce(HostEvent) -> bool,
+) -> bool {
+    if newest.seq <= *last_sent {
+        return false;
+    }
+    let seq = newest.seq;
+    let taken = send(HostEvent::LocaleChanged(newest));
+    if taken {
+        *last_sent = seq;
+    }
+    taken
 }
 
 /// Send `SystemPreferencesChanged` through `send` when either flag differs
@@ -2658,6 +2845,11 @@ impl ApplicationHandler<Notice> for App {
             crate::persist::save_soon();
         }
         open.forward(&event, step);
+        if matches!(event, WindowEvent::Occluded(false))
+            && let Some(live) = &self.locale
+        {
+            live.shown_again();
+        }
         // The session reads the frame once, at the turn's end.
         if matches!(
             event,
@@ -2730,6 +2922,15 @@ impl ApplicationHandler<Notice> for App {
                 if let Some(open) = self.open.as_mut().filter(|open| open.closing.is_none()) {
                     let active = open.app_active_seen.load(Ordering::Relaxed);
                     open.follow_app_active(active);
+                }
+            }
+            // Ignored once the close has begun, as the window is going.
+            Notice::LocaleRead => {
+                if let (Some(live), Some(open)) = (&self.locale, &mut self.open)
+                    && open.closing.is_none()
+                    && let Some(newest) = live.route.newest()
+                {
+                    open.follow_locale(newest);
                 }
             }
             // Ignored once the close has begun, as the window is going.
@@ -4336,6 +4537,75 @@ mod tests {
             changes,
             [true, true, false],
             "the refused one, then each change"
+        );
+    }
+
+    /// What a run reads as it starts is the OS's own: today, and the
+    /// locale with the user's overrides. It needs no window.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_run_starts_with_the_users_locale_and_today() {
+        let live = LiveLocale::start().expect("the reader thread");
+        let read = kui_frame::counted::until(Duration::from_mins(1), || live.route.start_now().1);
+        assert!(read, "the run did not start the read");
+        let facts = live.opening().expect("the start read");
+        assert_ne!(facts.today, kui_locale::CivilDate::EPOCH);
+        let os = kui_host::app::locale_source::read_locale(None).locale;
+        assert!(facts.locale.same_facts(&os), "{:?}", facts.locale.id());
+    }
+
+    fn locale_facts(seq: u64) -> LocaleFacts {
+        LocaleFacts::new(
+            kui_locale::Locale::ascii(),
+            kui_locale::CivilDate::EPOCH,
+            0,
+            seq,
+        )
+    }
+
+    /// The locale route's newest facts go to the loop only when past the
+    /// last it took, and a refused send is sent again at the next notice.
+    #[test]
+    fn locale_facts_are_sent_once_each_and_again_after_a_refusal() {
+        let mut last = 0;
+        let mut sent = Vec::new();
+        let mut sync = |last: &mut u64, seq, taken| {
+            sync_locale(last, locale_facts(seq), |event| {
+                sent.push(event);
+                taken
+            })
+        };
+        assert!(!sync(&mut last, 1, false));
+        assert_eq!(last, 0, "a refusal keeps the last taken");
+        assert!(sync(&mut last, 1, true));
+        assert_eq!(last, 1);
+        assert!(!sync(&mut last, 1, true), "facts taken are not sent again");
+        assert!(sync(&mut last, 3, true));
+        assert!(!sync(&mut last, 2, true), "older facts are not sent");
+        let seqs: Vec<u64> = sent
+            .iter()
+            .map(|event| match event {
+                HostEvent::LocaleChanged(facts) => facts.seq,
+                other => panic!("not locale facts: {other:?}"),
+            })
+            .collect();
+        assert_eq!(seqs, [1, 1, 3], "the refused one, then each newer one");
+    }
+
+    /// A full channel keeps the locale facts, in order behind what waits.
+    #[test]
+    fn a_full_outbox_keeps_locale_facts_in_order() {
+        let (events, _rx, _) = full_channel();
+        let outbox = Outbox::new(events);
+        assert!(outbox.send(text(1)));
+        assert!(outbox.send(HostEvent::LocaleChanged(locale_facts(1))));
+        assert!(outbox.send(text(2)));
+        let waiting = outbox.waiting.borrow();
+        assert_eq!(waiting.len(), 3);
+        assert!(
+            matches!(&waiting[1], HostEvent::LocaleChanged(facts) if facts.seq == 1),
+            "{:?}",
+            waiting[1]
         );
     }
 

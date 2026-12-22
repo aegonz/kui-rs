@@ -24,6 +24,7 @@ use kui_host::app::app_events::AppEvent;
 use kui_host::app::headless::HeadlessLoop;
 use kui_host::app::host_calls::{HostCallCell, HostCalls, JobRoute};
 use kui_host::app::host_seam::FakeHost;
+use kui_host::app::locale_route::LocaleRoute;
 use kui_host::app::menu::CommandWords;
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{Iteration, Present, UiCore, WindowLoop, WindowLoopParts};
@@ -603,6 +604,7 @@ impl Harness {
             attach,
             Vec::new(),
             Hands::Harness,
+            None,
         )
     }
 
@@ -653,6 +655,33 @@ impl Harness {
             |core| core,
             events.into_iter().collect(),
             Hands::Harness,
+            None,
+        )
+    }
+
+    /// [`Self::with_root`], opening with the OS's locale facts as the runner
+    /// takes them from `route` (a test's own reader): once, before setup,
+    /// waiting at most `bound` for a start read not yet ended
+    /// ([`LocaleRoute::wait_start`]).
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    pub fn with_locale_route<B: Body>(
+        env: Env,
+        route: &LocaleRoute,
+        bound: Duration,
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
+    ) -> Self {
+        Self::make_attached(
+            env,
+            Config::default(),
+            root,
+            None,
+            |core| core,
+            Vec::new(),
+            Hands::Harness,
+            route.wait_start(bound).facts,
         )
     }
 
@@ -794,6 +823,7 @@ impl Harness {
             |core| core,
             Vec::new(),
             share.map_or(Hands::Harness, Hands::Disk),
+            None,
         );
         harness.disk = disk;
         harness
@@ -861,6 +891,7 @@ impl Harness {
             |core| core,
             Vec::new(),
             Hands::Harness,
+            None,
         )
     }
 
@@ -882,6 +913,7 @@ impl Harness {
             |core| core,
             Vec::new(),
             Hands::Nowhere,
+            None,
         )
     }
 
@@ -893,9 +925,14 @@ impl Harness {
         Arc::clone(&self.remembered)
     }
 
-    /// The window, its `launch` events sent after its setup and before its
-    /// first frame ([`Self::with_launch_events`]), handing its remembered
-    /// values over where `hands` says.
+    /// The window, opened with the OS's locale `facts` if any
+    /// ([`Self::with_locale_route`]), its `launch` events sent after its
+    /// setup and before its first frame ([`Self::with_launch_events`]),
+    /// handing its remembered values over where `hands` says.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the one private maker: each argument is what a constructor above sets"
+    )]
     fn make_attached<B: Body>(
         env: Env,
         config: Config,
@@ -904,6 +941,7 @@ impl Harness {
         attach: impl FnOnce(CoreWindow) -> CoreWindow,
         launch: Vec<AppEvent>,
         hands: Hands,
+        facts: Option<LocaleFacts>,
     ) -> Self {
         let drawing = env.pixels.then(|| {
             let mut renderer = crate::renderer_config(&config, super::window_config());
@@ -943,11 +981,12 @@ impl Harness {
                 // records, counted (`GlyphStats`).
                 drawing.renderer.set_count_glyphs(true);
             }
-            let mut core = CoreWindow::new_with_appearance(
+            let mut core = CoreWindow::open(
                 env.viewport,
                 wake,
                 config,
                 env.appearance,
+                facts.as_ref(),
                 root,
                 drawing,
             )
