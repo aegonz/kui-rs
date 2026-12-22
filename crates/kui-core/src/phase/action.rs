@@ -25,8 +25,8 @@ use crate::band::Band;
 /// when fired (the event's data: a pointer position, a key; `()` for none).
 pub type Reducer<S, M, A> = fn(&mut ActionCx<'_>, StateId<S>, M, A);
 
-/// How an action writes: the full form, which reaches every state and the
-/// palette through [`ActionCx`], or one of the two state-only forms.
+/// How an action writes: the full form, which reaches the window through
+/// [`ActionCx`], or one of the two state-only forms.
 enum Reduce<S, M, A> {
     /// [`Action::new`]'s reducer.
     Full(Reducer<S, M, A>),
@@ -76,7 +76,8 @@ impl<S, M, A> fmt::Debug for Reduce<S, M, A> {
 /// - [`Action::with`]: `fn(&mut S, &mut Marks, M)`, the state and the
 ///   message;
 /// - [`Action::new`]: a [`Reducer`], with [`ActionCx`] (any state, the
-///   palette), the handle, the message and the event's argument.
+///   palette, the window's lease: a copy, the focus), the handle, the
+///   message and the event's argument.
 ///
 /// ```
 /// use kui_core::cells::Local;
@@ -130,8 +131,8 @@ impl<S, M, A> Action<S, M, A> {
 impl<S: Send + 'static, A> Action<S, (), A> {
     /// `write`, run on `state` when fired. The event's argument is ignored,
     /// so one write `fn` fits any event, whatever its argument.
-    /// A write that needs another state or the palette takes the full form
-    /// ([`Action::new`]).
+    /// A write that needs another state, the palette or the window (a copy,
+    /// the focus) takes the full form ([`Action::new`]).
     ///
     /// ```
     /// use kui_core::cells::Local;
@@ -227,19 +228,34 @@ impl<S, M: fmt::Debug, A> fmt::Debug for Action<S, M, A> {
 
 /// What a reducer acts through.
 ///
-/// The window's states, its palette and its motion are here, and all a
-/// handler may ask besides (copy, move the focus, ask the host) is behind
-/// [`Self::lease`]. Opaque, so it can gain short forms without changing any
-/// reducer.
+/// The window's states, its palette and its motion are here, and what a
+/// lease reaches besides (a copy, the focus, a request of the host) is
+/// behind [`Self::lease`]. Opaque, so it can gain short forms without
+/// changing any reducer.
 pub struct ActionCx<'a> {
     lease: Lease<'a>,
 }
 
 impl<'a> ActionCx<'a> {
-    /// The window, to edit as a lease, as a handler's
-    /// [`EventCx::lease`](super::EventCx::lease) is: read a state, copy,
-    /// move the focus, ask the host. A widget may still be in its handler
-    /// as its action runs, so the lease finds no body at that widget's node.
+    /// The window's lease, as a handler has it
+    /// ([`EventCx::lease`](super::EventCx::lease)).
+    ///
+    /// It is for what has no method here: read a state or today's date
+    /// ([`Lease::state`], [`Lease::today`]), copy
+    /// ([`Lease::write_clipboard`]), move the focus ([`Lease::focus`]), ask
+    /// the host ([`Lease::host_send`]). The nodes are the view's: a reducer
+    /// leaves them, and the states a view reads, to the next Build.
+    ///
+    /// The focus goes to a node by its id, which the view passes as the
+    /// action's message, once the input that fired the action is delivered.
+    /// It stays where it is when a focus event fired the action (a field's
+    /// `on_blur`) and when the node is under a sheet that is still open: a
+    /// sheet closed by its state is open until the next Build. A field that
+    /// Enter leaves (an entry field) clears the focus after its action, so
+    /// one asked for there is lost.
+    ///
+    /// A widget may be in its own handler as its action runs: the lease then
+    /// finds no body at that widget's node.
     ///
     /// ```
     /// use kui_core::cells::Local;
@@ -337,11 +353,14 @@ impl Lease<'_> {
     /// short forms ignore `arg`). Its writes are a lease's: they show in
     /// the next frame. A short form's write to a removed state does not
     /// happen.
+    ///
+    /// A reducer has the whole lease ([`ActionCx::lease`]): after this call
+    /// the firing node, a state or a pop-up may be gone, and a focus asked
+    /// for now replaces the one the reducer asked for. So a handler fires
+    /// last.
     pub fn fire<S: Send + 'static, M: Copy, A>(&mut self, action: &Action<S, M, A>, arg: A) {
         let mut cx = ActionCx {
-            lease: Lease {
-                phases: &mut *self.phases,
-            },
+            lease: self.phases.lease(),
         };
         let Action {
             reduce,
@@ -457,13 +476,17 @@ mod tests {
         }
     }
 
-    /// Copies the count, moves the focus to `to`, beeps, and fires an
-    /// action of its own: what only a lease does.
+    /// Calms the motion, then copies the count, moves the focus to `to`,
+    /// beeps, and fires an action of its own: what only a lease does.
     fn copy_and_go(cx: &mut ActionCx<'_>, st: StateId<Count>, to: NodeId, (): ()) {
+        assert_eq!(cx.motion_mode(), MotionMode::Full, "the control");
+        cx.set_motion_mode(MotionMode::Calm);
+        assert_eq!(cx.motion_mode(), MotionMode::Calm, "read back");
         let lease = cx.lease();
         let n = count(lease, st);
         lease.write_clipboard(&n.to_string());
         lease.focus(Some(to));
+        assert_eq!(lease.phases.focused(), None, "not before the key is over");
         lease.beep();
         lease.fire(&Action::on(st, bump), ());
     }
@@ -480,8 +503,9 @@ mod tests {
 
     /// A reducer reaches the window through its lease as a handler does:
     /// fired from a key's handler, it reads a cell, copies it, moves the
-    /// focus, which lands once the key is delivered, beeps, and fires
-    /// another action.
+    /// focus, which lands once the key is delivered and not before, beeps,
+    /// and fires another action. The motion mode it set through its own
+    /// method stands.
     #[test]
     fn a_reducer_reaches_the_window_through_its_lease() {
         let mut phases = Phases::new(Config::default(), || {}, ());
@@ -518,6 +542,7 @@ mod tests {
         let (_, copied) = phases.take_clipboard().expect("a copy");
         assert_eq!(&*copied, "7", "the count as it was read");
         assert!(phases.take_beep());
+        assert_eq!(phases.motion_mode(), MotionMode::Calm);
         assert_eq!(count(&phases.lease(), st), 8, "the action it fired");
     }
 
