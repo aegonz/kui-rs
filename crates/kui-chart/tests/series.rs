@@ -549,21 +549,18 @@ fn a_zoom_inside_the_margin_smooths_as_a_fresh_window_does() {
 /// points the window holds from the last view, nor a point far beyond it.
 #[test]
 fn uneven_points_smooth_by_the_view_alone() {
-    let steps = |parts: &[(f64, f64, f64)]| {
+    // From an x, so many points so far apart.
+    let steps = |parts: &[(f64, f64, u32)]| {
         let mut rng = Rng(14);
         let mut out = Vec::new();
-        for &(from, to, step) in parts {
-            let mut x = from;
-            while x <= to {
-                out.push((x, rng.unit()));
-                x += step;
-            }
+        for &(from, step, points) in parts {
+            out.extend((0..points).map(|i| (f64::from(i).mul_add(step, from), rng.unit())));
         }
-        series(out.into_iter())
+        series(out)
     };
-    let sparse_then_dense = steps(&[(0.0, 1_650.0, 5.0), (1_700.0, 3_000.0, 0.5)]);
-    let then_denser = steps(&[(0.0, 1_650.0, 5.0), (1_700.0, 2_300.0, 0.1)]);
-    let one_far = steps(&[(-1e6, -1e6, 1.0), (1_000.0, 20_000.0, 1.5)]);
+    let sparse_then_dense = steps(&[(0.0, 5.0, 331), (1_700.0, 0.5, 2_601)]);
+    let then_denser = steps(&[(0.0, 5.0, 331), (1_700.0, 0.1, 6_001)]);
+    let one_far = steps(&[(-1e6, 1.0, 1), (1_000.0, 1.5, 12_667)]);
     let cases = [
         (
             &sparse_then_dense,
@@ -1282,12 +1279,42 @@ fn unthinned_points(s: &Series, map: &PlotMap) -> Vec<[f32; 2]> {
         .collect()
 }
 
+/// A series that only a gap's marker brings under a column's reach is thinned
+/// too.
+#[test]
+fn a_gap_just_before_a_burst_holds_the_column_limit() {
+    // A value missing just before a burst: 4,096 points of the series in a
+    // row span 8 units or more, but the marker, at the gap's middle (103.5),
+    // and the 4,095 values after it span 4.5, under a 2 pt line's 6 px.
+    let mut gap = Series::with_capacity(4_200);
+    for i in 0..=50 {
+        gap.push(f(i) * 2.0, 50.0).unwrap();
+    }
+    gap.push(100.001, f64::NAN).unwrap();
+    for i in 0..4_095 {
+        gap.push(107.0 + f(i) / 4_094.0, 50.0).unwrap();
+    }
+    for i in 0..50 {
+        gap.push(116.0 + f(i) * 3.0, 50.0).unwrap();
+    }
+    let k = COLUMN_SEGMENTS as usize;
+    let narrowest = (gap.xs().windows(k))
+        .map(|run| run[k - 1] - run[0])
+        .fold(f64::INFINITY, f64::min);
+    assert!(narrowest >= 7.0, "the series alone passes: {narrowest}");
+    let mut base = Base::new();
+    let map = base.follow([0.0, 0.0, 300.0, 120.0], 0.0..300.0, 0.0..100.0);
+    let mut window = Window::for_series(&gap, 2_000.0);
+    let view = gap.window(&mut window, &map, DRAW_1X);
+    let span = narrowest_span(view.points, k) * f64::from(map.affine().unwrap()[0][0]);
+    assert!(span >= 6.0, "a gap before a burst: {span:.3} px under 6");
+}
+
 /// Thinning holds every pixel column inside the shader's segment limit and
 /// preserves the series' min and max across:
 /// - 3,650 points on a 300 pt plot at 6 pt stroke (`<= 160` segs/col at 1x & 2x);
 /// - a bursty 8,000-point series fitting the plot's width rule where only the
-///   column-span guard forces thinning (`<= COLUMN_SEGMENTS`), and one that
-///   only its gap markers bring under a column's reach;
+///   column-span guard forces thinning (`<= COLUMN_SEGMENTS`);
 /// - a 100,000-point series under a 120 pt stroke where `cap_bucket` widens
 ///   past 1/16 px (`<= COLUMN_SEGMENTS`).
 #[test]
@@ -1374,32 +1401,6 @@ fn thinning_holds_the_column_limit_and_keeps_extremes() {
         .map(|p| p[1] + base_y)
         .fold(f32::NEG_INFINITY, f32::max);
     assert_eq!((lo, hi), (1.0, 99.0), "bursty spikes survive");
-
-    // A value missing just before a burst: 4,096 points of the series in a
-    // row span 8 units or more, but the marker, at the gap's middle (103.5),
-    // and the 4,095 values after it span 4.5, under a 2 pt line's 6 px.
-    let mut gap = Series::with_capacity(4_200);
-    for i in 0..=50 {
-        gap.push(f(i) * 2.0, 50.0).unwrap();
-    }
-    gap.push(100.001, f64::NAN).unwrap();
-    for i in 0..4_095 {
-        gap.push(107.0 + f(i) / 4_094.0, 50.0).unwrap();
-    }
-    for i in 0..50 {
-        gap.push(116.0 + f(i) * 3.0, 50.0).unwrap();
-    }
-    let k = COLUMN_SEGMENTS as usize;
-    let narrowest = (gap.xs().windows(k))
-        .map(|run| run[k - 1] - run[0])
-        .fold(f64::INFINITY, f64::min);
-    assert!(narrowest >= 7.0, "the series alone passes: {narrowest}");
-    let mut base = Base::new();
-    let map = base.follow([0.0, 0.0, 300.0, 120.0], 0.0..300.0, 0.0..100.0);
-    let mut window = Window::for_series(&gap, 2_000.0);
-    let view = gap.window(&mut window, &map, DRAW_1X);
-    let span = narrowest_span(view.points, k) * f64::from(map.affine().unwrap()[0][0]);
-    assert!(span >= 6.0, "a gap before a burst: {span:.3} px under 6");
 
     // 3. Thick 120 pt stroke on 100,000 points: 1/16 px buckets alone would put
     //    up to 64 * 124 = 7,936 segments in a column; cap_bucket widens the
