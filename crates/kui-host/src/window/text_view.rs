@@ -134,8 +134,9 @@
 //!   selection the view already holds and takes no snapshot, so it never
 //!   switches the input context from inside a menu's tracking. Cut and Copy
 //!   follow the selection in a field and are greyed in a password field;
-//!   an app's item whose chord a text field types (Command with Delete or
-//!   an arrow) is greyed while a field has the focus; an app's item the
+//!   an app's item whose chord a text field keeps (Command with Delete,
+//!   Return or an arrow) takes no typed key while a field has the focus, and
+//!   an open menu shows it as the window has it; an app's item the
 //!   window disabled is greyed, and one it checked shows a check mark,
 //!   both read from the window's menu words
 //!   ([`TextHost::commands`]); the window's items take the window's own
@@ -165,10 +166,10 @@
 //!   menu took, repeats included, also goes down the window's channel
 //!   (`InputEvent::MenuTook`), stamped with the key's time, whatever its
 //!   item did: one that refused, a window's action, an app item's repeat
-//!   and AppKit's own items send no command. A greyed item takes
-//!   no typed chord, so that chord goes on to `keyDown:` as a key: in a key
-//!   window that is an app's item the window disabled (while the view
-//!   offers too), an app's item whose chord a field types, while a field
+//!   and AppKit's own items send no command. An item the view answers no
+//!   for takes no typed chord, so that chord goes on to `keyDown:` as a key:
+//!   in a key window that is an app's item the window disabled (while the view
+//!   offers too), an app's item whose chord a field keeps, while a field
 //!   has the focus, and any item of a shut view. An app's item the window
 //!   disabled after the menu validated it (a menu left open across the
 //!   change) sends nothing when clicked. The view finds and fires the
@@ -1175,12 +1176,16 @@ define_class!(
                     let app = (action == MenuAction::App)
                         .then(|| ItemTag::from_tag(item.tag()))
                         .flatten();
-                    let text_chord = action == MenuAction::App && item_types_in_text(item);
+                    // Only a typed key is a field's: an open menu shows the
+                    // item as the window has it, and a click runs it.
+                    let matching = matching_a_key();
+                    let text_chord =
+                        matching && action == MenuAction::App && item_types_in_text(item);
                     let window = action.is_window()
                         && self
                             .window()
                             .is_some_and(|window| window.validateMenuItem(item));
-                    if !matching_a_key() {
+                    if !matching {
                         self.show(action, app, item);
                     }
                     self.validate(action, app, text_chord, window)
@@ -2369,7 +2374,8 @@ trait MenuView: ModeView {
     /// enabled bit the window published for it, and for Undo and Redo at
     /// rest by the window's history bits (one relaxed load; none while the
     /// view offers a chord, and none before the host is set).
-    /// `text_chord`: the item's chord is one a text field types; `window`:
+    /// `text_chord`: a typed key is matched, and the item's chord is one a
+    /// text field keeps ([`menu_actions::types_in_text`]); `window`:
     /// the window's own answer.
     fn validate(
         &self,
@@ -3168,7 +3174,7 @@ fn bar_item(sender: Option<&AnyObject>) -> Option<ItemTag> {
     ItemTag::from_tag(item.tag())
 }
 
-/// Whether `item`'s chord is one a text field types
+/// Whether `item`'s chord is one a text field keeps
 /// ([`menu_actions::types_in_text`]).
 fn item_types_in_text(item: &NSMenuItem) -> bool {
     let key = item.keyEquivalent();
@@ -5212,14 +5218,14 @@ mod tests {
     }
 
     /// An offer in a key window takes the latest snapshot first (ruling
-    /// (b)): a field the focus has left ungreys an app's item whose chord a
-    /// field types, so the menu takes it. Without Command or a key window
-    /// no snapshot is taken.
+    /// (b)): a field the focus has left no longer keeps the chord of an app's
+    /// item, so the menu takes it. Without Command or a key window no
+    /// snapshot is taken.
     #[test]
     fn an_offer_takes_the_latest_snapshot_first() {
         let view = menu_view(ImeMode::Text);
         let remove = |view: &FakeView| view.validate(MenuAction::App, None, true, false);
-        assert!(!remove(&view), "greyed while the field has the focus");
+        assert!(!remove(&view), "the field's while it has the focus");
         view.pending.set(Some(snapshot(ImeMode::Disabled, 0)));
         for (command, window_key) in [(false, true), (true, false)] {
             assert!(!view.offer(8, offered(false), command, window_key, || true));
@@ -5278,10 +5284,10 @@ mod tests {
     }
 
     /// Validation reads the mode and the selection the view holds and
-    /// takes no snapshot. In a field Cut and Copy follow the selection,
-    /// and an app's item whose chord a field types is greyed; in a password
-    /// field Cut and Copy are greyed; with no text focus both are enabled;
-    /// the window's items take the window's answer.
+    /// takes no snapshot. In a field Cut and Copy follow the selection, and
+    /// an app's item whose chord a field keeps takes no typed key; in a
+    /// password field Cut and Copy are greyed; with no text focus both are
+    /// enabled; the window's items take the window's answer.
     #[test]
     fn validation_reads_what_the_view_holds_and_takes_no_snapshot() {
         use MenuAction::{App, Copy, Cut, Minimize, Paste};
@@ -5331,8 +5337,8 @@ mod tests {
     /// the place its tag names: one the window disabled is greyed, while
     /// offered too (its typed chord goes on to the window as a key-down),
     /// and enabling it ungreys it; one the window checked shows a check
-    /// mark; its neighbour keeps its answers; a field's chord stays greyed
-    /// in a field whatever the bits say.
+    /// mark; its neighbour keeps its answers; a chord a field keeps is the
+    /// field's whatever the bits say.
     #[test]
     fn an_app_item_answers_by_the_window_s_words() {
         use MenuAction::App;

@@ -898,15 +898,21 @@ mod tests {
 
     /// The host spells exactly the named keys a bar takes: every key the
     /// one `NamedKey` names ([`NamedKey::ALL`], so a key added later is
-    /// here too), alone with the primary modifier, has a key equivalent
-    /// here when kui-types' check takes it, and none when it refuses it.
+    /// here too), alone with the primary modifier (Down with Option too, as
+    /// KUI's lists keep it alone), has a key equivalent here when kui-types'
+    /// check takes it, and none when it refuses it.
     #[test]
     fn the_host_spells_the_named_keys_a_bar_takes() {
-        let primary = Modifiers::PRIMARY;
+        let alone = |key| match key {
+            NamedKey::ArrowDown => Modifiers::PRIMARY.with(Modifiers::ALT),
+            _ => Modifiers::PRIMARY,
+        };
         let item = Item::new(plain("Act"), CommandId(10));
         for &key in NamedKey::ALL {
-            let bar = [Menu::app(Box::leak(Box::new([item.named(key, primary)])))];
-            let spelled = key_equivalent(Shortcut::new(ShortcutKey::Named(key), primary));
+            let bar = [Menu::app(Box::leak(Box::new(
+                [item.named(key, alone(key))],
+            )))];
+            let spelled = key_equivalent(Shortcut::new(ShortcutKey::Named(key), alone(key)));
             assert_eq!(check_bar(&bar).is_ok(), spelled.is_some(), "{key:?}");
         }
     }

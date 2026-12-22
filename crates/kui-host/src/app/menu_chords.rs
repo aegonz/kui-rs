@@ -40,7 +40,7 @@
 //! Services menu's items, the Window menu's Fill, Center, Move & Resize and
 //! Enter Full Screen, a user's App Shortcuts (AppKit writes those into the
 //! items' own key equivalents). Each chord keeps what holds it: one of the
-//! app's items (by its tag, and whether a text field types its chord), or
+//! app's items (by its tag, and whether a text field keeps its chord), or
 //! anything else. Items without Command are left out: AppKit matches
 //! Command, Option and Control exactly, and the view offers only key-downs
 //! with Command.
@@ -142,9 +142,9 @@
 //! the skip covers letters, Services support must mark the table stale on
 //! each selection change, or letters must stay searched.
 //!
-//! **Disabled items (PR 5 route item 9).** A chord held only by one of the
+//! **Disabled items.** A chord held only by one of the
 //! app's items that the view would validate off (the window's enabled bit
-//! clear, or a chord a text field types while a field has the focus) is
+//! clear, or a chord a text field keeps while it has the focus) is
 //! passed by too: AppKit would grey the item and decline it. On a fixed
 //! key (Cmd-Delete in a field) the main menu skips it as well.
 //!
@@ -217,12 +217,12 @@ pub struct Chord {
 /// What holds a chord.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Holder {
-    /// One of the app's items, by its tag; `text_chord`: a text field types
+    /// One of the app's items, by its tag; `text_chord`: a text field keeps
     /// its chord ([`crate::window::menu_actions::types_in_text`]).
     App {
         /// The item's tag.
         tag: ItemTag,
-        /// A text field types the item's chord.
+        /// A text field keeps the item's chord.
         text_chord: bool,
     },
     /// Anything else: an Edit or window item, AppKit's own, a service, or
@@ -560,7 +560,7 @@ impl Gated {
 }
 
 /// The gate's answer for `found`: `on` says whether the view would
-/// validate an app item on, given its tag and whether a text field types
+/// validate an app item on, given its tag and whether a text field keeps
 /// its chord.
 pub fn decide(found: Found, on: impl FnOnce(ItemTag, bool) -> bool) -> Gate {
     match found {

@@ -8,8 +8,8 @@
 //! - **validates** an item from what it already holds, with no snapshot
 //!   taken ([`enabled`]): Undo and Redo by the window's undo history, Cut
 //!   and Copy by the mode and the field's selection, an app's item unless
-//!   the window disabled it or its chord is one a text field types while a
-//!   field has the focus ([`types_in_text`]), and the window's
+//!   the window disabled it or a typed key is matched whose chord a text
+//!   field keeps while it has the focus ([`types_in_text`]), and the window's
 //!   items by the window's own answer. While it offers a key-down to the
 //!   menu itself, the items it can check again as they run answer yes, so
 //!   the menu takes their chords;
@@ -109,7 +109,8 @@ pub struct ItemState {
     pub selection: bool,
     /// The view is offering a key-down to the menu ([`offers`]).
     pub offering: bool,
-    /// The item's chord is one a text field types ([`types_in_text`]).
+    /// A typed key is being matched, and the item's chord is one a text
+    /// field keeps ([`types_in_text`]).
     pub text_chord: bool,
     /// The window's own answer, for the window's actions.
     pub window: bool,
@@ -136,9 +137,11 @@ pub struct ItemState {
 ///   selection the view holds lags the UI thread's (a selection made with
 ///   Shift and an arrow reaches it only as the UI thread publishes), and
 ///   yes in a password field, whose action then beeps.
-/// - An app's item: unless the window disabled it, or its chord is one a
-///   text field types and a field has the focus, offered or not, so the
-///   chord reaches the window as a key (the field's, or a hotkey's).
+/// - An app's item: unless the window disabled it, or a typed key is matched
+///   whose chord a text field keeps, and a field has the focus, offered or
+///   not, so the chord reaches the window as a key (the field's, or a
+///   hotkey's). An open menu shows the item as the window has it, and a
+///   click runs it, field or not.
 /// - The window's actions: by the window's answer; yes while offering, and
 ///   the action asks the window again.
 /// - Nothing while the view is shut.
@@ -272,18 +275,20 @@ pub const fn offers(state: OfferState) -> bool {
     state.command && state.window_key && !state.offering && !state.shut
 }
 
-/// Whether an item's chord is one a text field types.
+/// Whether an item's chord is one a text field with the focus keeps.
 ///
 /// The chord is its key equivalent `key` (one UTF-16 unit, as AppKit
 /// spells it) with `command`, `option` and `control` as its mask holds
 /// them. A field types Command with Delete (delete to the line's start) or
 /// with an arrow (to the line's or the text's ends), with or without Shift
 /// (extending the selection): AppKit's standard key bindings give these
-/// the editing actions a field reads. The keys are AppKit's
-/// `NSBackspaceCharacter` and `NSUpArrowFunctionKey` to
+/// the editing actions a field reads. Command with Return is kept for a
+/// text of several lines; a field of one line does nothing with it. The keys
+/// are AppKit's
+/// `NSBackspaceCharacter`, Return and `NSUpArrowFunctionKey` to
 /// `NSRightArrowFunctionKey`, the same on every layout.
 pub const fn types_in_text(key: u16, command: bool, option: bool, control: bool) -> bool {
-    matches!(key, 0x08 | 0xF700..=0xF703) && command && !option && !control
+    matches!(key, 0x08 | 0x0D | 0xF700..=0xF703) && command && !option && !control
 }
 
 #[cfg(test)]
@@ -433,7 +438,7 @@ mod tests {
         }
     }
 
-    /// An app's item whose chord a text field types is refused while a
+    /// An app's item whose chord a text field keeps is refused while a
     /// field, plain or a password's, has the focus, and enabled with no
     /// text focus; one with any other chord is always enabled.
     #[test]
@@ -674,18 +679,19 @@ mod tests {
         assert!(!offers(shut), "shut");
     }
 
-    /// Command with Delete or an arrow, Shift or not, is a text chord;
-    /// with Option or Control, without Command, or another key, it is not.
+    /// Command with Delete, Return or an arrow, Shift or not, is a text
+    /// chord; with Option or Control, without Command, or another key, it is
+    /// not.
     #[test]
-    fn text_chords_are_command_with_delete_or_an_arrow() {
-        for key in [0x08, 0xF700, 0xF701, 0xF702, 0xF703] {
+    fn text_chords_are_command_with_delete_return_or_an_arrow() {
+        for key in [0x08, 0x0D, 0xF700, 0xF701, 0xF702, 0xF703] {
             assert!(types_in_text(key, true, false, false), "{key:#x}");
             assert!(!types_in_text(key, false, false, false), "{key:#x}");
             assert!(!types_in_text(key, true, true, false), "{key:#x} Option");
             assert!(!types_in_text(key, true, false, true), "{key:#x} Control");
         }
-        // Forward Delete, Home, Return, a letter.
-        for key in [0xF728, 0xF729, 0x0D, u16::from(b'k'), 0x7F] {
+        // Forward Delete, Home, the keypad's Enter, a letter.
+        for key in [0xF728, 0xF729, 0x03, u16::from(b'k'), 0x7F] {
             assert!(!types_in_text(key, true, false, false), "{key:#x}");
         }
     }

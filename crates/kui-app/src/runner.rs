@@ -48,9 +48,9 @@
 //!   keeps it until the run ends. The key window's text view answers the
 //!   Edit menu's items and the app's own items: each sends its command
 //!   down the window's key route ([`kui_core::input::Event::Command`]), an
-//!   app's item once per press. An app's item whose chord a field types
-//!   (Command with Delete or an arrow) is greyed while a field has the
-//!   focus and leaves that chord to the field as a key (kui-host's
+//!   app's item once per press. An app's item whose chord a field keeps
+//!   (Command with Delete, Return or an arrow) takes no typed key while a
+//!   field has the focus and leaves the chord to it as a key (kui-host's
 //!   `window::text_view` and `tests/menu_view.rs`). Cut and Copy show
 //!   greyed in a password field and in a field with no selection, yet the
 //!   view still takes their typed chords (a password field's beep). The

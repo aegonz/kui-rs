@@ -14,8 +14,24 @@ use core::ops::BitOr;
 use crate::{NamedKey, Phrase, own_words, plain};
 
 /// One of an app's own commands, as its items name it.
+///
+/// An app numbers its commands below 0xFF00. The numbers from there on
+/// ([`Self::FIRST_RESERVED`]) are kept for commands of KUI's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CommandId(pub u16);
+
+impl CommandId {
+    /// The first of the numbers kept for KUI's own commands: a bar refuses
+    /// an item with one of them ([`MenuRule::ReservedNumber`]).
+    pub const FIRST_RESERVED: u16 = 0xFF00;
+
+    /// Kept for KUI's Back, to the place shown before. Nothing answers it
+    /// yet.
+    pub const BACK: Self = Self(0xFFFE);
+
+    /// Kept for KUI's Forward, after [`Self::BACK`]. Nothing answers it yet.
+    pub const FORWARD: Self = Self(0xFFFF);
+}
 
 /// What a menu item, or its shortcut, asks of a window.
 ///
@@ -150,14 +166,14 @@ pub enum ShortcutKey {
     /// Shift yet: AppKit keeps Shift for it headless, but no window has
     /// shown Shift-Cmd-Delete reaching its own item.
     ///
-    /// The text system binds some of them with the command key in every
-    /// text field (Cmd-Left, Cmd-Right, Cmd-Up and Cmd-Down move to a
-    /// line's or the text's ends, with Shift they select to there, and
-    /// Cmd-Backspace deletes to the line's start), and a menu item that
-    /// holds such a chord takes it from every field while it is enabled.
-    /// Whether a greyed one does too is a window run's to show: headless,
-    /// AppKit's menu passes a typed key by a greyed item and takes one made
-    /// by hand (kui-host's `tests/menu_bar.rs`).
+    /// A text with the focus keeps some of them with the command key: Cmd
+    /// with an arrow moves to a line's or the text's ends (with Shift it
+    /// selects to there), Cmd-Backspace deletes to the line's start, and
+    /// Cmd-Enter is kept for a text of several lines. A menu item may hold
+    /// such a chord (but Cmd-Down, [`MenuRule::KuiShortcut`]), and runs by
+    /// it while no text has the focus. While one has, the chord is the
+    /// text's, also where the text does nothing with it: a "Send" on
+    /// Cmd-Enter does not run yet from a field of one line, only by a click.
     Named(NamedKey),
 }
 
@@ -274,7 +290,8 @@ impl Item {
     }
 
     /// With the shortcut `key` and `modifiers` ([`Modifiers::PRIMARY`] at
-    /// least).
+    /// least). A text with the focus keeps some of these chords, Cmd-Enter
+    /// among them ([`ShortcutKey::Named`]).
     #[must_use]
     pub const fn named(self, key: NamedKey, modifiers: Modifiers) -> Self {
         self.with_shortcut(Shortcut::new(ShortcutKey::Named(key), modifiers))
@@ -602,6 +619,23 @@ pub const RESERVED_CHORDS: &[Shortcut] = &[
 #[cfg(not(target_os = "macos"))]
 pub const RESERVED_CHORDS: &[Shortcut] = &[];
 
+/// Chords kept for KUI's own lists, tables and trees, on every platform
+/// ([`MenuRule::KuiShortcut`]): Command-Down is to open the current row, and
+/// Control-Command-Up and Control-Command-Down to move it one place. Nothing
+/// answers them yet. A menu matches a chord before any control sees it, so
+/// an item on one of these would take it from every list.
+const KUI_CHORDS: &[Shortcut] = &[
+    Shortcut::new(ShortcutKey::Named(NamedKey::ArrowDown), PRIMARY),
+    Shortcut::new(
+        ShortcutKey::Named(NamedKey::ArrowUp),
+        PRIMARY.with(Modifiers::META),
+    ),
+    Shortcut::new(
+        ShortcutKey::Named(NamedKey::ArrowDown),
+        PRIMARY.with(Modifiers::META),
+    ),
+];
+
 /// The app's items, each by its place: its bit in a window's enabled word
 /// and in its checked word, and its run-time title's entry.
 ///
@@ -713,6 +747,9 @@ pub enum MenuRule {
     BuiltInTitle,
     /// A separator has a shortcut, a run-time title or a hint.
     SeparatorHolds,
+    /// An id kept for one of KUI's own commands
+    /// ([`CommandId::FIRST_RESERVED`] and up).
+    ReservedNumber,
     /// An id another item already has.
     SameId,
     /// A shortcut does not hold [`Modifiers::PRIMARY`].
@@ -730,6 +767,9 @@ pub enum MenuRule {
     ShiftedKey,
     /// A shortcut this platform keeps ([`RESERVED_CHORDS`]).
     Reserved,
+    /// A shortcut kept for KUI's lists, tables and trees, on every platform:
+    /// Command-Down, Control-Command-Up or Control-Command-Down.
+    KuiShortcut,
     /// A shortcut another item, or a built-in item, already holds.
     SameChord,
     /// More than [`CommandIndex::MAX`] of the app's commands.
@@ -762,6 +802,7 @@ impl MenuRule {
                 "an app's menu may not take the title of a built-in menu the bar holds"
             }
             Self::SeparatorHolds => "a separator takes no shortcut, run-time title or hint",
+            Self::ReservedNumber => "command numbers from 0xFF00 are kept for KUI's own commands",
             Self::SameId => "another item already has this id",
             Self::NoPrimary => "a shortcut must hold the primary modifier",
             Self::UpperCase => {
@@ -777,6 +818,10 @@ impl MenuRule {
              and Backspace (for another character key, write the character Shift types)"
             }
             Self::Reserved => "this platform keeps this shortcut",
+            Self::KuiShortcut => {
+                "KUI keeps this shortcut for its lists: Command-Down is to open the current \
+             row, Control-Command-Up and Control-Command-Down to move it"
+            }
             Self::SameChord => "another item already holds this shortcut",
             Self::TooManyCommands => {
                 "a bar may hold at most 64 of the app's commands, over all its menus \
@@ -866,17 +911,18 @@ pub const fn assert_bar(bar: &'static [Menu]) -> CheckedBar {
 /// the app menu comes first and only once; Edit and Window at most once
 /// each; every menu of the app's has a title, and not Edit's or Window's
 /// while that menu is in the bar. A separator holds nothing; every other
-/// item has a title, a hint (if any) that is not blank, and an id no
-/// earlier item has; its shortcut, if any,
-/// holds [`Modifiers::PRIMARY`], so the host can offer every chord the bar
-/// owns to its menus first; a shortcut's character is not a control
+/// item has a title, a hint (if any) that is not blank, and an id that is
+/// not one of KUI's own ([`CommandId::FIRST_RESERVED`]) and that no earlier item
+/// has; its shortcut, if any, holds [`Modifiers::PRIMARY`], so the host can
+/// offer every chord the bar owns to its menus first; a shortcut's character is not a control
 /// character, not a letter from `A` to `Z`, and none of AppKit's
 /// private-use key characters (U+F700 to U+F8FF, which [`NamedKey`] names),
 /// a function key is F1 to F20 by its number, and a named key is one a
 /// menu takes ([`ShortcutKey::Named`]); Shift goes only with a letter from `a`
 /// to `z`, a function key or a named key but Enter and Backspace; no item
-/// takes one this platform keeps ([`RESERVED_CHORDS`]); no two items, the built-in ones of the
-/// menus present included, share a shortcut; at most [`CommandIndex::MAX`]
+/// takes one this platform keeps ([`RESERVED_CHORDS`]) or KUI keeps
+/// ([`MenuRule::KuiShortcut`]); no two items, the built-in ones of the menus
+/// present included, share a shortcut; at most [`CommandIndex::MAX`]
 /// of the app's items, and at most [`CommandIndex::MAX_RETITLED`]
 /// retitled. The error is the first menu or
 /// item, in the bar's order, that breaks a rule, with the first rule it
@@ -1125,6 +1171,9 @@ const fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<Menu
     {
         return Some(MenuRule::Untitled);
     }
+    if id.0 >= CommandId::FIRST_RESERVED {
+        return Some(MenuRule::ReservedNumber);
+    }
     if earlier(bar, m, i, Probe::Id(id)) {
         return Some(MenuRule::SameId);
     }
@@ -1146,6 +1195,9 @@ const fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<Menu
     }
     if listed(RESERVED_CHORDS, shortcut) {
         return Some(MenuRule::Reserved);
+    }
+    if listed(KUI_CHORDS, shortcut) {
+        return Some(MenuRule::KuiShortcut);
     }
     let mut n = 0;
     while n < bar.len() {
@@ -1543,8 +1595,9 @@ mod tests {
         // Enter the key and the carriage return as a character are two
         // things: the character is refused.
         refused(&one(item.key('\r', PRIMARY)), 0, Some(0), MenuRule::BadKey);
-        // Every key by name: alone, with Shift where it takes Shift, and
-        // all in one bar, each a chord of its own.
+        // Every key by name: alone (Down with Option, as KUI's lists keep it
+        // alone), with Shift where it takes Shift, and all in one bar, each
+        // a chord of its own.
         let all = [
             (NamedKey::Enter, false),
             (NamedKey::Backspace, false),
@@ -1559,9 +1612,16 @@ mod tests {
             (NamedKey::PageDown, true),
         ];
         let shifted = PRIMARY | Modifiers::SHIFT;
+        let alone = |key| match key {
+            NamedKey::ArrowDown => PRIMARY | Modifiers::ALT,
+            _ => PRIMARY,
+        };
         let mut each = Vec::new();
         for (n, (key, takes)) in all.into_iter().enumerate() {
-            assert!(check_bar(&one(item.named(key, PRIMARY))).is_ok(), "{key:?}");
+            assert!(
+                check_bar(&one(item.named(key, alone(key)))).is_ok(),
+                "{key:?}"
+            );
             let with_shift = check_bar(&one(item.named(key, shifted)));
             if takes {
                 assert!(with_shift.is_ok(), "{key:?} with Shift");
@@ -1574,7 +1634,7 @@ mod tests {
                 );
             }
             let id = |k: usize| CommandId(u16::try_from(k).expect("a few ids"));
-            each.push(Item::new(plain("Key"), id(2 * n)).named(key, PRIMARY));
+            each.push(Item::new(plain("Key"), id(2 * n)).named(key, alone(key)));
             if takes {
                 each.push(Item::new(plain("Key"), id(2 * n + 1)).named(key, shifted));
             }
@@ -1847,6 +1907,45 @@ mod tests {
             ]
         };
         assert!(check_bar(&[Menu::app(&[]), Menu::new(plain("Format"), held)]).is_ok());
+    }
+
+    /// The command numbers from 0xFF00 are kept, Back and Forward among
+    /// them, and so are the chords of KUI's lists, on every platform; their
+    /// neighbours are the app's.
+    #[test]
+    fn kui_keeps_its_own_numbers_and_chords() {
+        let one = |item: Item| -> Vec<Menu> { vec![Menu::app(Box::leak(Box::new([item])))] };
+        for kept in [
+            CommandId(0xFF00),
+            CommandId(0xFFF0),
+            CommandId::BACK,
+            CommandId::FORWARD,
+        ] {
+            let item = Item::new(plain("Mine"), kept);
+            refused(&one(item), 0, Some(0), MenuRule::ReservedNumber);
+        }
+        assert_eq!(CommandId::BACK, CommandId(0xFFFE), "saved by its number");
+        assert_eq!(CommandId::FORWARD, CommandId(0xFFFF));
+        let last = Item::new(plain("Mine"), CommandId(0xFEFF));
+        assert!(check_bar(&one(last)).is_ok(), "the app's last number");
+        let item = Item::new(plain("Mine"), CommandId(10));
+        let control = PRIMARY.with(Modifiers::META);
+        let (up, down) = (NamedKey::ArrowUp, NamedKey::ArrowDown);
+        for (key, modifiers) in [(down, PRIMARY), (up, control), (down, control)] {
+            let kept = item.named(key, modifiers);
+            refused(&one(kept), 0, Some(0), MenuRule::KuiShortcut);
+        }
+        for free in [
+            item.named(up, PRIMARY),
+            item.named(down, PRIMARY.with(Modifiers::SHIFT)),
+            item.named(down, PRIMARY.with(Modifiers::ALT)),
+            item.named(down, control.with(Modifiers::SHIFT)),
+            item.named(NamedKey::ArrowLeft, control),
+            // A focused text keeps it; an item may hold it.
+            item.named(NamedKey::Enter, PRIMARY),
+        ] {
+            assert!(check_bar(&one(free)).is_ok(), "{free:?}");
+        }
     }
 
     /// Every built-in item's chord, by its menu.

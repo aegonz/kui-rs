@@ -33,10 +33,11 @@
 //!   unstamped by a key (no key-down is current headless); a Paste has
 //!   the host make the window's owed calls once and carries the number
 //!   they returned, and no other command has any made;
-//! - while a field, a password field too, has the focus, Remove
-//!   (Cmd-Backspace) is greyed and a typed Cmd-Delete passes the menu by;
-//!   with no field it sends Remove's command; Keep (Cmd-K) sends its own
-//!   in both;
+//! - while a field, a password field too, has the focus, a typed Cmd-Delete
+//!   and Cmd-Return pass the menu by, though Remove (Cmd-Backspace) and
+//!   Send (Cmd-Return) hold them; the open menu shows both on, and a click
+//!   sends their commands; with no field the keys do too; Keep (Cmd-K)
+//!   sends its own in both;
 //! - a password field greys Cut and Copy, even with a selection, and
 //!   leaves Paste on, which carries the owed calls' number too;
 //! - the window's menu words grey any of the app's items, whose typed
@@ -58,7 +59,7 @@
 //! - the view searches the menu only for a chord its live items could take
 //!   (F-564): a chord no item holds is passed by with no search, held or
 //!   repeated, and so is one held only by an app's item the view validates
-//!   off (the window disabled it, or a field types its chord); a bar's
+//!   off (the window disabled it, or a field keeps its chord); a bar's
 //!   chord still fires;
 //! - a chord AppKit adds to the live menu (an item outside the bar, as
 //!   Enter Full Screen's Control-Cmd-F on older macOS) reaches the view's
@@ -184,9 +185,10 @@ mod mac {
     const KEEP: CommandId = CommandId(2);
     const ARM: CommandId = CommandId(3);
     const FETCH: CommandId = CommandId(4);
+    const SEND: CommandId = CommandId(5);
 
-    /// An app's bar with Edit: in the app menu Arm, hinted; then Remove,
-    /// whose chord a field types, and Keep, the control, before Edit.
+    /// An app's bar with Edit: in the app menu Arm, hinted; then Remove and
+    /// Send, whose chords a field keeps, and Keep, the control, before Edit.
     const BAR: CheckedBar = assert_bar(&[
         Menu::app(&[Item::new(plain("Arm"), ARM).hint("A")]),
         Menu::new(
@@ -194,11 +196,16 @@ mod mac {
             &[
                 Item::new(plain("Remove"), REMOVE).named(NamedKey::Backspace, PRIMARY),
                 Item::new(plain("Keep"), KEEP).key('k', PRIMARY),
+                Item::new(plain("Send"), SEND).named(NamedKey::Enter, PRIMARY),
             ],
         ),
         Menu::Edit,
         Menu::Window,
     ]);
+
+    /// The items of [`BAR`] the view answers: Arm, Remove, Keep, Send, the six
+    /// Edit items, Minimize and Close.
+    const ANSWERED: usize = 12;
 
     /// A second bar, which replaces the first for one check: Fetch on
     /// Cmd-J, and no Keep.
@@ -211,6 +218,9 @@ mod mac {
         Menu::Edit,
         Menu::Window,
     ]);
+
+    /// The Return key's code, the same on every layout.
+    const RETURN: u16 = 36;
 
     thread_local! {
         /// The commands the view sent, each with whether a key stamped it.
@@ -877,7 +887,7 @@ mod mac {
 
     /// The checks, run in this order on one fixture: a constant, since as a
     /// function the list alone is longer than clippy's line cap.
-    const CHECKS: [Check; 43] = [
+    const CHECKS: [Check; 44] = [
         (
             "the_menu_passes_a_greyed_copys_typed_chord_by",
             the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -895,8 +905,8 @@ mod mac {
             each_edit_chord_sends_its_command,
         ),
         (
-            "remove_is_greyed_while_a_field_has_the_focus",
-            remove_is_greyed_while_a_field_has_the_focus,
+            "a_field_keeps_its_chords_and_the_menu_stays_lit",
+            a_field_keeps_its_chords_and_the_menu_stays_lit,
         ),
         (
             "a_password_field_greys_cut_and_copy",
@@ -1029,6 +1039,10 @@ mod mac {
             "a_no_flash_arm_declines_an_item_validated_off",
             a_no_flash_arm_declines_an_item_validated_off,
         ),
+        (
+            "a_field_s_chord_held_outside_the_bar_too_stays_the_field_s",
+            a_field_s_chord_held_outside_the_bar_too_stays_the_field_s,
+        ),
         ("a_no_flash_arm_logs_its_line", a_no_flash_arm_logs_its_line),
         (
             "a_click_obeys_the_words_not_the_open_menu",
@@ -1078,8 +1092,11 @@ mod mac {
             system: unsafe { msg_send![System::alloc(mtm), init] },
             notes,
         };
-        // Arm, Remove, Keep, the six Edit items, Minimize and Close.
-        assert_eq!(aim(&t.main, &t.view), 11, "the items the view answers");
+        assert_eq!(
+            aim(&t.main, &t.view),
+            ANSWERED,
+            "the items the view answers"
+        );
         SYSTEM_TARGET.set(Retained::as_ptr(&t.system).cast_mut().cast());
         // Release builds' mode, whatever the shell set.
         menu_chords::set_mode(Mode::Skip);
@@ -1155,7 +1172,7 @@ mod mac {
     /// key takes it (Copy answers yes while offered), sends Copy stamped
     /// with the key's time and tells the window the menu took the press,
     /// with the same time, and the menu passes it by again once the offer
-    /// is over. Remove, whose chord a field types, stays declined inside
+    /// is over. Remove, whose chord a field keeps, stays declined inside
     /// the offer, and that press is not told. A press the menu's own search
     /// took, with no offer, is not told either.
     fn the_views_offer_takes_a_greyed_copy_and_ends(t: &mut Fixture) {
@@ -1180,7 +1197,10 @@ mod mac {
     /// Remove, and the offer takes Command-Delete.
     fn the_views_offer_takes_the_latest_snapshot_first(t: &mut Fixture) {
         t.focus(ImeMode::Text, false);
-        assert!(!t.offer(t.keys.delete), "Remove greyed in a field");
+        assert!(
+            !t.offer(t.keys.delete),
+            "Remove takes no typed key in a field"
+        );
         t.tx.store(ImeSnapshot {
             seq: TOLD.get(),
             ..ImeSnapshot::NONE
@@ -1215,24 +1235,36 @@ mod mac {
         }
     }
 
-    /// While a field has the focus, Remove is greyed and the menu
-    /// passes a typed Cmd-Delete by; with no field it sends Remove's
-    /// command. Keep sends its own in both.
-    fn remove_is_greyed_while_a_field_has_the_focus(t: &mut Fixture) {
+    /// While a field has the focus, the menu passes a typed Cmd-Delete and
+    /// Cmd-Return by, on its own search and on the view's offer alike; the
+    /// open menu shows Remove and Send on, and a click on each sends its
+    /// command. With no field the keys send them. Keep sends its own in
+    /// both.
+    fn a_field_keeps_its_chords_and_the_menu_stays_lit(t: &mut Fixture) {
         let Keys { delete, k, .. } = t.keys;
+        let (back, _) = keep_item(&t.main);
+        let [remove, send] = [0, 2].map(|at| back.itemAtIndex(at).expect("Back's item"));
         for mode in [ImeMode::Text, ImeMode::Password] {
             t.focus(mode, false);
-            assert!(!t.cmd(delete), "{mode:?}: Remove greyed");
+            for (code, item) in [(delete, &remove), (RETURN, &send)] {
+                assert!(!t.cmd(code), "{mode:?}: the field's, {code}");
+                assert!(!t.offer(code), "{mode:?}: offered too, {code}");
+                back.update();
+                assert!(item.isEnabled(), "{mode:?}: the open menu shows it on");
+            }
             assert!(t.cmd(k), "{mode:?}: Keep on");
             assert_eq!(sent(), [(Command::App(KEEP), false)], "{mode:?}");
+            click(&t.view, &remove);
+            click(&t.view, &send);
+            let clicked = [REMOVE, SEND].map(|id| (Command::App(id), false));
+            assert_eq!(sent(), clicked, "{mode:?}: a click runs them");
         }
         t.focus(ImeMode::Disabled, false);
-        assert!(t.cmd(delete), "Remove on");
-        assert!(t.cmd(k), "Keep on");
-        assert_eq!(
-            sent(),
-            [(Command::App(REMOVE), false), (Command::App(KEEP), false)]
-        );
+        for code in [delete, RETURN, k] {
+            assert!(t.cmd(code), "taken, {code}");
+        }
+        let commands = [REMOVE, SEND, KEEP].map(|id| (Command::App(id), false));
+        assert_eq!(sent(), commands);
     }
 
     /// A password field greys Cut and Copy, even with a selection, and
@@ -1522,7 +1554,7 @@ mod mac {
     }
 
     /// A chord held only by an app's item the view validates off is passed
-    /// by with no search (PR 5 route item 9): Keep while the window's words
+    /// by with no search: Keep while the window's words
     /// disable it, and Remove (Cmd-Delete) while a field has the focus. The
     /// words are read as each key-down comes, so the same chords are
     /// searched and taken once Keep is on again and no field has the
@@ -1754,7 +1786,7 @@ mod mac {
         assert_eq!(SYSTEM.replace(0), 1);
         assert_eq!(took().len(), 1);
         window.removeItem(&item);
-        t.install(&BAR, 11);
+        t.install(&BAR, ANSWERED);
         assert_eq!(t.offer_counted(j, cmd), (false, 1), "searched, then walked");
         assert_eq!(t.offer_counted(j, cmd), (false, 0), "Fetch is gone");
         assert_eq!(t.offer_counted(k, cmd), (true, 1), "Keep is back");
@@ -1787,7 +1819,7 @@ mod mac {
         assert_eq!(sent(), [(Command::App(KEEP), true)]);
         assert_eq!(took().len(), 1);
         // Cmd-J stays held (searched) until the next walk: a fresh bar.
-        t.install(&BAR, 11);
+        t.install(&BAR, ANSWERED);
     }
 
     /// A menu outside the bar (a context or pop-up menu, which the
@@ -2458,7 +2490,7 @@ mod mac {
     /// on fixed keys (F-564): Cmd-Left, its repeat and Cmd-Right, which no
     /// item holds, make no search by the view or by the main menu, and
     /// each reaches `keyDown:` (winit's view), with `skipped=true` on its
-    /// dispatch line; Cmd-Delete in a field (Remove greyed there) is passed
+    /// dispatch line; Cmd-Delete in a field (the field's there) is passed
     /// by and skipped too. A held chord is still taken: Cmd-K and Remove's
     /// Cmd-Delete with no field, each searched once by the view, and that
     /// search runs through the main menu's own override (the bar's root is
@@ -2514,7 +2546,8 @@ mod mac {
             );
         }
         assert!(!menu_chords::marked(), "each mark taken");
-        // Cmd-Delete in a field: Remove, a text chord, is greyed there.
+        // Cmd-Delete and Cmd-Return in a field: Remove and Send, text chords,
+        // take no typed key there.
         t.focus(ImeMode::Text, false);
         let delete_down = typed(delete, cmd);
         assert_eq!(
@@ -2523,6 +2556,9 @@ mod mac {
             "Cmd-Delete passed by"
         );
         assert_eq!(t.main_counted(&delete_down), (false, 0), "and skipped");
+        let return_down = typed(RETURN, cmd);
+        assert_eq!(t.offer_event(&return_down), (false, 0), "Cmd-Return too");
+        assert_eq!(t.main_counted(&return_down), (false, 0), "and skipped");
         t.focus(ImeMode::Disabled, false);
         assert_eq!(
             t.dispatch_counted(&typed(k, cmd)),
@@ -2618,7 +2654,7 @@ mod mac {
     /// The view's own search of a key-down is never skipped (council c1,
     /// C1): a mark the same key-down left at an earlier entry, when the
     /// view passed it by, is dropped before the view searches it.
-    /// Cmd-Delete in a field is passed by (Remove greyed there) and
+    /// Cmd-Delete in a field is passed by (the field's there) and
     /// marked; the focus leaves the field; the same key-down entering the
     /// view again (its mark kept, as for another window's view) is
     /// searched through the main menu and taken by Remove. Cmd-Left,
@@ -2729,7 +2765,7 @@ mod mac {
         assert!(!menu_chords::marked(), "not offered: no mark");
         assert_eq!(t.main_counted(&unoffered), (false, 1), "searched");
         // Cmd-Up stays held until the next walk: a fresh bar.
-        t.install(&BAR, 11);
+        t.install(&BAR, ANSWERED);
     }
 
     /// A chord the view passes by on a letter (Cmd-J) is never skipped:
@@ -2933,7 +2969,7 @@ mod mac {
         }
         t.main.removeItem(&opener);
         drop(delegate);
-        t.install(&BAR, 11);
+        t.install(&BAR, ANSWERED);
     }
 
     /// A menu with no delegate that fills itself as a search updates it
@@ -2976,7 +3012,7 @@ mod mac {
         }
         assert_eq!(lazy.numberOfItems(), 1, "filled by the search");
         t.main.removeItem(&opener);
-        t.install(&BAR, 11);
+        t.install(&BAR, ANSWERED);
     }
 
     /// A menu whose class overrides only `numberOfItems`, only `itemArray`
@@ -3015,7 +3051,7 @@ mod mac {
             t.main.addItem(&opener);
             nothing_skipped(t, &format!("a menu overriding {what} alone"));
             t.main.removeItem(&opener);
-            t.install(&BAR, 11);
+            t.install(&BAR, ANSWERED);
         }
         walked_and_skipping(t, "the main menu's delegate");
         // SAFETY: NSObject's initializer on a fresh allocation.
@@ -3034,7 +3070,7 @@ mod mac {
         // SAFETY: NSMenu's setter: nil in, nothing out.
         let () = unsafe { msg_send![&*t.main, setDelegate: std::ptr::null::<AnyObject>()] };
         drop(delegate);
-        t.install(&BAR, 11);
+        t.install(&BAR, ANSWERED);
     }
 
     /// The menu walked (Cmd-K primes it, or is taken) and Cmd-Left, which
@@ -3263,6 +3299,55 @@ mod mac {
         }
         menu_fire::set_fire(arm);
         menu_chords::set_mode(Mode::Skip);
+    }
+
+    /// A focused field keeps its Cmd-Delete also when a menu outside the bar
+    /// (a pop-up's) holds the chord too: the table cannot name the app's
+    /// item then, so the view searches, and the arm that finds Remove asks
+    /// it itself, outside any search of the menu. It answers no, as in the
+    /// menu's search that follows, so nothing runs. The control: with no
+    /// field Remove runs.
+    fn a_field_s_chord_held_outside_the_bar_too_stays_the_field_s(t: &mut Fixture) {
+        let Keys { delete, k, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        let mtm = MainThreadMarker::new().expect("the main thread");
+        t.focus(ImeMode::Disabled, false);
+        assert!(t.offer(k), "walked");
+        assert_eq!((sent().len(), took().len()), (1, 1));
+        let outside = NSMenu::new(mtm);
+        // SAFETY: AppKit's initializer, with a fresh allocation and
+        // non-nil strings; the item has no action.
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str("Delete"),
+                None,
+                &NSString::from_str("\u{8}"),
+            )
+        };
+        outside.addItem(&item);
+        let arm = menu_fire::fire();
+        for fire in [Fire::Item, Fire::Send] {
+            menu_fire::set_fire(fire);
+            t.focus(ImeMode::Text, false);
+            assert_eq!(
+                t.offer_counted(delete, cmd),
+                (false, 1),
+                "{fire:?}: searched, and declined"
+            );
+            assert!(sent().is_empty(), "{fire:?}: Remove does not run");
+            assert!(took().is_empty(), "{fire:?}: nothing told");
+            t.focus(ImeMode::Disabled, false);
+            assert_eq!(
+                t.offer_counted(delete, cmd),
+                (true, 1),
+                "{fire:?}: no field"
+            );
+            assert_eq!(sent(), [(Command::App(REMOVE), true)], "{fire:?}");
+            assert_eq!(took().len(), 1, "{fire:?}");
+        }
+        menu_fire::set_fire(arm);
+        t.install(&BAR, ANSWERED);
     }
 
     /// With debug events on, a no-flash arm's search line names the arm

@@ -1,5 +1,5 @@
 //! A window proof, not an example to keep: the Edit menu's chords reaching
-//! a field, Remove greyed while a field has the focus, the beep for a
+//! a field, Remove's chord kept by a focused field, the beep for a
 //! command nothing answers, and Cut, Copy and Paste through the system
 //! pasteboard.
 //!
@@ -51,11 +51,12 @@
 //!    then of C: `command Copy` lines, and no `key` line for `c`.
 //! 3. Cmd-Delete prints a `key down Named(Backspace)` line with the
 //!    field's delete to the line's start as its command, and no
-//!    `command App(CommandId(1))`: Remove is greyed while the field has the
-//!    focus. Open the Field menu: Remove is greyed, Keep is not. Cmd-K
-//!    prints `command App(CommandId(2))`; held for a second, still one.
-//! 4. Cmd-T (text off), then Cmd-Delete: `command App(CommandId(1))`, and
-//!    Remove is on in the Field menu. Cmd-T again.
+//!    `command App(CommandId(1))`: a focused field keeps the chord. Open the
+//!    Field menu: Remove is on, and a click on it prints
+//!    `command App(CommandId(1))`. Cmd-K prints `command App(CommandId(2))`;
+//!    held for a second, still one.
+//! 4. Cmd-T (text off), then Cmd-Delete: `command App(CommandId(1))`. Cmd-T
+//!    again.
 //! 5. Cmd-U: a `command App(CommandId(5))` line and a beep, with the
 //!    host's `the system beep returned micros=... handed_off=true` line on
 //!    stderr (the main thread's part, F-565: under 10 us) and the alert
@@ -82,8 +83,8 @@
 //!    `KUI_DEV_MENU_PREFILTER=off` set (the view then searches,
 //!    `how=Searched`, and so does AppKit after it, `skipped=false`): the
 //!    saving is the difference. Cmd-Delete passes by and is skipped too,
-//!    with `why=Disabled` (Remove is greyed while the field has the
-//!    focus). Cmd-J passes by with `skipped=false`: a letter is never
+//!    with `why=Disabled` (the focused field keeps the chord, so Remove
+//!    takes no typed key). Cmd-J passes by with `skipped=false`: a letter is never
 //!    skipped, AppKit's own search still runs.
 //! 9. Globe-F (Fn-F; Ctrl-Cmd-F on macOS versions before it, a chord the
 //!    bar keeps reserved) does nothing: this window does not allow full
