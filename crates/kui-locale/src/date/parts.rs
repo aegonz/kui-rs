@@ -5,7 +5,7 @@
 
 use super::DateForm;
 use super::civil::CivilDateTime;
-use super::forms::{self, DateText, year_of_era};
+use super::forms::{self, Fits, year_of_era};
 use super::pattern::{OPS_MAX, Op, Width, month_list, weekday_list};
 use crate::facts::Locale;
 use crate::figure::DigitSystem;
@@ -14,9 +14,8 @@ use crate::figure::DigitSystem;
 /// holds any date's.
 pub const DATE_PARTS_MAX: usize = 24;
 
-// A form's pattern compiles to at most `OPS_MAX` ops, one part each; ISO
-// 8601 has at most 10 parts.
-const _: () = assert!(DATE_PARTS_MAX >= OPS_MAX && DATE_PARTS_MAX >= 10);
+// A form's pattern compiles to at most `OPS_MAX` ops, one part each.
+const _: () = assert!(DATE_PARTS_MAX >= OPS_MAX && DATE_PARTS_MAX >= ISO_PARTS_MAX as usize);
 
 /// One of the locale's lists of date names, as a [`DatePart::Name`] reads
 /// it; [`Locale::date_name`] gives each name. `Copy`, `Eq` and `Hash`: a
@@ -108,9 +107,14 @@ pub enum DatePart<'l> {
 /// [`date`](super::date) writes for the same date and form, fallbacks
 /// included.
 ///
-/// That is the text's logical order. A right-to-left locale (ar_EG) shows
-/// the text from the right: a caller that lays out the pieces itself
-/// places them from the right (each number's digits still left to right).
+/// That is the text's logical order, not always the order it shows in. A
+/// caller that lays out the pieces itself takes the shown order from the
+/// bidi algorithm (UAX #9) over the written text, never from the locale's
+/// direction alone. ar_EG's `d/M/y` holds a right-to-left mark before each
+/// `/`, so its parts run from the right; without the marks a single `/` or
+/// `.` between two numbers joins them, and the same date runs from the
+/// left even in a right-to-left line. Each number's digits run left to
+/// right, N'Ko's alone right to left.
 ///
 /// Read [`Self::digits`] before the parts are taken:
 ///
@@ -147,8 +151,9 @@ pub struct DateParts<'l> {
 enum Source<'l> {
     /// A compiled pattern's ops.
     Ops(std::slice::Iter<'l, Op>),
-    /// ISO 8601, when none of the locale's patterns fit: the form and the
-    /// next part's place, each part made when it is taken.
+    /// ISO 8601, when none of the locale's patterns fit: the form, the
+    /// next part's place and how many there are; each part is made alone
+    /// when it is taken ([`iso_part`]).
     Iso { form: DateForm, next: u8, len: u8 },
 }
 
@@ -173,9 +178,8 @@ impl<'l> Iterator for DateParts<'l> {
                 if *next >= *len {
                     return None;
                 }
-                let (parts, _) = iso_parts(self.at, *form);
                 *next += 1;
-                Some(parts[usize::from(*next - 1)])
+                iso_part(self.at, *form, *next - 1)
             }
         }
     }
@@ -237,9 +241,10 @@ fn part(op: Op, at: CivilDateTime, loc: &Locale) -> DatePart<'_> {
 #[must_use]
 pub fn date_parts(at: CivilDateTime, form: DateForm, loc: &Locale) -> DateParts<'_> {
     let dates = loc.dates();
+    // Whether `date` would write `ops`: the same code counts the text
+    // instead of writing it.
     let fits = |ops: &[Op]| {
-        let mut out = DateText::EMPTY;
-        !ops.is_empty() && forms::write(ops, loc.arena(), at, loc, &mut out)
+        !ops.is_empty() && forms::write(ops, loc.arena(), at, loc, &mut Fits::default())
     };
     let own = dates.ops(form);
     let ops = if fits(own) {
@@ -258,7 +263,9 @@ pub fn date_parts(at: CivilDateTime, form: DateForm, loc: &Locale) -> DateParts<
             Source::Iso {
                 form,
                 next: 0,
-                len: iso_parts(at, form).1,
+                len: (0..ISO_PARTS_MAX)
+                    .find(|&index| iso_part(at, form, index).is_none())
+                    .unwrap_or(ISO_PARTS_MAX),
             },
             DigitSystem::LATIN,
         ),
@@ -271,40 +278,48 @@ pub fn date_parts(at: CivilDateTime, form: DateForm, loc: &Locale) -> DateParts<
     }
 }
 
-/// `at` in ISO 8601 as parts, as [`iso`](super::iso) writes it, and how
-/// many.
-fn iso_parts(at: CivilDateTime, form: DateForm) -> ([DatePart<'static>; 10], u8) {
-    let mut parts = [DatePart::Literal(""); 10];
-    let mut len = 0;
-    let mut put = |part| {
-        parts[len] = part;
-        len += 1;
-    };
+/// The most parts an ISO 8601 text has: a sign, five of the date, a space
+/// and three of the time (a form with seconds writes no date).
+const ISO_PARTS_MAX: u8 = 10;
+
+/// Part `index` of `at` in ISO 8601, as [`iso`](super::iso) writes it,
+/// or `None` past the last: `[-]YYYY-MM-DD` for a date form, `hh:mm[:ss]`
+/// for a time, `YYYY-MM-DD hh:mm` for a date and time.
+fn iso_part(at: CivilDateTime, form: DateForm, index: u8) -> Option<DatePart<'static>> {
     let number = |value: u32, min_digits| DatePart::Number { value, min_digits };
     let date = at.date();
+    let mut index = index;
     if !matches!(form, DateForm::Time | DateForm::TimeSeconds) {
         if date.year() < 0 {
-            put(DatePart::Literal("-"));
+            if index == 0 {
+                return Some(DatePart::Literal("-"));
+            }
+            index -= 1;
         }
-        put(number(date.year().unsigned_abs(), 4));
-        put(DatePart::Literal("-"));
-        put(number(u32::from(date.month()), 2));
-        put(DatePart::Literal("-"));
-        put(number(u32::from(date.day()), 2));
+        match index {
+            0 => return Some(number(date.year().unsigned_abs(), 4)),
+            1 | 3 => return Some(DatePart::Literal("-")),
+            2 => return Some(number(u32::from(date.month()), 2)),
+            4 => return Some(number(u32::from(date.day()), 2)),
+            _ => index -= 5,
+        }
+        if form.is_date() {
+            return None;
+        }
+        if index == 0 {
+            return Some(DatePart::Literal(" "));
+        }
+        index -= 1;
     }
-    if !form.is_date() {
-        if form == DateForm::DateTime {
-            put(DatePart::Literal(" "));
-        }
-        put(number(u32::from(at.hour()), 2));
-        put(DatePart::Literal(":"));
-        put(number(u32::from(at.minute()), 2));
-        if form == DateForm::TimeSeconds {
-            put(DatePart::Literal(":"));
-            put(number(u32::from(at.second()), 2));
-        }
-    }
-    (parts, len as u8)
+    let seconds = form == DateForm::TimeSeconds;
+    Some(match index {
+        0 => number(u32::from(at.hour()), 2),
+        1 => DatePart::Literal(":"),
+        2 => number(u32::from(at.minute()), 2),
+        3 if seconds => DatePart::Literal(":"),
+        4 if seconds => number(u32::from(at.second()), 2),
+        _ => return None,
+    })
 }
 
 impl Locale {

@@ -1033,7 +1033,8 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         digits = DigitSystem::LATIN;
     }
 
-    // Dates first: a pattern's literals must sit in the first 64 KB.
+    // The dates' text comes before the styles' and the currencies': a
+    // pattern's literals must sit in the first 64 KB.
     let (mut dates, date_fallbacks) = date::derive(
         raw,
         digits,

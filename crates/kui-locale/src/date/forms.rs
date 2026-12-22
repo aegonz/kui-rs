@@ -71,6 +71,41 @@ impl DateText {
     }
 }
 
+/// Where [`write`] puts a pattern's text: a [`DateText`], or [`Fits`],
+/// which only counts it.
+pub(crate) trait Sink {
+    /// Appends `text` whole, or nothing and `false` when it does not fit.
+    fn push(&mut self, text: &str) -> bool;
+
+    /// Appends one character, as [`Self::push`].
+    fn push_char(&mut self, c: char) -> bool {
+        self.push(c.encode_utf8(&mut [0; 4]))
+    }
+}
+
+impl Sink for DateText {
+    fn push(&mut self, text: &str) -> bool {
+        Self::push(self, text)
+    }
+}
+
+/// The bytes [`write`] would put in a [`DateText`], counted and not
+/// written: whether a pattern fits a date, by the same code that writes
+/// it, so the answer is [`write`]'s own.
+#[derive(Default)]
+pub(crate) struct Fits(usize);
+
+impl Sink for Fits {
+    fn push(&mut self, text: &str) -> bool {
+        let len = self.0 + text.len();
+        if len > DATE_TEXT_MAX {
+            return false;
+        }
+        self.0 = len;
+        true
+    }
+}
+
 impl PartialEq for DateText {
     fn eq(&self, other: &Self) -> bool {
         self.as_str() == other.as_str()
@@ -167,7 +202,7 @@ pub(super) fn write_digits(
     value: u32,
     fewest: u8,
     digits: DigitSystem,
-    out: &mut DateText,
+    out: &mut impl Sink,
 ) -> bool {
     let mut codes = [0; 10];
     let len = digits_of(value, fewest, &mut codes);
@@ -179,13 +214,14 @@ pub(super) fn write_digits(
 }
 
 /// Writes `ops` for `at` into `out`, literals read from `arena`, names and
-/// digits from `loc`; `false` when it does not fit.
+/// digits from `loc`; `false` when it does not fit. Into [`Fits`], it
+/// only says whether the text fits a [`DateText`].
 pub(crate) fn write(
     ops: &[Op],
     arena: &str,
     at: CivilDateTime,
     loc: &Locale,
-    out: &mut DateText,
+    out: &mut impl Sink,
 ) -> bool {
     let dates = loc.dates();
     let digits = DigitSystem::from_zero(loc.digits().zero()).unwrap_or(DigitSystem::LATIN);

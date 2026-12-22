@@ -182,6 +182,7 @@ fn parts_of_a_form_with_no_pattern_are_iso() {
             let at = CivilDateTime::new(day(year, 3, 14), 9, 5, 7, 0).unwrap();
             let parts = date_parts(at, form, &locale);
             assert!(parts.digits().is_latin());
+            assert_eq!(parts.len(), parts.clone().count(), "{form:?} {year}");
             let text = written(parts, &locale);
             assert_eq!(text, date(at, form, &locale).as_str());
             assert_eq!(text, want, "{form:?}");
@@ -211,6 +212,27 @@ fn parts_take_the_fallback_a_long_year_takes() {
                 assert_eq!(text.chars().next(), Some(first), "{form:?} {year}: {text}");
             }
         }
+    }
+}
+
+/// A pattern's text is counted in bytes, as [`date`] writes it: ar_EG's
+/// Arabic-Indic digits take two bytes each, so the year 10,000 after a
+/// literal of 117 bytes and a space fills [`DATE_TEXT_MAX`], and after one
+/// of 118 it does not fit and the parts take the medium date, as [`date`]
+/// does. A year of four digits fits after both, so the pattern itself is
+/// taken when the locale is made.
+#[test]
+fn parts_count_a_pattern_s_bytes() {
+    let at = CivilDateTime::new(day(10_000, 7, 4), 9, 5, 0, 0).unwrap();
+    for (literal, fits) in [(DATE_TEXT_MAX - 11, true), (DATE_TEXT_MAX - 10, false)] {
+        let filled = format!("'{}' y", "x".repeat(literal));
+        let raw = with_pattern(fixture("ar_EG").raw, "tpl.MMMd", &filled);
+        let (locale, fallbacks) = Locale::from_raw(&raw);
+        assert!(fallbacks.is_empty(), "{fallbacks:?}");
+        let text = written(date_parts(at, DateForm::MonthDay, &locale), &locale);
+        assert_eq!(text, date(at, DateForm::MonthDay, &locale).as_str());
+        assert_eq!(text.starts_with('x'), fits, "{literal}: {text}");
+        assert_eq!(text.len() == DATE_TEXT_MAX, fits, "{literal}: {text}");
     }
 }
 
