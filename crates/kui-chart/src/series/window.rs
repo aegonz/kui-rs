@@ -32,6 +32,9 @@ const SMOOTH_RESERVE_PER_PX: f64 = 4.0;
 /// The margin each side of the view a thinned window holds, as a share of
 /// the view: a pan inside it writes no point.
 const MARGIN: f64 = 0.25;
+/// How far from the plot's base, in device px, a series sent whole may reach:
+/// 2^21, where an `f32` step is a quarter of a px.
+const WHOLE_REACH_PX: f64 = 2_097_152.0;
 
 /// Points a px above which a smooth line adds nothing and is not smoothed.
 const SMOOTH_MAX_PER_PX: f64 = 0.5;
@@ -345,9 +348,15 @@ impl Window {
         let extent = series.x_range();
         let reach_dev = scale.stroke_dev + 5.0;
         let column_safe = series.min_column_span() * scale.px_per_unit[0] >= reach_dev;
+        // Sent whole, a point far off screen is rounded as `f32` from the
+        // base: a burst there could close up under a column's reach.
+        let near = extent.as_ref().is_none_or(|x| {
+            let far = |x: f64| (x - f64::from(map.base[0])).abs() * scale.px_per_unit[0];
+            far(x.start).max(far(x.end)) <= WHOLE_REACH_PX
+        });
         let fits_own_width = series.len() <= count((WHOLE_PER_PX * scale.width_dev).floor());
         let fits_room = series.len() <= count((POINTS_PER_PX * f64::from(self.max_px)).floor());
-        let fits = fits_own_width && fits_room && column_safe;
+        let fits = fits_own_width && fits_room && column_safe && near;
         // A smooth line is cut by the px, so it goes whole only while the
         // whole series lies in the cover: its pieces then stay in the room.
         let whole = fits

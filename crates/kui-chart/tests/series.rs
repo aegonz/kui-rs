@@ -592,6 +592,30 @@ fn uneven_points_smooth_by_the_view_alone() {
     }
 }
 
+/// A short series sent whole while its far end is a year off screen: 600
+/// points a minute apart, then 4,096 within 7 s. As `f32` from the base that
+/// burst would close up under what a pixel column reads, so it is thinned.
+#[test]
+fn a_burst_far_from_the_view_is_not_sent_whole() {
+    let far = 400.0 * 86_400.0;
+    let points = (0..600)
+        .map(|i| (f(i) * 60.0, 0.5))
+        .chain((0..4_096).map(|i| (far + f(i) * 7.02 / 4_095.0, 0.5)));
+    let s = series(points);
+    let mut window = Window::for_series(&s, 1_000.0);
+    let map = Base::new().follow([0.0, 0.0, 1_000.0, 100.0], 0.0..1_000.0, 0.0..1.0);
+    s.window(&mut window, &map, DRAW_1X);
+    assert!(!window.stats().whole);
+    // The same burst an hour off screen goes whole.
+    let points = (0..600)
+        .map(|i| (f(i) * 60.0, 0.5))
+        .chain((0..4_096).map(|i| (40_000.0 + f(i) * 7.02 / 4_095.0, 0.5)));
+    let s = series(points);
+    let mut window = Window::for_series(&s, 1_000.0);
+    s.window(&mut window, &map, DRAW_1X);
+    assert!(window.stats().whole);
+}
+
 /// The base stays within reach of a pan and moves past it.
 #[test]
 fn the_base_moves_only_past_its_reach() {
