@@ -2654,8 +2654,9 @@ impl Phases {
     /// for it to give the focus back to: the first field of a pop-up that
     /// opened before it in the same frame, or a node the app asked for.
     /// `None` when no such ask waits, or when that node could not take the
-    /// focus back: the ask will be refused, or it lies in a pop-up that
-    /// closes.
+    /// focus back ([`Self::takes_back`]). One in a pop-up owed its dismissal
+    /// counts: it gives way to that one's own target
+    /// ([`Self::past_closing`]).
     fn asked_before(&self, root: NodeId) -> Option<NodeId> {
         (self.pending_focus()).filter(|&node| self.takes_back(node, root))
     }

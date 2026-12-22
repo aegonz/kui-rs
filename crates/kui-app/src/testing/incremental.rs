@@ -51,10 +51,10 @@
 //!   most once a frame: its writer can run twice in a frame (a Measure
 //!   writer in two layout rounds, a builder's two Builds), and if the memo
 //!   went back to its first value, kui-core's readers would find it equal
-//!   to what they last saw and skip what the model ran. The model has
-//!   nothing to say of a step with a second change, so that step is judged
-//!   by nothing and counted ([`Summary::past_premise`]); a run with more
-//!   than [`MAX_PAST_PREMISE`] of them fails (`Premise`), as one that
+//!   to what they last saw and skip what the model ran. In a step with a
+//!   second change the model is not asked which lanes ran and what they
+//!   drew, and the step is counted ([`Summary::past_premise`]); a run with
+//!   more than [`MAX_PAST_PREMISE`] of them fails (`Premise`), as one that
 //!   checks too little. The live window rechecks every memo it validates
 //!   clean (`Config::recheck_memos`);
 //! - layout: each root lays out as a `kui_core::layout::Flex` row, its
@@ -6023,7 +6023,8 @@ pub struct Summary {
     /// Memo input changes that left every memo over the input as it was
     /// (each recomputes equal: a backdate), and those that changed one.
     pub memo_inputs: [u64; 2],
-    /// Steps past the model's premise, judged by nothing (`Premise`).
+    /// Steps past the model's premise, not judged by their lanes
+    /// (`Premise`).
     pub past_premise: u64,
     /// Paint runs of text leaves at an unchanged size that only text
     /// measured at a new width asked for.
@@ -6297,8 +6298,8 @@ fn count_step(reference: &Reference, summary: &mut Summary) {
     summary.positioned_steps += u64::from(has_pos);
 }
 
-/// The most steps of a run that the model may have nothing to say of (the
-/// module doc's memos). The runs here meet one in some 50,000 ops.
+/// The most steps of a run whose lanes the model may have nothing to say of
+/// (the module doc's memos). The runs here meet one in some 50,000 ops.
 pub const MAX_PAST_PREMISE: u64 = 4;
 
 /// Run `run`, with `plant` applied to the live side before the first op.
@@ -6421,8 +6422,10 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
     Ok(summary)
 }
 
-/// A step past the model's premise: what the model says of it is void. A
-/// kui-core that went wrong in it is found by the next steps.
+/// A step past the model's premise: the model ran the last memo's readers
+/// once more than kui-core, in a lane after the second change. So what it
+/// says of the lanes that ran, and of what those runs drew, is void; every
+/// other check of the step stands.
 fn check_premise(
     reference: &Reference,
     summary: &mut Summary,
@@ -6431,7 +6434,12 @@ fn check_premise(
     if reference.last_memo_changes < 2 {
         return;
     }
-    failures.clear();
+    failures.retain(|(check, _)| {
+        !matches!(
+            check,
+            Check::Lanes | Check::Outputs | Check::Frames | Check::Records | Check::Writes
+        )
+    });
     summary.past_premise += 1;
     if summary.past_premise > MAX_PAST_PREMISE {
         let steps = summary.past_premise;
