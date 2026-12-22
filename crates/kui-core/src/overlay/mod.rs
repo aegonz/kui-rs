@@ -39,17 +39,31 @@
 //! a press in it is outside that one.
 //!
 //! **Focus.** A pop-up with [`Focus::Into`] takes the focus at its opening
-//! placement, once its content has a layout; the focus it took it from
-//! is its return target. When a pop-up closes with the focus inside it,
-//! or with no focus when it took one, the focus goes back to that target
-//! if it can still take it (mounted, focusable, laid out, not under a
-//! newer modal root), else to the anchor, else nowhere; a pop-up that
-//! keeps the focus ([`Focus::Keep`]) gives back nothing it did not take.
-//! Nowhere, Tab keeps its place, as `AppKit`'s does: the next Tab or
-//! Shift-Tab goes on from the return target as if it still held the
-//! focus, or, gone, from where it was, until the focus moves to a node or
-//! the app clears it. A modal pop-up
-//! keeps the focus: while one is up, nothing below it can take it.
+//! placement, once its content has a layout. Where the focus was, or was on
+//! its way to, is its return target. When it closes with the focus inside
+//! it, or nowhere after it took one, the focus goes to the first of these:
+//! 1. the return target, if it can still take it (mounted, focusable, laid
+//!    out, not under a newer modal root);
+//! 2. the anchor, if a click focuses it
+//!    ([`crate::node::NodeFlags::CLICK_FOCUS`]: a field, a table). A button
+//!    is not given a focus it did not have, or Space would press it again;
+//! 3. nowhere. Tab keeps its place, as `AppKit`'s does: the next Tab or
+//!    Shift-Tab goes on from the return target as if it still held the
+//!    focus, or, gone, from where it was, until the focus moves to a node
+//!    or the app clears it.
+//!
+//! A focus the app asks for as it hears the dismissal wins over all three.
+//! A pop-up that keeps the focus out ([`Focus::Keep`]) gives back nothing it
+//! did not take. A modal pop-up keeps the focus: while one is up, nothing
+//! below it can take it.
+//!
+//! **What its content hears as it closes,** with a fade and without:
+//! [`crate::input::Event::Cancel`] for a press it holds, the root's
+//! `Dismiss` (none when its owner stopped naming it), then
+//! [`crate::input::Event::FocusLost`] at the node that has the focus; then
+//! it unmounts. Nothing is heard where the root goes without a close: with
+//! the node that declared it, unmounted by hand, to make room in a full
+//! table, or named again with another tier, hit rule, focus or modality.
 //!
 //! **Motion.** The core draws a pop-up's enter and exit ([`Motion`]) on
 //! its placement row, on the frame clock: one row write a frame while it
@@ -292,9 +306,11 @@ pub struct PopupSpec {
     /// How it comes in, from its opening placement. Not a re-declare.
     pub enter: Motion,
     /// How it goes: closed, it stays mounted and inert while its exit
-    /// plays, then unmounts. An exit that changes nothing unmounts it at
-    /// its close, as does [`MotionMode::Off`] or a covered window at the
-    /// close. Not a re-declare: a changed exit applies at the next close.
+    /// plays, then unmounts. With none to play (it changes nothing,
+    /// [`MotionMode::Off`], a covered window) it is over at once: unmounted
+    /// in the same dispatch, or, closed by its owner's Build, hidden in that
+    /// frame and unmounted at the re-test after it. Not a re-declare: a
+    /// changed exit applies at the next close.
     pub exit: Motion,
     /// How much it dims the window below while it is the topmost modal
     /// pop-up, 0 to 1, eased with its motion. A spec value the motion pass
@@ -322,8 +338,8 @@ const _: () = assert!(size_of::<PopupSpec>() == if cfg!(debug_assertions) { 128 
 /// it plays only the share of its length left to go.
 ///
 /// [`MotionMode::Calm`] keeps only the fade, and [`MotionMode::Off`]
-/// nothing. A motion that changes nothing plays nothing: an exit like it
-/// unmounts at the close. The curve's value is held to 0..=1, so an
+/// nothing. A motion that changes nothing plays nothing: an exit like it is
+/// over as the pop-up closes ([`PopupSpec::exit`]). The curve's value is held to 0..=1, so an
 /// overshooting one stops at the motion's ends.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Motion {
@@ -456,8 +472,8 @@ pub struct PopupStats {
     pub owed: u8,
     /// Dismissed and gone, kept closed while their owners still name them.
     pub latched: u8,
-    /// Closed and fading out: mounted, inert, unmounted at their exit's
-    /// end ([`PopupSpec::exit`]).
+    /// Closed and still mounted, inert: unmounted once their exit is over
+    /// ([`PopupSpec::exit`]).
     pub closing: u8,
     /// Every time an owner's Build named a dismissed pop-up, which stayed
     /// closed (the latch), since the window began: the namings in the

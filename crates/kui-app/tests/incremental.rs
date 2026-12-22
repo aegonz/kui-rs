@@ -199,7 +199,9 @@ fn pop_ups_pass_and_cover(run: Run, plant: impl FnOnce(&mut Phases)) {
         ("a fresh check with pop-ups open", cover.fresh_open),
         ("an owned write", cover.owned_writes),
         ("an open beside an exit", cover.beside_exit),
-        ("a hosted pop-up closed at once", cover.hosted_closes),
+        ("a hosted pop-up closed with its host", cover.hosted_closes),
+        ("a close of the focus's pop-up with no exit", cover.at_once),
+        ("a return target only asked for", cover.asked_targets),
         ("a remount for a host's new tier", cover.hosted_remounts[0]),
         (
             "a remount under a host mounted again",
@@ -222,10 +224,9 @@ fn pop_ups_pass_and_cover(run: Run, plant: impl FnOnce(&mut Phases)) {
             cover.restores_past_modal,
         ),
         ("a return target chased past a closing pop-up", cover.chased),
-        ("a return target handed on", cover.hand_ons),
         ("an ask the modal trap refused", cover.trapped),
         ("a focus a modal's mount cleared", cover.modal_clears),
-        ("a fade's focus retired", cover.retires),
+        ("a closing pop-up's focus retired", cover.retires),
         ("a focus gone with its pop-up", cover.dropped),
     ];
     for (case, count) in counts {

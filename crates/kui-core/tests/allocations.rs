@@ -2279,9 +2279,10 @@ fn a_pop_up_following_a_scroll_allocates_nothing() {
     assert_eq!(placed.at.y, 51.0, "the panel followed");
 }
 
-/// A pop-up its owner's Build stops naming closes at once (the sweep
-/// unmounts its root and panel). Warm, a close frame allocates nothing;
-/// the opens between them are not counted.
+/// A pop-up its owner's Build stops naming closes: the frame that hides
+/// it, the re-test that unmounts its root and panel, and the frame that
+/// takes their rows away. Warm, the three allocate nothing; the opens
+/// between them are not counted.
 #[test]
 fn closing_a_pop_up_allocates_nothing() {
     let mut phases = Phases::new(Config::default(), || {}, MenuOwner::default());
@@ -2290,10 +2291,14 @@ fn closing_a_pop_up_allocates_nothing() {
     phases.frame(false, &mut delta);
     delta.reset();
     let root = phases.root();
+    let now = std::time::Instant::now();
     let set = |phases: &mut Phases, delta: &mut FrameDelta, closed: bool| {
         let mut lease = phases.lease();
         lease.body_mut::<MenuOwner>(root).expect("the owner").closed = closed;
         lease.dirty(root, LaneBits::from_bits(1 << BUILD));
+        phases.frame(false, delta);
+        delta.reset();
+        phases.rehover(now);
         phases.frame(false, delta);
         delta.reset();
     };
@@ -2304,11 +2309,12 @@ fn closing_a_pop_up_allocates_nothing() {
     let mut measured = 0;
     for _ in 0..32 {
         measured += allocations(|| set(&mut phases, &mut delta, true));
-        assert_eq!(phases.popups().open, 0, "closed");
+        let popups = phases.popups();
+        assert_eq!((popups.open, popups.closing), (0, 0), "closed and gone");
         set(&mut phases, &mut delta, false);
         assert_eq!(phases.popups().open, 1, "open again");
     }
-    assert_eq!(measured, 0, "32 close frames allocated {measured}");
+    assert_eq!(measured, 0, "32 closes allocated {measured}");
 }
 
 /// A 100 x 20 box, its children stacked below each other in it.

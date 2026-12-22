@@ -484,23 +484,32 @@ fn a_click_on_an_open_popovers_anchor_closes_it_once() {
     w.settle();
 }
 
-/// Escape closes a menu, and the focus goes back to its anchor.
+/// Escape closes a menu. Its button has the focus back when it had it; a
+/// click gives a button none, so after a menu opened by one, with nothing
+/// focused before, Space does not open it again.
 #[test]
-fn escape_closes_a_menu_and_the_focus_returns_to_its_anchor() {
-    let mut w = Window::new(Kind::Menu);
-    let (toggle, _) = w.buttons();
-    w.click(toggle);
-    let root = w.roots()[0];
-    let focus = w.phases().focused().expect("a focus");
-    assert!(
-        w.phases().nodes().ancestors(focus).any(|node| node == root),
-        "the focus went into the menu"
-    );
-    w.key(NamedKey::Escape, Modifiers::NONE);
-    assert_eq!(w.page().2, Some(Reason::Cancel));
-    w.harness.steps(1);
-    assert_eq!(w.phases().focused(), Some(toggle), "back to its anchor");
-    w.settle();
+fn escape_closes_a_menu_and_its_button_gets_only_a_focus_it_had() {
+    for had in [false, true] {
+        let mut w = Window::new(Kind::Menu);
+        let (toggle, _) = w.buttons();
+        if had {
+            w.harness.edit(|lease| lease.focus(Some(toggle)));
+            w.harness.steps(1);
+        }
+        w.click(toggle);
+        let root = w.roots()[0];
+        let focus = w.phases().focused().expect("a focus");
+        assert!(
+            w.phases().nodes().ancestors(focus).any(|node| node == root),
+            "the focus went into the menu"
+        );
+        w.key(NamedKey::Escape, Modifiers::NONE);
+        assert_eq!(w.page().2, Some(Reason::Cancel));
+        w.settle();
+        assert_eq!(w.phases().focused(), had.then_some(toggle), "had {had}");
+        w.key(NamedKey::Space, Modifiers::NONE);
+        assert_eq!(w.page().0.is_open(), had, "Space presses what has it");
+    }
 }
 
 /// A sheet's cancel only asks. Its owner hears it, and the sheet

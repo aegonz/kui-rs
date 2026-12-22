@@ -1974,9 +1974,8 @@ impl Phases {
         }
         if self.popups_closing() {
             self.settle_exits(Stamp::at(now), now);
-            if self.input.asked.waits() {
-                self.take_asked(Stamp::at(now), now);
-            }
+            // A hovered node that went with its pop-up hears its `Leave` now.
+            self.leave_gone_owed(Stamp::at(now), now);
         }
         if self.popups_hear() {
             self.deliver_heard(now);
@@ -2572,6 +2571,14 @@ impl Phases {
         }
     }
 
+    /// The focus goes to none now: its node is about to unmount with a
+    /// pop-up's root ([`Self::settle_exits`]).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn drop_focus(&mut self, stamp: Stamp, now: Instant) {
+        self.set_focus(None, FocusCause::Program, stamp, now);
+    }
+
     /// Ask for a closed pop-up's focus to go back to `to`
     /// ([`Self::restore_focus`]): the weakest ask, so one already waiting
     /// (the app's, a handler's, or an earlier close's in the same batch)
@@ -2596,6 +2603,15 @@ impl Phases {
     pub(super) const fn pending_restore(&self) -> Option<NodeId> {
         match self.input.asked {
             Asked::Restore(to) => Some(to),
+            _ => None,
+        }
+    }
+
+    /// The node an ask waits to give the focus to, other than a close's
+    /// restore, if one does ([`Self::open_focus`]).
+    pub(super) const fn pending_focus(&self) -> Option<NodeId> {
+        match self.input.asked {
+            Asked::To(to, _) => Some(to),
             _ => None,
         }
     }
@@ -3721,7 +3737,8 @@ impl Phases {
     /// test looks at the button (MT-D2 §3.2): a secondary (two-finger) down
     /// outside opens a context menu and keeps the focus, so an entry
     /// field's draft survives it. A Control-click (primary with Control,
-    /// macOS's other context-menu click) still clears it: a residual.
+    /// macOS's other context-menu click) still clears it: a residual. A
+    /// focus in a pop-up that this press closed is left to that close.
     fn focus_down(
         &mut self,
         target: Option<NodeId>,
@@ -3762,6 +3779,10 @@ impl Phases {
         stamp: Stamp,
         now: Instant,
     ) {
+        // One in a pop-up this press closed goes where that close asked.
+        if self.tree.in_fading_root(focused) {
+            return;
+        }
         // Logical: a press in a pop-up the focus's subtree declared (a
         // combo box's list) is inside it.
         if !target.is_some_and(|node| self.tree.logically_in(node, focused)) {

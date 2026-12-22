@@ -680,10 +680,12 @@ impl Kids<'_> {
     /// tier, so it never sits under that one.
     ///
     /// The building node's Build must name its pop-ups each time it runs,
-    /// each once: one it does not name closes when the Build ends, at once,
-    /// or playing its [`crate::overlay::PopupSpec::exit`], its root inert
-    /// (naming one twice stops a debug build). The content of a fading
-    /// pop-up declares none. A pop-up named from the content of another
+    /// each once: one it does not name closes when the Build ends, its root
+    /// inert, playing its [`crate::overlay::PopupSpec::exit`]; with none to
+    /// play it is hidden in that frame and unmounts at the re-test after it
+    /// (naming one twice stops a debug build). Its content may build once
+    /// more in that frame, with the state that closed it. The content of a
+    /// closing pop-up declares none. A pop-up named from the content of another
     /// takes at least that one's tier. The root's own
     /// Build must not reconcile its children, or each reconcile unmounts
     /// what the other named. Its anchor must not be inside its own content:

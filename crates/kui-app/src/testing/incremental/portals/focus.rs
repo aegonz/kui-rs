@@ -1,15 +1,18 @@
 //! The focus the arms' pop-ups take and give back ([`Arm`](super::Arm)),
-//! as kui-core moves it: `open_focus`, `restore_focus`, `hand_on` and the
-//! fades' retire in `phase/popups.rs`; `take_asked`, `set_focus`,
+//! as kui-core moves it: `open_focus`, `restore_focus` and the exits'
+//! retire in `phase/popups.rs`; `take_asked`, `set_focus`,
 //! `focus_gate`, `check_live` and `below_modal` in `phase/dispatch.rs`.
 //!
 //! The oracle sends no input and asks no focus, so only the pop-ups move
 //! it, and only to an arm's root or to none (see [`Arm`](super::Arm)):
-//! - an arm's opening placement keeps the focus it finds (or the restore
-//!   waiting), followed back past the pop-ups on their way out, as its
-//!   return target, and asks the focus into its root. Every ask waits for
-//!   the next take: in the dispatch (after its dismissals, and after its
-//!   fades settle) and at the re-test after a frame;
+//! - an arm's opening placement keeps the node asked for (by a pop-up
+//!   opened before it in the same frame, a modal one or one it is declared
+//!   in, where that can take the focus), else the restore waiting, else the
+//!   focus it finds, followed back past the pop-ups on their way out, as
+//!   its return target, and asks the focus into its root. Every ask waits for
+//!   the next take: in the dispatch (after its dismissals, and as its
+//!   exits settle, before their roots unmount) and at the re-test after a
+//!   frame;
 //! - a close (a dismissal delivered, a sweep, but not a modal's opening)
 //!   with the focus in it, or with none when it took one, asks the focus
 //!   back to its return target when that can take it: the weakest ask,
@@ -138,32 +141,14 @@ impl Pops {
             matches!(self.list[i].pop.aim, Aim::Window(_)),
             "a focus in a pop-up anchored to a node: its anchor is the fallback"
         );
-        let takes = |node: Key| {
-            self.focusable(node)
-                && !self.logically_in(node, root)
-                && !self.below_modal(node, Some(root))
-                && !self.in_fading_root(node)
-        };
+        let (ret, _) = self.past_closing(ret);
         let stale = self
             .pending_restore()
             .is_some_and(|node| self.logically_in(node, root) || self.in_fading_root(node));
-        if let Some(to) = ret.filter(|&node| takes(node)) {
+        if let Some(to) = ret.filter(|&node| self.takes_back(node, root)) {
             self.cover.restores[0] += 1;
             self.cover.restores_past_modal += u64::from(self.below_modal(to, None));
             self.ask_restore(to, stale);
-        }
-    }
-
-    /// `Phases::hand_on`: a pop-up a modal's opening closed, with no exit,
-    /// its root unmounting with the focus in it, hands its return target
-    /// on as the weakest ask, unchecked.
-    pub(super) fn hand_on(&mut self, root: Key, ret: Option<Key>) {
-        let inside = self
-            .focus
-            .is_some_and(|node| self.mounted(node) && self.logically_in(node, root));
-        if let Some(ret) = ret.filter(|_| inside) {
-            self.cover.hand_ons += 1;
-            self.ask_restore(ret, false);
         }
     }
 
@@ -191,13 +176,19 @@ impl Pops {
         }
     }
 
-    /// `Phases::open_focus`: entry `i`'s opening placement is written. It
-    /// keeps the focus it finds, or the restore waiting, followed back
-    /// past the pop-ups on their way out, and an arm asks the focus into
-    /// its root (its pane takes none, and names none).
-    pub(super) fn open_focus(&mut self, i: usize) {
-        let live = self.focus.filter(|&node| self.mounted(node));
-        let mut ret = live.or_else(|| self.pending_restore());
+    /// `Phases::takes_back`: whether `node` can take the focus from the
+    /// pop-up rooted at `root`.
+    fn takes_back(&self, node: Key, root: Key) -> bool {
+        self.focusable(node)
+            && !self.logically_in(node, root)
+            && !self.below_modal(node, Some(root))
+            && !self.in_fading_root(node)
+    }
+
+    /// `Phases::past_closing`: `ret` followed back past the pop-ups on their
+    /// way out, and how many there were.
+    fn past_closing(&self, mut ret: Option<Key>) -> (Option<Key>, u64) {
+        let mut passed = 0;
         for _ in 0..MAX_POPUPS {
             let closing = ret.and_then(|node| {
                 self.list.iter().find(|e| {
@@ -208,8 +199,37 @@ impl Pops {
                 break;
             };
             ret = closing.ret;
-            self.cover.chased += u64::from(ret.is_some());
+            passed += 1;
         }
+        (ret, passed)
+    }
+
+    /// `Phases::asked_before`: the node an ask waits to give the focus to,
+    /// when that can take it back from entry `i`, rooted at `root`, and lies
+    /// in a modal pop-up or in one `i` is declared in.
+    fn asked_before(&self, i: usize, root: Key) -> Option<Key> {
+        let Ask::To(node) = self.asked else {
+            return None;
+        };
+        if !self.takes_back(node, root) {
+            return None;
+        }
+        let (j, top) = (self.host_entry(node)?, self.top_of(node)?);
+        let held = j != i && (self.list[j].pop.modal || self.logically_in(self.list[i].host, top));
+        held.then_some(node)
+    }
+
+    /// `Phases::open_focus`: entry `i`'s opening placement is written. It
+    /// keeps the node asked for, else the restore waiting, else the focus it
+    /// finds, followed back past the pop-ups on their way out, and an arm
+    /// asks the focus into its root (its pane takes none, and names none).
+    pub(super) fn open_focus(&mut self, i: usize) {
+        let asked = (self.list[i].root).and_then(|root| self.asked_before(i, root));
+        self.cover.asked_targets += u64::from(asked.is_some());
+        let restore = self.pending_restore().filter(|&node| self.mounted(node));
+        let live = self.focus.filter(|&node| self.mounted(node));
+        let (ret, passed) = self.past_closing(asked.or(restore).or(live));
+        self.cover.chased += u64::from(passed > 0 && ret.is_some());
         let e = &mut self.list[i];
         e.ret = ret;
         if let Some(root) = e.root.filter(|_| e.pop.arm.takes_focus()) {

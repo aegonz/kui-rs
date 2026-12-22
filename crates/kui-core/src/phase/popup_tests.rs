@@ -182,7 +182,7 @@ impl Body for Root {
                 let made = Arc::clone(&log);
                 anchor = Some(
                     inner
-                        .child_with(2, leaf_spec(), Panel::sized(ANCHOR), || {
+                        .child_with(2, anchor_spec(), Panel::sized(ANCHOR), || {
                             Leaf::new("anchor", &made)
                         })
                         .expect("the anchor"),
@@ -307,13 +307,17 @@ fn declare(
                 st: Some(st),
                 tick,
             };
-            let spec = if ACTS.with(std::cell::Cell::get).plain {
-                MountSpec {
+            let acts = ACTS.with(std::cell::Cell::get);
+            let spec = match (acts.plain, acts.entry) {
+                (true, _) => MountSpec {
                     flags: NodeFlags::POINTER,
                     ..MountSpec::new(LEAF)
-                }
-            } else {
-                leaf_spec()
+                },
+                (false, true) => MountSpec {
+                    flags: leaf_spec().flags | NodeFlags::BLUR_OUTSIDE,
+                    ..leaf_spec()
+                },
+                (false, false) => leaf_spec(),
             };
             let panel = content
                 .child_with(1, spec, panel, || Leaf::new("panel", &made))
@@ -379,6 +383,18 @@ fn leaf_spec() -> MountSpec {
     }
 }
 
+/// The anchor's: a leaf, or a button, which a click does not focus.
+fn anchor_spec() -> MountSpec {
+    if ACTS.with(std::cell::Cell::get).button {
+        MountSpec {
+            flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE,
+            ..MountSpec::new(LEAF)
+        }
+    } else {
+        leaf_spec()
+    }
+}
+
 thread_local! {
     /// What the test's leaves do beyond logging their presses: per test,
     /// since each runs on its own thread.
@@ -409,6 +425,12 @@ struct Acts {
     unmounts: Option<NodeId>,
     /// A panel logs the cause of a focus it gains.
     gains: bool,
+    /// A leaf logs a focus it loses.
+    loses: bool,
+    /// The anchor takes the focus, but not by a click: a button.
+    button: bool,
+    /// Pop-up panels are entry fields: `BLUR_OUTSIDE` too.
+    entry: bool,
     /// An `Enter` or a `Leave` is logged with whether the pointer's own
     /// input brought it ([`EventCx::hover_by_move`]).
     by_move: bool,
@@ -440,6 +462,9 @@ impl Acts {
         asks: None,
         unmounts: None,
         gains: false,
+        loses: false,
+        button: false,
+        entry: false,
         by_move: false,
         hears_next: false,
         flank: false,
@@ -603,6 +628,9 @@ impl Body for Leaf {
         let acts = ACTS.with(std::cell::Cell::get);
         if let (true, Event::FocusGained { by, .. }) = (acts.gains, event) {
             push(&self.log, format!("{} gained {by:?}", self.name));
+        }
+        if acts.loses && matches!(event, Event::FocusLost) {
+            push(&self.log, format!("{} lost", self.name));
         }
         let what = match event {
             Event::Down { .. } => "down",
@@ -1112,9 +1140,9 @@ fn tiers_order_the_roots() {
     assert_eq!(depth, 5, "its owner, the menu's panel, is at 4");
 }
 
-/// A Build of the owner that stops naming a pop-up closes it at once, with
-/// no event; one that names it again keeps the same root; another tier
-/// mounts a new root.
+/// A Build of the owner that stops naming a pop-up closes it, with no
+/// event, and it is gone at the re-test; one that names it again keeps the
+/// same root; another tier mounts a new root.
 #[test]
 fn the_owners_build_sweeps_what_it_stopped_naming() {
     let mut win = Win::new(Some([50.0, 50.0]), vec![Pop::new(1), Pop::new(2)]);
@@ -1124,23 +1152,18 @@ fn the_owners_build_sweeps_what_it_stopped_naming() {
     win.frame();
     assert_eq!(win.popup_roots(), roots, "named again: kept");
     win.set_pops(vec![Pop::new(2)]);
-    win.frame();
+    win.settle();
     assert_eq!(win.popup_roots(), [roots[1]], "1 closed at the Build's end");
     assert!(!win.phases.nodes().contains(roots[0]));
     assert!(win.take().iter().all(|line| !line.starts_with("dismiss")));
     let mut notice = Pop::new(2);
     notice.tier = Tier::Notice;
     win.set_pops(vec![notice]);
-    win.frame();
+    win.settle();
     assert_ne!(win.only_root(), roots[1], "another tier: a new root");
     win.set_pops(Vec::new());
-    win.frame();
+    win.settle();
     assert!(win.popup_roots().is_empty());
-    let holder = win.phases.nodes().node(win.holder()).expect("the holder");
-    assert!(
-        !holder.flags().contains(NodeFlags::POPUP_OWNER),
-        "an owner of none"
-    );
     assert_eq!(win.stats(), PopupStats::default());
 }
 
@@ -1811,7 +1834,7 @@ fn an_unnamed_pop_up_closes() {
             plant_if(phases, plant, Planted::PortalNotSwept);
         });
         win.set_pops(Vec::new());
-        win.frame();
+        win.settle();
         win.popup_roots().len()
     };
     assert_eq!(open(false), 0);
@@ -4471,8 +4494,8 @@ fn a_rect_moved_on_its_node_keeps_the_side_while_it_fits() {
 }
 
 /// A menu holding the focus swapped for a sheet in one Build hands its
-/// return target to the sheet, with no exit (the sweep's hand-on) and
-/// with one (the menu still mounted as the sheet opens).
+/// return target to the sheet, with an exit and without: it is still
+/// mounted as the sheet opens.
 #[test]
 fn a_menu_swapped_for_a_sheet_hands_on_its_return_target() {
     for exit in [0, 100] {
@@ -4722,6 +4745,8 @@ fn a_call_after_the_modals_waits_for_the_last_close() {
     }]);
     w.settle();
     assert_eq!(w.stats().open, 1, "the inner sheet closed");
+    // Its rows are taken off the drawing side.
+    w.frame();
     assert!(!w.phases.wants_frame(), "the outer one is still up");
     w.send(&[]);
     assert!(
@@ -4735,6 +4760,7 @@ fn a_call_after_the_modals_waits_for_the_last_close() {
     assert!(w.phases.wants_frame(), "the last close owes the call");
     w.send(&[]);
     assert_eq!(lines(&w.take(), "anchor deadline"), ["anchor deadline"]);
+    w.frame();
     assert!(!w.phases.wants_frame());
     w.send(&[]);
     assert!(lines(&w.take(), "anchor deadline").is_empty(), "once");
@@ -5001,4 +5027,484 @@ fn a_call_after_the_modals_waits_for_a_fading_sheet() {
     assert!(w.phases.wants_frame(), "its going owes the call");
     w.send_at(&[], after(start, 170));
     assert_eq!(lines(&w.take(), "anchor deadline"), ["anchor deadline"]);
+}
+
+/// How a pop-up that holds the focus closes, with no fade to see.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Unseen {
+    /// Its owner stops declaring it, in a Build.
+    ByState,
+    /// A key dismisses it.
+    ByKey,
+    /// A press outside, on an empty place.
+    ByPress,
+    /// The window loses the keys.
+    ByBlur,
+    /// By a key, with a fade declared and motion off.
+    MotionOff,
+    /// The same in a covered window.
+    Covered,
+    /// By its state, with a fade that a cover ends before any dispatch.
+    CoveredInFrame,
+}
+
+/// The node with the focus in a pop-up hears that it lost it before the
+/// pop-up unmounts, and before the node it goes back to hears that it has
+/// it, however the pop-up closes and with no fade as with one; the root's
+/// own dismissal comes before both.
+#[test]
+fn a_close_without_a_fade_tells_the_node_that_has_the_focus() {
+    use Unseen::{ByBlur, ByKey, ByPress, ByState, Covered, CoveredInFrame, MotionOff};
+    for how in [
+        ByState,
+        ByKey,
+        ByPress,
+        ByBlur,
+        MotionOff,
+        Covered,
+        CoveredInFrame,
+    ] {
+        let fades = matches!(how, MotionOff | Covered | CoveredInFrame);
+        let pop = Pop {
+            focus: Focus::Into,
+            dismiss: Dismiss::ANY_KEY
+                .with(Dismiss::OUTSIDE_PRESS)
+                .with(Dismiss::DEACTIVATE),
+            exit: if fades { 100 } else { 0 },
+            ..Pop::new(1)
+        };
+        let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+        let anchor = w.anchor();
+        w.phases.lease().focus(Some(anchor));
+        w.send(&[]);
+        w.set_pops(vec![pop]);
+        w.settle();
+        let root = w.only_root();
+        assert_eq!(w.focused(), Some(w.panel(root)), "{how:?}: control");
+        acts(|acts| (acts.gains, acts.loses) = (true, true));
+        w.take();
+        match how {
+            ByState => {
+                w.set_pops(vec![]);
+                w.settle();
+            }
+            ByKey => w.send(&press(Key::Character('a'))),
+            ByPress => w.send(&click(Point::new(900.0, 700.0))),
+            ByBlur => w.send(&[blur(BlurCause::Elsewhere)]),
+            MotionOff => {
+                w.phases.set_motion_mode(MotionMode::Off);
+                w.send(&press(Key::Character('a')));
+            }
+            Covered => {
+                w.phases.set_occluded(true);
+                w.send(&press(Key::Character('a')));
+            }
+            CoveredInFrame => {
+                w.set_pops(vec![]);
+                w.frame_at(false, Instant::now());
+                assert_eq!(w.stats().closing, 1, "control: it fades");
+                assert!(w.phases.wants_frame(), "control: and is not over");
+                w.phases.set_occluded(true);
+                w.send(&[]);
+            }
+        }
+        let log = w.take();
+        acts(|acts| *acts = Acts::NONE);
+        let told: Vec<&str> = (log.iter())
+            .map(String::as_str)
+            .filter(|line| {
+                line.starts_with("dismiss") || line.ends_with("lost") || line.contains("gained")
+            })
+            .collect();
+        let by_state = matches!(how, ByState | CoveredInFrame);
+        assert_eq!(told.len(), if by_state { 2 } else { 3 }, "{how:?}: {log:?}");
+        assert_eq!(
+            told[0].starts_with("dismiss"),
+            !by_state,
+            "{how:?}: {log:?}"
+        );
+        assert_eq!(
+            told[told.len() - 2..],
+            ["panel lost", "anchor gained Program"],
+            "{how:?}"
+        );
+        assert_eq!(w.focused(), Some(anchor), "{how:?}");
+        assert!(!w.phases.nodes().contains(root), "{how:?}: unmounted");
+        let stats = w.stats();
+        assert_eq!(
+            (stats.open, stats.owed, stats.closing),
+            (0, 0, 0),
+            "{how:?}"
+        );
+    }
+}
+
+/// A pop-up its owner's Build closed with no fade is not seen in that
+/// frame: its row hides it, and a FULL frame before the re-test hides it
+/// too. It unmounts at the re-test, or at a press that comes first, which
+/// reaches the page. One frame more takes its rows off the screen, and then
+/// the window is idle.
+#[test]
+fn a_close_without_a_fade_is_hidden_in_its_frame() {
+    for (full, pressed) in [(false, false), (true, false), (false, true)] {
+        let pop = Pop {
+            panel: [300.0, 300.0],
+            aim: Aim::Window(Edge::TopLeft),
+            ..Pop::new(1)
+        };
+        let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+        w.settle();
+        let root = w.only_root();
+        assert!(!w.frame(), "control: at rest");
+        w.set_pops(vec![]);
+        assert!(w.frame(), "the frame that closes it is shown");
+        assert_eq!(w.row0_opacity(root), Some(0.0), "hidden in it");
+        assert_eq!(w.stats().open, 0);
+        if full {
+            w.frame_with(true);
+            assert_eq!(w.row0_opacity(root), Some(0.0), "and in a FULL one");
+        }
+        assert!(w.phases.nodes().contains(root), "control: until then");
+        w.take();
+        if pressed {
+            w.send(&click(ON_ANCHOR));
+            let log = w.take();
+            assert!(log.contains(&"anchor down".to_owned()), "{log:?}");
+            assert!(lines(&log, "panel").is_empty(), "{log:?}");
+        } else {
+            w.phases.rehover(Instant::now());
+        }
+        assert!(!w.phases.nodes().contains(root), "unmounted");
+        assert!(w.phases.wants_frame(), "its rows are taken off the screen");
+        w.settle();
+        assert!(!w.phases.wants_frame(), "once");
+        assert!(!w.frame());
+    }
+}
+
+/// The pop-ups declared in one that closes without a fade go with it, the
+/// node with the focus in the innermost is told once, and the focus goes
+/// back to where it was before the outer one.
+#[test]
+fn a_close_without_a_fade_takes_the_pop_ups_in_it() {
+    let menu = Pop {
+        focus: Focus::Into,
+        dismiss: Dismiss::ANY_KEY,
+        sub: Some(Tier::Float),
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+    let anchor = w.anchor();
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    acts(|acts| {
+        acts.sub_focus = Focus::Into;
+        (acts.gains, acts.loses) = (true, true);
+    });
+    w.set_pops(vec![menu]);
+    w.settle();
+    w.settle();
+    let sub = w.panel(w.root_of(101));
+    assert_eq!(w.focused(), Some(sub), "control: in the submenu");
+    w.take();
+    w.send(&press(Key::Character('a')));
+    let log = w.take();
+    acts(|acts| *acts = Acts::NONE);
+    assert_eq!(lines(&log, "panel lost"), ["panel lost"], "{log:?}");
+    assert_eq!(w.focused(), Some(anchor));
+    assert!(w.popup_roots().is_empty());
+    let stats = w.stats();
+    assert_eq!((stats.open, stats.owed, stats.closing), (0, 0, 0));
+}
+
+/// A click on a button gives it no focus, so a pop-up it opened with
+/// nothing focused gives it none either: Space would press it again. Tab
+/// goes on from it. A button that had the focus has it back, and so has a
+/// node that a click focuses, when nothing had it.
+#[test]
+fn a_button_gets_only_a_focus_it_had() {
+    let pop = Pop {
+        focus: Focus::Into,
+        ..Pop::new(1)
+    };
+    for exit in [0, 100] {
+        for (button, had) in [(true, false), (true, true), (false, false)] {
+            acts(|acts| (acts.button, acts.flank) = (button, true));
+            let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+            let (anchor, after) = (w.anchor(), w.flanks().1);
+            if had {
+                w.phases.lease().focus(Some(anchor));
+                w.send(&[]);
+            }
+            w.set_pops(vec![Pop { exit, ..pop }]);
+            w.settle();
+            assert_eq!(w.focused(), Some(w.panel(w.only_root())), "control");
+            w.set_pops(vec![]);
+            w.settle();
+            let back = (had || !button).then_some(anchor);
+            assert_eq!(w.focused(), back, "button {button}, had {had}, {exit}");
+            w.send(&tab(false));
+            assert_eq!(w.focused(), Some(after), "Tab goes on from it");
+        }
+    }
+    acts(|acts| *acts = Acts::NONE);
+}
+
+/// Pop-ups opened by one write: the one over a sheet gives the focus back
+/// to the sheet's own first field, and a submenu to its menu; the one
+/// beside a menu to the page, since the focus never was in the menu; and
+/// one opened with a node of the page asked for gives it to that node.
+#[test]
+fn a_pop_up_opened_as_the_focus_moves_gives_it_back_where_it_went() {
+    let into = |key| Pop {
+        focus: Focus::Into,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(key)
+    };
+    let sheet = Pop {
+        modal: true,
+        tier: Tier::Modal,
+        ..into(1)
+    };
+    let focused_anchor = || {
+        let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+        let anchor = w.anchor();
+        w.phases.lease().focus(Some(anchor));
+        w.send(&[]);
+        w
+    };
+    // Beside the sheet, over it: an alert.
+    let alert = Pop {
+        modal: true,
+        tier: Tier::Modal,
+        ..into(2)
+    };
+    let mut w = focused_anchor();
+    w.set_pops(vec![sheet, alert]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.panel(w.root_of(2))), "control");
+    w.set_pops(vec![sheet]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.panel(w.root_of(1))), "the sheet's");
+    w.set_pops(vec![]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.anchor()), "and then the page's");
+    // Both closed by one write: past the sheet, to the page.
+    for exit in [0, 100] {
+        let mut w = focused_anchor();
+        w.set_pops(vec![Pop { exit, ..sheet }, Pop { exit, ..alert }]);
+        w.settle();
+        w.set_pops(vec![]);
+        w.settle();
+        assert_eq!(w.focused(), Some(w.anchor()), "exit {exit}: both at once");
+    }
+
+    // In a menu: its submenu.
+    acts(|acts| (acts.sub_focus, acts.sub_dismiss) = (Focus::Into, Dismiss::ANY_KEY));
+    let mut w = focused_anchor();
+    let menu = Pop {
+        sub: Some(Tier::Float),
+        ..into(1)
+    };
+    w.set_pops(vec![menu]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.panel(w.root_of(101))), "control");
+    w.send(&press(Key::Character('a')));
+    assert_eq!(w.keys(), [1], "control: the submenu alone closed");
+    assert_eq!(w.focused(), Some(w.panel(w.root_of(1))), "the menu's");
+    acts(|acts| *acts = Acts::NONE);
+
+    // Beside a menu: both go, and the page has its focus back.
+    let mut w = focused_anchor();
+    w.set_pops(vec![into(1), into(2)]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.panel(w.root_of(2))), "control");
+    w.set_pops(vec![]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.anchor()), "the page's, not the menu's");
+
+    // The app asks for a node of the page and opens one over it.
+    acts(|acts| acts.flank = true);
+    let mut w = focused_anchor();
+    let (before, _) = w.flanks();
+    w.phases.lease().focus(Some(before));
+    w.set_pops(vec![into(1)]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.panel(w.only_root())), "control");
+    w.set_pops(vec![]);
+    w.settle();
+    assert_eq!(w.focused(), Some(before), "the node asked for");
+    acts(|acts| *acts = Acts::NONE);
+}
+
+/// A press on an empty place closes a pop-up whose entry field has the
+/// focus: the press does not take the focus from that field to nowhere,
+/// and it goes back to the page's.
+#[test]
+fn a_press_on_nothing_that_closes_an_entry_field_gives_the_focus_back() {
+    acts(|acts| acts.entry = true);
+    for exit in [0, 100] {
+        let pop = Pop {
+            focus: Focus::Into,
+            dismiss: Dismiss::OUTSIDE_PRESS,
+            exit,
+            ..Pop::new(1)
+        };
+        let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+        let anchor = w.anchor();
+        w.phases.lease().focus(Some(anchor));
+        w.send(&[]);
+        w.set_pops(vec![pop]);
+        w.settle();
+        assert_eq!(w.focused(), Some(w.panel(w.only_root())), "control");
+        w.send(&click(Point::new(900.0, 700.0)));
+        assert_eq!(w.focused(), Some(anchor), "exit {exit}");
+    }
+    acts(|acts| *acts = Acts::NONE);
+}
+
+/// A pop-up opened with an ask waiting that will be refused, for a node
+/// under a sheet, gives the focus back to the node that has it.
+#[test]
+fn a_refused_ask_is_no_return_target() {
+    let sheet = Pop {
+        modal: true,
+        tier: Tier::Modal,
+        focus: Focus::Into,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(1)
+    };
+    acts(|acts| acts.sub_focus = Focus::Into);
+    let mut w = Win::new(Some([20.0, 20.0]), vec![sheet]);
+    w.settle();
+    let field = w.panel(w.root_of(1));
+    assert_eq!(w.focused(), Some(field), "control: in the sheet");
+    let page = w.anchor();
+    w.phases.lease().focus(Some(page));
+    w.set_pops(vec![Pop {
+        sub: Some(Tier::Float),
+        ..sheet
+    }]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.panel(w.root_of(101))), "control");
+    w.set_pops(vec![sheet]);
+    w.settle();
+    assert_eq!(w.focused(), Some(field), "back in the sheet");
+    acts(|acts| *acts = Acts::NONE);
+}
+
+/// A pop-up opened with nothing focused from a field, and swapped for
+/// another one: the second closes and the field has the focus, which the
+/// first one's close asked for.
+#[test]
+fn a_swapped_pop_up_keeps_the_field_it_was_opened_from() {
+    for exit in [0, 100] {
+        let first = Pop {
+            focus: Focus::Into,
+            exit,
+            ..Pop::new(1)
+        };
+        let next = Pop {
+            focus: Focus::Into,
+            aim: Aim::Window(Edge::Center),
+            ..Pop::new(2)
+        };
+        let mut w = Win::new(Some([20.0, 20.0]), vec![first]);
+        w.settle();
+        assert_eq!(w.focused(), Some(w.panel(w.root_of(1))), "control");
+        w.set_pops(vec![next]);
+        w.settle();
+        assert_eq!(w.focused(), Some(w.panel(w.root_of(2))), "control");
+        w.set_pops(vec![]);
+        w.settle();
+        assert_eq!(w.focused(), Some(w.anchor()), "exit {exit}");
+    }
+}
+
+/// A handler of the dismissal that unmounts the pop-up's root itself leaves
+/// it closed while its owner still names it, with a fade and without.
+#[test]
+fn a_root_unmounted_as_it_closes_stays_closed() {
+    for exit in [0, 100] {
+        let pop = Pop {
+            hears: false,
+            dismiss: Dismiss::ANY_KEY,
+            exit,
+            ..Pop::new(1)
+        };
+        let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+        w.settle();
+        let root = w.only_root();
+        acts(|acts| acts.unmounts = Some(root));
+        w.send(&press(Key::Character('a')));
+        acts(|acts| acts.unmounts = None);
+        assert!(!w.phases.nodes().contains(root), "control");
+        w.tick();
+        w.settle();
+        assert!(w.popup_roots().is_empty(), "exit {exit}: still closed");
+        assert_eq!(w.stats().latched, 1, "exit {exit}");
+    }
+}
+
+/// A submenu with the focus goes with its menu as a modal that keeps the
+/// focus out takes their place, before it heard of its own dismissal: its
+/// node hears that it lost the focus all the same.
+#[test]
+fn a_submenu_closed_with_its_menu_by_a_modal_is_told() {
+    let menu = Pop {
+        sub: Some(Tier::Float),
+        ..Pop::new(1)
+    };
+    let modal = Pop {
+        modal: true,
+        tier: Tier::Modal,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(2)
+    };
+    acts(|acts| acts.sub_focus = Focus::Into);
+    let mut w = Win::new(Some([20.0, 20.0]), vec![menu]);
+    w.settle();
+    w.settle();
+    assert_eq!(w.focused(), Some(w.panel(w.root_of(101))), "control");
+    acts(|acts| acts.loses = true);
+    w.take();
+    w.set_pops(vec![modal]);
+    w.settle();
+    w.send(&[]);
+    let log = w.take();
+    acts(|acts| *acts = Acts::NONE);
+    assert_eq!(lines(&log, "panel lost"), ["panel lost"], "{log:?}");
+    assert_eq!(w.focused(), None);
+    assert_eq!(w.keys(), [2], "the modal alone");
+}
+
+/// A press held in a pop-up that closes without a fade is cancelled, by a
+/// key and by the app's state: its node hears it, and its release fires
+/// nothing.
+#[test]
+fn a_press_held_in_a_pop_up_closed_without_a_fade_is_cancelled() {
+    acts(|acts| acts.more = true);
+    for by_key in [true, false] {
+        let pop = Pop {
+            dismiss: Dismiss::ANY_KEY,
+            ..Pop::new(1)
+        };
+        let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+        w.settle();
+        let at = in_panel(&w, w.only_root());
+        w.send(&[down(at.x, at.y)]);
+        w.take();
+        if by_key {
+            w.send(&press(Key::Character('a')));
+        } else {
+            w.set_pops(vec![]);
+            w.settle();
+        }
+        w.send(&[up(at.x, at.y)]);
+        let log = w.take();
+        assert_eq!(lines(&log, "panel cancel").len(), 1, "{by_key}: {log:?}");
+        assert!(lines(&log, "panel up").is_empty(), "{by_key}: {log:?}");
+        assert!(w.popup_roots().is_empty());
+    }
+    acts(|acts| *acts = Acts::NONE);
 }

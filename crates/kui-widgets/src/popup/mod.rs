@@ -259,9 +259,9 @@ impl<S, M, E> Popup<S, M, E> {
     /// Tab and Shift-Tab close it and step the focus nowhere: its
     /// `on_dismiss` hears [`Reason::Key`] with the step in
     /// [`Dismissed::tab`], and the focus goes back to its return target (or
-    /// else its anchor), for its owner to move on (a table's pick list
-    /// hands Tab back to the table, which opens the next cell). In place of
-    /// a menu's step on from its anchor. A Tab its content took, or one that
+    /// else its anchor, if a click focuses it), for its owner to move on (a
+    /// table's pick list hands Tab back to the table, which opens the next
+    /// cell). In place of a menu's step on from its anchor. A Tab its content took, or one that
     /// closed it some other way first (a pick), hands back no step; a
     /// pop-up that took no focus hears no Tab.
     #[must_use]

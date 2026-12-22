@@ -40,11 +40,7 @@
 //! for an owned-state write, and names nothing there. The quiet unmounts
 //! the table makes are outside the retired-id and freed-row checks. The
 //! draws never re-declare an entry whose content holds a modal (the fresh
-//! window could not open the modal before its host's new root). The
-//! model hands a return target on ([`Cover::hand_ons`]), but no run gives
-//! the focus back to one: a core that handed none on passes every seed,
-//! and the core's own pop-up tests check that restore
-//! (`a_menu_swapped_for_a_sheet_hands_on_its_return_target`).
+//! window could not open the modal before its host's new root).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -972,7 +968,7 @@ pub struct Cover {
     pub nested: [u64; 2],
     /// Entries removed with their owner.
     pub orphans: u64,
-    /// Hosted pop-ups closed at once.
+    /// Hosted pop-ups closed with their hosts.
     pub hosted_closes: u64,
     /// Steps that ended with an owner flag set and no entry of its open.
     pub stale_flags: u64,
@@ -1021,8 +1017,10 @@ pub struct Cover {
     pub chased: u64,
     /// Restores asked to a node below the closing pop-up, a modal one.
     pub restores_past_modal: u64,
-    /// Return targets a pop-up a modal's opening closed handed on.
-    pub hand_ons: u64,
+    /// Closes with no exit to play of a pop-up that had the focus.
+    pub at_once: u64,
+    /// Openings whose return target was a node only asked for.
+    pub asked_targets: u64,
 }
 
 /// The model's pop-up table, beside the [`Reference`]'s nodes.
@@ -1254,11 +1252,6 @@ impl Pops {
             .is_some_and(|i| self.list[i].life.fading())
     }
 
-    /// Whether entry `i`, closing now, plays an exit.
-    fn will_fade(&self, i: usize) -> bool {
-        self.exit_of(i).is_some()
-    }
-
     /// The exit entry `i` plays, closing now, as kui-core plans it: from
     /// the pose drawn, never nearer rest than it, for the share of its
     /// length left; none when nothing is drawn or nothing is left.
@@ -1305,43 +1298,45 @@ impl Pops {
         }
     }
 
-    /// Entry `i` starts its exit as `life`, from the pose drawn, its input
-    /// given up already when `retired` (a dismissal's); the pop-ups
-    /// declared in its tree close with it.
-    fn start_fade(&mut self, i: usize, life: Life, retired: bool) {
-        let exit = self.exit_of(i).unwrap_or(Move::REST);
+    /// Entry `i` closes as `life`, its exit played from the pose drawn, or
+    /// over at once with none to play, its input given up already when
+    /// `retired` (a dismissal's); the pop-ups declared in its tree close
+    /// with it.
+    fn start_exit(&mut self, i: usize, life: Life, retired: bool) {
+        let drawn = self.list[i].drawn;
+        let exit = self.exit_of(i);
+        let plays = exit.is_some();
+        let focused = (self.focus.zip(self.list[i].root))
+            .is_some_and(|(node, root)| self.logically_in(node, root));
+        self.cover.at_once += u64::from(!plays && focused);
+        let exit = exit.unwrap_or(Move {
+            from: drawn,
+            to: drawn,
+            ..Move::REST
+        });
         let e = &mut self.list[i];
         e.life = life;
         e.retired = retired;
-        self.cover.cut_enters += u64::from(!e.motion.done);
+        self.cover.cut_enters += u64::from(plays && !e.motion.done);
         e.motion = exit;
         if life == Life::Closing {
-            self.cover.closing += 1;
+            self.cover.closing += u64::from(plays);
         } else {
-            self.cover.exiting += 1;
+            self.cover.exiting += u64::from(plays);
         }
         if let Some(root) = self.list[i].root {
             self.close_hosted(root);
         }
     }
 
-    /// The open pop-ups declared in `root`'s tree close: each fades as
-    /// exiting, or goes at once.
+    /// The open pop-ups declared in `root`'s tree close, as exiting.
     fn close_hosted(&mut self, root: Key) {
         loop {
             let Some(j) = (0..self.list.len()).find(|&j| self.hosted_open(j, root)) else {
                 return;
             };
-            if self.will_fade(j) {
-                self.start_fade(j, Life::Exiting, false);
-                continue;
-            }
-            let e = self.list.remove(j);
             self.cover.hosted_closes += 1;
-            if let Some(inner) = e.root {
-                self.close_hosted(inner);
-                self.unmount_root(inner);
-            }
+            self.start_exit(j, Life::Exiting, false);
         }
     }
 
@@ -1553,42 +1548,31 @@ impl Pops {
                 self.list[i].life = Life::Exiting;
                 continue;
             }
-            let root = e.root.filter(|_| e.life != Life::Latched);
-            if let Some(root) = root {
-                // A modal's opening closed it: what it took is below that
-                // modal, and it gives nothing back.
-                let gives = e.life != Life::Owed(Why::Modal);
-                if gives {
-                    self.restore_focus(i, root);
-                }
-                if self.will_fade(i) {
-                    self.start_fade(i, Life::Exiting, false);
-                    continue;
-                }
-                if !gives {
-                    self.hand_on(root, e.ret);
-                }
+            if e.life == Life::Latched {
+                self.list.remove(i);
+                continue;
             }
-            self.list.remove(i);
-            if let Some(root) = root {
-                self.close_hosted(root);
-                self.unmount_root(root);
+            // A modal's opening closed it: what it took is below that modal,
+            // and it gives nothing back.
+            if e.life != Life::Owed(Why::Modal)
+                && let Some(root) = e.root
+            {
+                self.restore_focus(i, root);
             }
+            self.start_exit(i, Life::Exiting, false);
         }
         if !self.list.iter().any(|e| e.owner == owner) {
             self.flagged.remove(&owner);
         }
     }
 
-    /// The dispatch, after kui-app's re-test: fades drawn to their end
-    /// unmount, then each owed dismissal is delivered in table order (the
-    /// pop-up asks the focus back, then fades and gives up its input, or is
-    /// latched and unmounts), then the fades done settle again. The focus
-    /// ask waiting is taken after each of the three.
+    /// The dispatch, after kui-app's re-test: exits that are over unmount,
+    /// then each owed dismissal is delivered in table order (the pop-up asks
+    /// the focus back, starts its exit and gives up its input), then the
+    /// exits that are over settle again. The focus ask waiting is taken
+    /// after the deliveries, and each time before the roots unmount.
     fn dispatch(&mut self) {
-        self.retire_fading();
-        self.settle_done();
-        self.take_asked();
+        self.settle_exits();
         let delivers = self.list.iter().any(|e| matches!(e.life, Life::Owed(_)));
         while let Some(i) = self
             .list
@@ -1601,30 +1585,24 @@ impl Pops {
             {
                 self.restore_focus(i, root);
             }
-            if let Some(root) = root.filter(|_| self.will_fade(i)) {
-                self.start_fade(i, Life::Closing, true);
-                self.retire(root);
-                continue;
-            }
-            self.list[i].life = Life::Latched;
-            self.list[i].root = None;
-            self.cover.latches += 1;
+            self.start_exit(i, Life::Closing, true);
             if let Some(root) = root {
-                self.close_hosted(root);
-                self.unmount_root(root);
+                self.retire(root);
             }
         }
         if delivers {
             self.take_asked();
         }
-        self.retire_fading();
-        self.settle_done();
-        self.take_asked();
+        self.settle_exits();
     }
 
-    /// Each fade a frame drew to its end: a closing one latches, an
-    /// exiting one goes, and its root unmounts.
-    fn settle_done(&mut self) {
+    /// `Phases::settle_exits`: each exit not yet retired gives up its
+    /// input, the focus ask waiting is taken, and each that is over goes: a
+    /// closing one latches, an exiting one leaves the table, and its root
+    /// unmounts.
+    fn settle_exits(&mut self) {
+        self.retire_fading();
+        self.take_asked();
         while let Some(i) = self
             .list
             .iter()
@@ -1633,6 +1611,7 @@ impl Pops {
             let root = self.list[i].root.take();
             if self.list[i].life == Life::Closing {
                 self.list[i].life = Life::Latched;
+                self.cover.latches += 1;
             } else {
                 self.list.remove(i);
             }
@@ -2015,18 +1994,23 @@ impl Reference {
             if !matches!(e.life, Life::Owed(_)) || e.root.is_none() {
                 continue;
             }
-            let fades = pops.will_fade(i);
+            let fades = pops.exit_of(i).is_some();
             if (e.hid || fades) && !full {
                 continue;
             }
             pops.wrote = true;
             pops.list[i].hid = !fades;
+            if !fades {
+                pops.list[i].drawn.opacity = 0.0;
+            }
         }
         let step = pops.step;
         for e in &mut pops.list {
             let entering = e.life == Life::Open && !e.motion.done;
             let fading = e.life.fading();
-            if !(entering || fading) || (e.motion.done && !full) || e.root.is_none() {
+            // Closed in this frame's Build with no exit to play: hidden now.
+            let owed = fading && e.motion.done && e.drawn.shown()[0] != 0;
+            if !(entering || fading) || (e.motion.done && !owed && !full) || e.root.is_none() {
                 continue;
             }
             let end = if fading {
@@ -2061,12 +2045,11 @@ impl Reference {
                 e.motion = Move::REST;
             }
         }
-        // The re-test after the present: the fades retire and those done
-        // unmount, the ask waiting lands, then the full path's focus
+        // The re-test after the present: the exits retire, the ask waiting
+        // lands and those that are over unmount, then the full path's focus
         // checks, and the ask again.
         pops.after_present = true;
-        pops.retire_fading();
-        pops.settle_done();
+        pops.settle_exits();
         pops.after_present = false;
         pops.take_asked();
         pops.check_live();
@@ -2575,7 +2558,7 @@ fn draw_pop(rng: &mut Rng, reference: &Reference, key: Key, host: Option<Arm>) -
 
 /// `pop` drawn as `arm`: its preset's rules over the generic draws. Half
 /// an arm's exits are none, so that one closed by a sheet's opening can
-/// go at once and hand its return target on.
+/// have its exit over at once.
 fn dress(pop: Pop, arm: Arm, side: &mut Rng) -> Pop {
     let exit = if side.chance(50) { 0 } else { pop.exit };
     match arm {
@@ -2717,8 +2700,7 @@ fn focused_decl(reference: &Reference) -> Option<(Key, Decl)> {
 
 /// The entry that declares the pop-up holding the focus swapped for a
 /// sheet in one Build (a popover's item that opens a sheet): the sheet's
-/// opening closes it, and one with no exit goes at once and hands its
-/// return target on (`Phases::hand_on`).
+/// opening closes it and takes over its return target.
 fn draw_swap(rng: &mut Rng, reference: &Reference) -> Option<Op> {
     let (owner, gone) = focused_decl(reference)?;
     let decls = &reference.pops.decls[&owner];
