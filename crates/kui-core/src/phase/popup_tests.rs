@@ -5251,9 +5251,9 @@ fn a_button_gets_only_a_focus_it_had() {
 }
 
 /// Pop-ups opened by one write: the one over a sheet gives the focus back
-/// to the sheet's own first field, and a submenu to its menu; the one
-/// beside a menu to the page, since the focus never was in the menu; and
-/// one opened with a node of the page asked for gives it to that node.
+/// to the sheet's own first field, a submenu to its menu, and the one
+/// beside a menu to that menu while it is open; and one opened with a node
+/// of the page asked for gives it to that node.
 #[test]
 fn a_pop_up_opened_as_the_focus_moves_gives_it_back_where_it_went() {
     let into = |key| Pop {
@@ -5333,14 +5333,22 @@ fn a_pop_up_opened_as_the_focus_moves_gives_it_back_where_it_went() {
     assert_eq!(w.focused(), Some(w.panel(w.root_of(1))), "the menu's");
     acts(|acts| *acts = Acts::NONE);
 
-    // Beside a menu: both go, and the page has its focus back.
-    let mut w = focused_anchor();
-    w.set_pops(vec![into(1), into(2)]);
-    w.settle();
-    assert_eq!(w.focused(), Some(w.panel(w.root_of(2))), "control");
-    w.set_pops(vec![]);
-    w.settle();
-    assert_eq!(w.focused(), Some(w.anchor()), "the page's, not the menu's");
+    // Beside a menu: that one, while it is open; then, or with both gone at
+    // once, the page's.
+    for one_by_one in [true, false] {
+        let mut w = focused_anchor();
+        w.set_pops(vec![into(1), into(2)]);
+        w.settle();
+        assert_eq!(w.focused(), Some(w.panel(w.root_of(2))), "control");
+        if one_by_one {
+            w.set_pops(vec![into(1)]);
+            w.settle();
+            assert_eq!(w.focused(), Some(w.panel(w.root_of(1))), "the menu's");
+        }
+        w.set_pops(vec![]);
+        w.settle();
+        assert_eq!(w.focused(), Some(w.anchor()), "the page's");
+    }
 
     // The app asks for a node of the page and opens one over it.
     acts(|acts| acts.flank = true);
@@ -5415,6 +5423,44 @@ fn a_refused_ask_is_no_return_target() {
     w.settle();
     assert_eq!(w.focused(), Some(field), "back where it was");
     acts(|acts| *acts = Acts::NONE);
+}
+
+/// An alert closed in the frame that marks its sheet for closing (the
+/// window's new size): the focus goes to the page at once, and the sheet's
+/// field does not have it for a moment in between.
+#[test]
+fn a_close_gives_no_focus_into_a_pop_up_owed_its_dismissal() {
+    let sheet = Pop {
+        focus: Focus::Into,
+        aim: Aim::Window(Edge::Center),
+        dismiss: Dismiss::RESIZE,
+        ..Pop::new(1)
+    };
+    let upper = Pop {
+        dismiss: Dismiss::NONE,
+        ..Pop { key: 2, ..sheet }
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+    let anchor = w.anchor();
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    w.set_pops(vec![sheet]);
+    w.settle();
+    w.set_pops(vec![sheet, upper]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.panel(w.root_of(2))), "control");
+    acts(|acts| acts.gains = true);
+    w.take();
+    w.phases.set_viewport(900, 700, 1.0);
+    w.set_pops(vec![sheet]);
+    w.frame();
+    assert_eq!(w.stats().owed, 1, "control: the lower one is marked");
+    w.phases.rehover(Instant::now());
+    w.send(&[]);
+    let log = w.take();
+    acts(|acts| *acts = Acts::NONE);
+    assert_eq!(w.focused(), Some(anchor));
+    assert!(lines(&log, "panel gained").is_empty(), "{log:?}");
 }
 
 /// Two pop-ups of different owners closed by one write, the upper one's

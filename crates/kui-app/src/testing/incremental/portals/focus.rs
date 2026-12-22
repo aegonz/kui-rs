@@ -6,8 +6,8 @@
 //! The oracle sends no input and asks no focus, so only the pop-ups move
 //! it, and only to an arm's root or to none (see [`Arm`](super::Arm)):
 //! - an arm's opening placement keeps the node asked for (by a pop-up
-//!   opened before it in the same frame, a modal one or one it is declared
-//!   in, where that can take the focus), else the restore waiting, else the
+//!   opened before it in the same frame, where that can take the focus),
+//!   else the restore waiting, else the
 //!   focus it finds, followed back past the pop-ups on their way out, as
 //!   its return target, and asks the focus into its root. Every ask waits for
 //!   the next take: in the dispatch (after its dismissals, and as its
@@ -206,18 +206,12 @@ impl Pops {
     }
 
     /// `Phases::asked_before`: the node an ask waits to give the focus to,
-    /// when that can take it back from entry `i`, rooted at `root`, and lies
-    /// in a modal pop-up or in one `i` is declared in.
-    fn asked_before(&self, i: usize, root: Key) -> Option<Key> {
-        let Ask::To(node) = self.asked else {
-            return None;
-        };
-        if !self.takes_back(node, root) {
-            return None;
+    /// when that can take it back from the pop-up rooted at `root`.
+    fn asked_before(&self, root: Key) -> Option<Key> {
+        match self.asked {
+            Ask::To(node) => Some(node).filter(|&node| self.takes_back(node, root)),
+            _ => None,
         }
-        let (j, top) = (self.host_entry(node)?, self.top_of(node)?);
-        let held = j != i && (self.list[j].pop.modal || self.logically_in(self.list[i].host, top));
-        held.then_some(node)
     }
 
     /// `Phases::open_focus`: entry `i`'s opening placement is written. It
@@ -225,7 +219,7 @@ impl Pops {
     /// finds, followed back past the pop-ups on their way out, and an arm
     /// asks the focus into its root (its pane takes none, and names none).
     pub(super) fn open_focus(&mut self, i: usize) {
-        let asked = (self.list[i].root).and_then(|root| self.asked_before(i, root));
+        let asked = (self.list[i].root).and_then(|root| self.asked_before(root));
         self.cover.asked_targets += u64::from(asked.is_some());
         let restore = self.pending_restore().filter(|&node| self.mounted(node));
         let live = self.focus.filter(|&node| self.mounted(node));

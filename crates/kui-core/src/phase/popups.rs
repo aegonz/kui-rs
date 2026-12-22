@@ -2593,7 +2593,8 @@ impl Phases {
         if !inside {
             return;
         }
-        // One in a pop-up owed its dismissal is followed back from there.
+        // One in a pop-up owed its dismissal is followed back from there: the
+        // focus makes no detour through what is about to close.
         let (ret, _) = self.past_closing(ret);
         let takes = |node: NodeId| self.takes_back(node, root);
         // Such a restore is stale, and so is one for a node in another
@@ -2649,23 +2650,14 @@ impl Phases {
         (ret, last)
     }
 
-    /// The node the focus is on its way to as pop-up `i`, rooted at `root`,
-    /// opens, for `i` to give it back to: the first field of a sheet that
-    /// opened in the same frame, or a node the app asked for before. `None`
-    /// when no such ask waits, when that node could not take the focus back
-    /// (the ask will be refused, or it lies in a pop-up that closes), or when
-    /// the ask is into a pop-up beside `i` that `i` may close or outlive,
-    /// where the focus never was: one neither modal nor holding `i`'s host.
-    fn asked_before(&self, i: usize, root: NodeId) -> Option<NodeId> {
-        let tree = &self.tree;
-        let node = (self.pending_focus()).filter(|&node| self.takes_back(node, root))?;
-        let popups = tree.popups()?;
-        let host = popups.list[i].host;
-        let top = tree.table.ancestors(node).last().unwrap_or(node);
-        let held = popups
-            .by_root(top)
-            .is_none_or(|j| j != i && (popups.list[j].spec.modal || tree.logically_in(host, top)));
-        held.then_some(node)
+    /// The node the focus is on its way to as a pop-up rooted at `root` opens,
+    /// for it to give the focus back to: the first field of a pop-up that
+    /// opened before it in the same frame, or a node the app asked for.
+    /// `None` when no such ask waits, or when that node could not take the
+    /// focus back: the ask will be refused, or it lies in a pop-up that
+    /// closes.
+    fn asked_before(&self, root: NodeId) -> Option<NodeId> {
+        (self.pending_focus()).filter(|&node| self.takes_back(node, root))
     }
 
     /// Pop-up `i`'s opening placement is written: it keeps the focus as
@@ -2684,7 +2676,7 @@ impl Phases {
             .filter(|&node| self.tree.table.contains(node));
         // A close's restore that waits says where the focus goes from there.
         let restore = (self.pending_restore()).filter(|&node| self.tree.table.contains(node));
-        let (ret, closing) = self.past_closing((self.asked_before(i, root)).or(restore).or(live));
+        let (ret, closing) = self.past_closing((self.asked_before(root)).or(restore).or(live));
         let closing_root = closing.map(|(root, _)| root);
         let closing_took = closing.is_some_and(|(_, took)| took);
         if let Some(popups) = self.tree.popups_mut() {
