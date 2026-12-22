@@ -80,6 +80,14 @@ impl HistoryLimits {
         groups: 256,
         bytes: 1 << 20,
     };
+
+    /// The most groups, and the bytes that as many edits of one character
+    /// need in the arena: its dead prefix moves out once it is half
+    /// ([`TextHistory::evict`]), after the next edit's bytes went in.
+    fn first_room(self) -> (usize, usize) {
+        let groups = usize::from(self.groups.max(1));
+        (groups, (2 * groups + 1) * char::MAX.len_utf8())
+    }
 }
 
 impl Default for HistoryLimits {
@@ -237,16 +245,39 @@ impl TextHistory {
         }
     }
 
-    /// Reserve room for a first run of edits (256 bytes and 16 groups),
-    /// unless it has room already: a field calls it when it first takes the
-    /// focus, so its first keystrokes allocate nothing.
+    /// Reserve room for every group its limits let it keep, and for the
+    /// bytes of as many edits of one character: about 16 KiB with
+    /// [`HistoryLimits::DEFAULT`]. A user who types and corrects one
+    /// character at a time makes a group with each: the history never grows
+    /// after this for them, however many there are, and only for longer runs
+    /// and pastes. A history that has the room allocates nothing.
     pub fn reserve_first(&mut self) {
-        if self.arena.capacity() == 0 {
-            self.arena.reserve(256);
+        let (groups, bytes) = self.limits.first_room();
+        self.arena.reserve(bytes.saturating_sub(self.arena.len()));
+        self.entries
+            .reserve(groups.saturating_sub(self.entries.len()));
+    }
+
+    /// Whether it has any storage.
+    pub fn has_storage(&self) -> bool {
+        self.arena.capacity() > 0 || self.entries.capacity() > 0
+    }
+
+    /// End this history and pass its storage on to another text's: an empty
+    /// history, with what was typed here overwritten. `None` when it has no
+    /// storage, or when a long text made it grow far past
+    /// [`Self::reserve_first`]'s room: that is freed.
+    pub fn pass_on(&mut self) -> Option<Self> {
+        let mut spent = std::mem::replace(self, Self::new(self.limits));
+        let (_, bytes) = spent.limits.first_room();
+        if !spent.has_storage() || spent.arena.capacity() > 8 * bytes {
+            return None;
         }
-        if self.entries.capacity() == 0 {
-            self.entries.reserve(16);
-        }
+        spent.clear();
+        // Bytes past the arena's end are earlier typing, so all of it.
+        spent.arena.resize(spent.arena.capacity(), 0);
+        spent.arena.clear();
+        Some(spent)
     }
 
     /// Whether the newest group was opened by a recorded edit and has no

@@ -35,10 +35,12 @@
 //! each of several keys in one batch is answered by the report the one
 //! before it left, as if the menu were composed between them.
 
+use std::cell::Cell;
+
 use kui_core::input::{Command, Handled};
 use kui_core::phase::{EventCx, Lease};
 use kui_core::undo::{TextUndo, Tier};
-use kui_text::edit::{Applied, Recording, TextHistory, UndoKind};
+use kui_text::edit::{Applied, HistoryLimits, Recording, TextHistory, UndoKind};
 
 use super::{FieldValue, Mark};
 
@@ -204,11 +206,23 @@ impl Typing {
     }
 }
 
+thread_local! {
+    /// The storage of the history that ended last, empty, for the next field
+    /// that takes the focus. A window's events run on a thread of its own, so
+    /// a window has one, however many fields it has.
+    ///
+    /// It goes on only as a field is left ([`History::blurred`]). A field that
+    /// keeps its history while another one has the focus keeps its storage
+    /// too, and the other one makes its own.
+    static SPARE: Cell<Option<TextHistory>> = const { Cell::new(None) };
+}
+
 /// A plain text field's edit history (design 2.1 §3.3), in the field's
 /// body: the [`TextHistory`] of its value's buffer, and what ties it to the
-/// window's undo order. A field reserves it as it first takes the focus,
-/// and a single-line field drops it on blur, as a Mac text field's undo
-/// ends when its editing does.
+/// window's undo order. A single-line field drops it on blur, as a Mac text
+/// field's undo ends when its editing does, so only the field that has the
+/// focus needs its storage: it takes it as it gains the focus and leaves it
+/// to the next one ([`SPARE`]).
 #[derive(Debug)]
 pub(crate) struct History {
     history: TextHistory,
@@ -229,7 +243,7 @@ pub(crate) struct History {
 impl Default for History {
     fn default() -> Self {
         Self {
-            history: TextHistory::new(kui_text::edit::HistoryLimits::DEFAULT),
+            history: TextHistory::new(HistoryLimits::DEFAULT),
             expects: Mark::default(),
             redo_epoch: 0,
             carried: None,
@@ -242,8 +256,19 @@ impl History {
     /// (empty, as a blur left it) has room for a first run of typing and
     /// sees the value's mark.
     pub(crate) fn focused(&mut self, now: Now) {
-        self.history.reserve_first();
+        self.take_storage();
         self.expects = now.mark;
+    }
+
+    /// Go on with the storage the last field left, with room for a user who
+    /// types and corrects character by character.
+    fn take_storage(&mut self) {
+        if !self.history.has_storage()
+            && let Some(spare) = SPARE.take()
+        {
+            self.history = spare;
+        }
+        self.history.reserve_first();
     }
 
     /// Drop the history if the value changed behind it: `mark`, its mark
@@ -258,6 +283,14 @@ impl History {
         let held = !self.is_empty();
         self.drop_all();
         held
+    }
+
+    /// Leave the storage to the next field that takes the focus.
+    fn leave_storage(&mut self) {
+        debug_assert!(self.is_empty(), "the next field would undo this one's");
+        if let Some(spare) = self.history.pass_on() {
+            SPARE.set(Some(spare));
+        }
     }
 
     /// Drop the groups and the carried stamp, keeping the storage.
@@ -420,9 +453,8 @@ impl History {
     /// Undo for that typing ([`Self::command`]).
     pub(crate) fn carry(&mut self, cx: &mut EventCx<'_>, stamp: Option<u64>, now: Now) {
         self.drop_all();
-        // Room for the first run of typing, as a field that takes the focus
-        // has (a password field held none).
-        self.history.reserve_first();
+        // As a field that takes the focus: a password field held none.
+        self.take_storage();
         self.expects = now.mark;
         self.carried = stamp;
         cx.set_text_undo(self.text_undo(now.composing));
@@ -447,6 +479,7 @@ impl History {
             self.drop_all();
             cx.set_text_undo(self.text_undo(false));
         }
+        self.leave_storage();
     }
 
     /// The field was bound to another state (a rebind): what it held is
@@ -527,7 +560,26 @@ pub(crate) enum Answer {
 
 #[cfg(test)]
 mod tests {
-    use super::{History, Mark, TextUndo};
+    use super::{History, Mark, SPARE, TextUndo};
+
+    /// The history's storage goes from field to field with the focus. One
+    /// that held what was typed before its field became a password field is
+    /// freed, and goes to no other.
+    #[test]
+    fn the_storage_goes_on_but_not_a_password_fields() {
+        let mut first = History::default();
+        assert!(!first.history.has_storage(), "until it has the focus");
+        first.take_storage();
+        first.leave_storage();
+        assert!(!first.history.has_storage());
+        let spare = || SPARE.replace(None).is_some();
+        assert!(spare(), "it waits for the next field");
+
+        first.take_storage();
+        let _ = first.hide();
+        first.leave_storage();
+        assert!(!spare());
+    }
 
     /// With nothing to answer for, a field's report is the empty one,
     /// whatever value it saw and whenever it last undid, so it composes no

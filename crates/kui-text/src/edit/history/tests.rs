@@ -552,7 +552,12 @@ fn a_backspace_costs_the_same_after_any_deleted_selection() {
                 let mut rig = Rig::new(&"x".repeat(selected + 2));
                 rig.select(1, selected + 1);
                 rig.delete(EditDirection::Backward, 1);
-                rig.history.arena.reserve(64);
+                // The arena's tail is written once before: the system hands
+                // out a fresh page at the first write to it, and that would
+                // be counted, now and then, after the large selection only.
+                let len = rig.history.arena.len();
+                rig.history.arena.resize(len + 64, 1);
+                rig.history.arena.truncate(len);
                 let before = CpuReading::start();
                 rig.delete(EditDirection::Backward, 1);
                 let spent = CpuReading::end().since(before).thread_instructions;
@@ -790,6 +795,63 @@ fn it_allocates_on_demand_and_keeps_its_capacity() {
         (history.arena.capacity(), history.entries.capacity()),
         reserved
     );
+}
+
+/// A user who corrects one character over and over opens a group with each
+/// key. A history with its room allocates for none of them, past its group
+/// limit and through many compactions, also where a character is four bytes
+/// long.
+#[test]
+fn correcting_one_character_over_and_over_never_grows_it() {
+    for (before, typed) in [("", "e"), ("", "\u{1F600}"), ("abc", "\u{1F600}")] {
+        let mut rig = Rig::new("Not");
+        rig.history.reserve_first();
+        rig.select(3, 3);
+        // One-byte groups first, so the bytes meet the arena's end askew.
+        for c in before.chars() {
+            let _ = rig.edit(insert(c.encode_utf8(&mut [0; 4])), Paste);
+        }
+        let room = |rig: &Rig| (rig.history.arena.capacity(), rig.history.entries.capacity());
+        let reserved = room(&rig);
+        for _ in 0..2_000 {
+            rig.typed(typed);
+            rig.delete(EditDirection::Backward, 1);
+        }
+        assert_eq!(rig.history.entries.len(), 256, "each a group of its own");
+        assert_eq!(room(&rig), reserved, "{before:?} {typed}");
+        // The control: a longer text does.
+        let _ = rig.edit(insert(&"x".repeat(reserved.0 + 1)), Paste);
+        assert_ne!(room(&rig), reserved, "{before:?} {typed}");
+    }
+}
+
+/// A history passes on its room and nothing of its text. One that a long
+/// text made grow passes on nothing.
+#[test]
+fn a_history_passes_on_its_room_and_not_its_text() {
+    const SECRET: &str = "correct horse";
+    let mut rig = Rig::new("");
+    assert!(rig.history.pass_on().is_none(), "it has none");
+    rig.history.reserve_first();
+    let room = (rig.history.arena.capacity(), rig.history.entries.capacity());
+    rig.typed(SECRET);
+    // Blurred: cleared, with the bytes still behind the arena's end.
+    rig.history.clear();
+    let mut next = rig.history.pass_on().expect("its storage");
+    assert!(!rig.history.has_storage() && next.is_empty());
+    assert_eq!((next.arena.capacity(), next.entries.capacity()), room);
+    let behind = &next.arena.spare_capacity_mut()[..SECRET.len()];
+    for byte in behind {
+        // SAFETY: the typing above wrote these bytes, whatever `pass_on` did
+        // to them since.
+        assert_eq!(unsafe { byte.assume_init() }, 0);
+    }
+
+    rig.history.reserve_first();
+    let _ = rig.edit(insert(&"x".repeat(100_000)), Paste);
+    rig.history.clear();
+    assert!(rig.history.pass_on().is_none());
+    assert!(!rig.history.has_storage());
 }
 
 /// Select the whole text and paste `piece` over it.

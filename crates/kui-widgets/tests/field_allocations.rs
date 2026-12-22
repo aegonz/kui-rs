@@ -41,7 +41,7 @@ use kui_core::phase::{
     BUILD, Body, Config, Lens, MEASURE, PAINT, PLACE, Phases, StateId, TextConfig,
 };
 use kui_core::visits::Visits;
-use kui_counters::alloc::{Counting, Snapshot};
+use kui_counters::alloc::{Counting, REGIONS, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::edit::HistoryLimits;
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
@@ -780,6 +780,74 @@ fn warm_typing_and_its_undo_and_redo_allocate_nothing() {
     assert!(!rig.phases.take_beep(), "the field answered every command");
     let lease = rig.phases.lease();
     assert_eq!(lease.state(rig.st).unwrap().a.text(&lease), before);
+}
+
+/// A user who corrects one character over and over opens an undo group with
+/// each key. A field has room for them all as it takes the focus, so none
+/// allocates, from the first key on. The storage goes on with the focus, so
+/// neither does a field that takes it over.
+#[test]
+fn correcting_and_changing_fields_allocate_nothing() {
+    let (mut rig, _) = warm_rig();
+    let named = |rig: &mut Rig, named: NamedKey, modifiers: Modifiers| {
+        rig.send(&[key(named, modifiers, true), key(named, modifiers, false)]);
+    };
+    let correct = |rig: &mut Rig, times: u32| {
+        named(rig, NamedKey::End, Modifiers::NONE);
+        for _ in 0..times {
+            rig.type_char('Z');
+            named(rig, NamedKey::Backspace, Modifiers::NONE);
+        }
+    };
+    let next = |rig: &mut Rig| named(rig, NamedKey::Tab, Modifiers::NONE);
+    let back = |rig: &mut Rig| named(rig, NamedKey::Tab, Modifiers::SHIFT);
+    // Every text of both fields is shaped once.
+    correct(&mut rig, 1);
+    next(&mut rig);
+    correct(&mut rig, 1);
+    back(&mut rig);
+    // 1,200 groups: past the history's limit and its compactions.
+    let (allocs, ()) = allocations(|| correct(&mut rig, 600));
+    assert_eq!(allocs, 0, "corrections in one field");
+    let (allocs, ()) = allocations(|| {
+        for _ in 0..4 {
+            next(&mut rig);
+            correct(&mut rig, 20);
+            back(&mut rig);
+            correct(&mut rig, 20);
+        }
+    });
+    assert_eq!(allocs, 0, "corrections in two fields in turn");
+    let (allocs, ()) = allocations(|| {
+        correct(&mut rig, 1);
+        drop(std::hint::black_box(Box::new(7_u64)));
+    });
+    assert_eq!(allocs, 1, "the planted control");
+}
+
+/// A window has one storage for Undo, about 16 KiB: its first field takes it
+/// with the focus, and the next field goes on with it.
+#[test]
+fn a_window_has_one_undo_storage() {
+    const STORAGE: u64 = 14 * 1024;
+    let mut rig = Rig::new();
+    rig.frame(true);
+    let mut tab = || {
+        let was = rig.phases.focused();
+        let before = Snapshot::now();
+        rig.send(&[
+            key(NamedKey::Tab, Modifiers::NONE, true),
+            key(NamedKey::Tab, Modifiers::NONE, false),
+        ]);
+        let counts = Snapshot::now().since(before);
+        assert_ne!(rig.phases.focused(), was, "another field");
+        (0..REGIONS)
+            .map(|region| counts.region(region).alloc_bytes)
+            .sum::<u64>()
+    };
+    let (first, second) = (tab(), tab());
+    assert!(first >= STORAGE, "the control: {first} bytes");
+    assert!(second < STORAGE, "{second} bytes");
 }
 
 /// The timing check's field rows (`widgets/field_type_2k`,
