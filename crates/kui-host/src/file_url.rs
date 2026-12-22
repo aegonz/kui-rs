@@ -143,8 +143,11 @@ fn path_in_alias(record: &[u8], mounted: impl FnOnce(&str) -> bool) -> Option<(S
     Some((path, number(8) == Some(1)))
 }
 
-/// Whether a disk is mounted at `place` now, by the system's own list. No
-/// disk is asked, so one that does not answer holds nobody up.
+/// Whether a disk is mounted at `place` now, by the system's own list.
+///
+/// The call is `getfsstat` with the flag `MNT_NOWAIT`: it gives what the
+/// system knows already and asks no disk, so a disk or a server that does not
+/// answer holds nobody up.
 fn is_mounted(place: &str) -> bool {
     // SAFETY: with no buffer the call only counts the disks.
     let count = unsafe { libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT) };
@@ -301,6 +304,12 @@ mod tests {
         assert_eq!(path_in_alias(&record, asked), None);
         assert!(alias_url(&record).is_none(), "by the system's list");
         assert!(is_mounted("/") && !is_mounted("/Volumes") && !is_mounted(""));
+        // Every Mac has a second one here.
+        let device = alias(false, &[(18, b"/null"), (19, b"/dev")]);
+        assert_eq!(
+            files_of([alias_url(&device)], Folders::Refused),
+            Files::from_iter([FileRef::at("/dev/null")])
+        );
         let root = alias(false, &[(18, b"tmp/July.csv"), (19, b"/")]);
         assert!(path_in_alias(&root, |_| panic!("the startup disk is there")).is_some());
     }

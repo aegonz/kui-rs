@@ -24,6 +24,9 @@
 //! - a second install while one is live is refused; the drop removes both
 //!   handlers, and a later install works again.
 //!
+//! One check mounts small disk images, so it runs only by hand:
+//! `cargo test -p kui-host --test app_events -- --ignored`
+//!
 //! The route's own rules are kui-host's `app_events` unit tests; the
 //! owner window's side is kui-app's `tests/app_events.rs`.
 
@@ -370,10 +373,17 @@ mod mac {
         let app = NSApplication::sharedApplication(mtm);
         // No Dock icon, no menu bar of its own: the app never runs.
         app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+        if std::env::args().any(|argument| argument == "--ignored") {
+            autoreleasepool(|_| a_file_on_another_disk_is_that_file());
+            println!("test app_events::a_file_on_another_disk_is_that_file ... ok");
+            println!("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out");
+            return;
+        }
         autoreleasepool(|_| the_events_reach_the_route(&app));
         autoreleasepool(|_| one_at_a_time());
         println!("test app_events::one_at_a_time ... ok");
-        println!("test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+        println!("test app_events::a_file_on_another_disk_is_that_file ... ignored");
+        println!("test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out");
     }
 
     /// Three checks in order on one install (`finishLaunching` runs once
@@ -474,8 +484,6 @@ mod mac {
         println!("test app_events::the_limits_hold ... ok");
         what_is_no_file_is_counted(&executor, &seen);
         println!("test app_events::what_is_no_file_is_counted ... ok");
-        a_file_on_another_disk_is_that_file(&executor, &seen);
-        println!("test app_events::a_file_on_another_disk_is_that_file ... ok");
         drop(installed);
     }
 
@@ -555,10 +563,11 @@ mod mac {
     }
 
     /// Disk images, each mounted by its own name in a folder of this test's
-    /// until it drops.
+    /// and not shown in the Finder. The drop takes every one of them out, a
+    /// failed check's too; only a killed process leaves them.
     struct Disks {
         folder: PathBuf,
-        mounted: Vec<PathBuf>,
+        made: usize,
     }
 
     impl Disks {
@@ -568,7 +577,7 @@ mod mac {
             std::fs::create_dir_all(folder.join("disks")).expect("a folder");
             Self {
                 folder: folder.canonicalize().expect("its real path"),
-                mounted: Vec::new(),
+                made: 0,
             }
         }
 
@@ -580,7 +589,8 @@ mod mac {
 
         /// A new disk called `name`, with one file on it. Returns the file.
         fn mount(&mut self, name: &str) -> PathBuf {
-            let image = self.folder.join(format!("{}.dmg", self.mounted.len()));
+            let image = self.folder.join(format!("{}.dmg", self.made));
+            self.made += 1;
             let (image, disks) = (image.as_os_str(), self.folder.join("disks"));
             Self::hdiutil(
                 &["create", "-size", "2m", "-fs", "APFS", "-volname", name]
@@ -591,9 +601,7 @@ mod mac {
             );
             let [attach, hidden, under] = ["attach", "-nobrowse", "-mountroot"].map(OsStr::new);
             Self::hdiutil(&[attach, hidden, under, disks.as_os_str(), image]);
-            let disk = disks.join(name);
-            self.mounted.push(disk.clone());
-            let file = disk.join("July.csv");
+            let file = disks.join(name).join("July.csv");
             std::fs::write(&file, "a").expect("the disk is mounted by its name");
             file
         }
@@ -606,8 +614,18 @@ mod mac {
 
     impl Drop for Disks {
         fn drop(&mut self) {
-            for disk in self.mounted.drain(..) {
-                Self::take_out(&disk);
+            // By what is there, not by what was asked for. No panic here: one
+            // may be on its way already.
+            let disks = std::fs::read_dir(self.folder.join("disks"));
+            for disk in disks.into_iter().flatten().flatten() {
+                let run = Command::new("/usr/bin/hdiutil")
+                    .args(["detach", "-force"])
+                    .arg(disk.path())
+                    .output();
+                if !run.is_ok_and(|run| run.status.success()) {
+                    eprintln!("still mounted: {}", disk.path().display());
+                    return;
+                }
             }
             let _ = std::fs::remove_dir_all(&self.folder);
         }
@@ -616,18 +634,25 @@ mod mac {
     /// An alias of a file on another disk is that file, whatever the disk is
     /// called. With the disk gone it is refused, and is never the file of the
     /// same path on the startup disk.
-    fn a_file_on_another_disk_is_that_file(executor: &ProcessExecutor, seen: &Seen) {
+    fn a_file_on_another_disk_is_that_file() {
+        let (executor, _) = executor();
+        let installed = executor.app_events().install();
+        let _installed = installed.expect("installed on the main thread");
+        let seen = Seen::default();
+        let into = Rc::clone(&seen);
+        executor
+            .app_events()
+            .ready(Some(Box::new(move |event| into.borrow_mut().push(event))));
         let mut disks = Disks::new();
         let files =
             ["KUI a b", "KUI a:b", "KUI cafe\u{301}", "KUI gone"].map(|name| disks.mount(name));
         let aliases = files.each_ref().map(|file| alias(file));
-        let gone = disks.mounted.pop().expect("the last one");
-        Disks::take_out(&gone);
+        Disks::take_out(files[3].parent().expect("its disk"));
         assert_eq!(dispatch(&open_items(aliases)), (0, false));
         executor.drain();
         let there = files_at(&files[..3]).files;
         assert_eq!(
-            taken(seen),
+            taken(&seen),
             [AppEvent::OpenFiles(Files {
                 files: there,
                 refused: 1,
