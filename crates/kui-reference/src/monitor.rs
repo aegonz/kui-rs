@@ -3,8 +3,8 @@
 //!
 //! Each kind sits on a [`kui::dashboard`] snap grid and shows another view
 //! when the window's width moves its box across a tier threshold. A CPU
-//! chart is compact below 520 points wide and wide above (ADR-027's query),
-//! the memory and network gauges have three tiers and clip their content,
+//! chart is compact below 520 points wide and wide above, the memory and
+//! network gauges have three tiers and clip their content,
 //! and the event log scrolls and shows a second column above 300 points.
 //! Each tier's view names its tier, so a stale frame (a box at one tier
 //! showing another's view) shows on screen. `cargo run -p kui-reference

@@ -28,8 +28,8 @@ url_schemes = ["kuiref"]
 # `kui` is its one KUI dependency, normal and dev (M1 exit 1, kui-core's
 # `tests/dependency_gate.rs`).
 [dependencies]
-# The facade's reserved `table` and `actions` features, empty until MT-12
-# and MT-27 fill them.
+# `table` for the screens with a table; `actions` is reserved in the facade
+# and still empty.
 kui = { workspace = true, features = ["table", "actions"] }
 # What the app keeps across launches: `Kept`, a kui-persist store's type.
 serde.workspace = true

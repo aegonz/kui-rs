@@ -12,8 +12,9 @@
 //!   (`assert_idle(120)`).
 //! - Exit #2d: exact scroll viewport clipping at `1x` and `2x` (`0` exterior
 //!   pixel bleed + byte-exact fresh match).
-//! - ADR-027 size boundary: typing 120 characters into either `TextField` runs
-//!   `0` `Measure` and `0` `Place` visits anywhere in `RA0`.
+//! - A field's box does not depend on its text: typing 120 characters into
+//!   either `TextField` runs `0` `Measure` and `0` `Place` visits anywhere in
+//!   `RA0`.
 
 mod common;
 
@@ -446,12 +447,12 @@ fn adr027_size_boundary_typing_relayouts_nothing() {
         assert_eq!(
             step.visits.lane(MEASURE),
             0,
-            "ADR-027 size boundary: typing must run 0 Measure visits anywhere in RA0"
+            "a field keeps its box: typing must run 0 Measure visits anywhere in RA0"
         );
         assert_eq!(
             step.visits.lane(PLACE),
             0,
-            "ADR-027 size boundary: typing must run 0 Place visits anywhere in RA0"
+            "a field keeps its box: typing must run 0 Place visits anywhere in RA0"
         );
     }
     assert_eq!(snapshot(harness.core_mut(), handles).name.text(), payload);

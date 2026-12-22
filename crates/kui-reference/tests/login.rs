@@ -49,7 +49,9 @@ struct Credentials {
 state! {
     /// The login screen's state: the session a view reads, the password
     /// field's state, the last press's refusal, the call that signs in and
-    /// the tasks that serve it.
+    /// the tasks that serve it. It is made in the window's setup and lives
+    /// as long as the window, and so do its tasks: in the state of a page
+    /// or a sheet, leaving that would end a request half sent.
     struct Login {
         session: Local<Remote<Session, AuthError>>,
         password: FieldState,

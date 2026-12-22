@@ -1,7 +1,7 @@
 //! The tile frame end to end, headless: a tier change measures the content
 //! once, at its real size, before anything paints (and the bar's two
-//! controls, a tier cell and a measure before the ask, fail it); ADR-027's
-//! 520-point switch in one frame; a resize that keeps the tier builds
+//! controls, a tier cell and a measure before the ask, fail it); a switch
+//! at 520 points in one frame; a resize that keeps the tier builds
 //! nothing; the frame's box, not the content's, picks the tier;
 //! device-pixel tiers follow the scale, even with the box unchanged; a dry
 //! query and a refused ask; a feel with another inset moves the boxes, one
@@ -49,10 +49,10 @@ const CAP: DeltaCapacity = DeltaCapacity {
     ids: 512,
 };
 
-/// ADR-027's query: one threshold at 520 points wide.
+/// One threshold, at 520 points wide.
 const AT_520: Tiers = Tiers::points(TierAxis::Width, &[520.0], 0.0);
 
-/// A 6×3 tile with ADR-027's tiers.
+/// A 6×3 tile with that threshold.
 const WIDE: TileKind = TileKind(0);
 /// A 3×2 tile with a 24-point header.
 const HEADED: TileKind = TileKind(1);
@@ -62,7 +62,7 @@ const CLIPPED: TileKind = TileKind(2);
 const LIST: TileKind = TileKind(3);
 /// A 6×3 tile with one threshold at 1000 device pixels wide.
 const PIXELS: TileKind = TileKind(4);
-/// A 6×3 tile with ADR-027's threshold and 40 points of hysteresis.
+/// A 6×3 tile with that threshold and 40 points of hysteresis.
 const STICKY: TileKind = TileKind(5);
 /// A 3×2 tile with no handles.
 const BARE: TileKind = TileKind(6);
@@ -808,7 +808,7 @@ fn the_bars_controls_fail_it() {
     assert_eq!(log.len(), 2, "measured twice: {log:?}");
 }
 
-/// ADR-027's switch: a 6-column tile is 484 points wide in a 1000-point
+/// The switch at 520: a 6-column tile is 484 points wide in a 1000-point
 /// window and 634 in a 1300-point one. Crossing 520 changes the tier in
 /// the same frame, in the same frame node, with one content Build, and
 /// the content is never left at no size.

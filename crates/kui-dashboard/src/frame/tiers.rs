@@ -204,7 +204,7 @@ mod tests {
         Size::new(width, 100.0)
     }
 
-    /// ADR-027's query: one threshold at 520 points wide.
+    /// One threshold, at 520 points wide.
     #[test]
     fn a_tier_counts_the_thresholds_its_box_reaches() {
         let tiers = Tiers::points(TierAxis::Width, &[520.0], 0.0);
