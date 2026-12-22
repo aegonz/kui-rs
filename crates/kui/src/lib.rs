@@ -470,6 +470,8 @@ pub mod prelude {
     // handing each change to the app, whole or as the value alone
     // (kui-widgets).
     pub use kui_widgets::{Change, Checkbox, Switch, To};
+    // How far something is, and a meter of what has a limit (kui-widgets).
+    pub use kui_widgets::Progress;
     // An icon: one of a set's ([`IconId`](kui_types::icon::IconId); the
     // default theme's set is `kui::icons`, a constant per icon) or the
     // feel's glyph for a role, at a step size (kui-widgets, kui-types).
