@@ -17,7 +17,7 @@ use kui_records::{PaletteEntry, PaletteRangeError};
 
 use crate::anim::Curve;
 
-use super::{Lease, Marks, Phases, StateId};
+use super::{Lease, Marks, StateId};
 use crate::anim::MotionMode;
 use crate::band::Band;
 
@@ -225,13 +225,49 @@ impl<S, M: fmt::Debug, A> fmt::Debug for Action<S, M, A> {
     }
 }
 
-/// What a reducer writes through: the window's states. Opaque, so a later
-/// stage can add dispatch and focus to it without changing any reducer.
+/// What a reducer acts through.
+///
+/// The window's states, its palette and its motion are here, and all a
+/// handler may ask besides (copy, move the focus, ask the host) is behind
+/// [`Self::lease`]. Opaque, so it can gain short forms without changing any
+/// reducer.
 pub struct ActionCx<'a> {
-    phases: &'a mut Phases,
+    lease: Lease<'a>,
 }
 
-impl ActionCx<'_> {
+impl<'a> ActionCx<'a> {
+    /// The window, to edit as a lease, as a handler's
+    /// [`EventCx::lease`](super::EventCx::lease) is: read a state, copy,
+    /// move the focus, ask the host. A widget may still be in its handler
+    /// as its action runs, so the lease finds no body at that widget's node.
+    ///
+    /// ```
+    /// use kui_core::cells::Local;
+    /// use kui_core::phase::{Action, ActionCx, Config, Phases, StateId};
+    ///
+    /// kui_core::state! { struct Account { iban: Local<String> } }
+    ///
+    /// fn copy_iban(cx: &mut ActionCx<'_>, st: StateId<Account>, (): (), (): ()) {
+    ///     let lease = cx.lease();
+    ///     let iban = lease.state(st).map(|account| account.iban.get(lease).clone());
+    ///     if let Some(iban) = iban {
+    ///         lease.write_clipboard(&iban);
+    ///     }
+    /// }
+    ///
+    /// let mut phases = Phases::new(Config::default(), || {}, ());
+    /// let mut lease = phases.lease();
+    /// let st = lease.insert_state(|cx| Account {
+    ///     iban: cx.local("DE89 3704".to_owned()),
+    /// });
+    /// lease.fire(&Action::new(st, (), copy_iban), ());
+    /// let (_, copied) = phases.take_clipboard().expect("a copy");
+    /// assert_eq!(&*copied, "DE89 3704");
+    /// ```
+    pub const fn lease(&mut self) -> &mut Lease<'a> {
+        &mut self.lease
+    }
+
     /// Write state `id`, any state, as [`Lease::update`] does: its cells'
     /// edits mark their readers for the next frame. `None` when the state
     /// was removed; a reducer drops it, since a removed state's write is
@@ -241,9 +277,7 @@ impl ActionCx<'_> {
         id: StateId<S>,
         write: impl FnOnce(&mut S, &mut Marks) -> R,
     ) -> Option<R> {
-        let phases = &mut *self.phases;
-        let state = phases.states.get_mut(id)?;
-        Some(write(state, &mut phases.marks))
+        self.lease.update(id, write)
     }
 
     /// Set palette slots from `first`, as [`Lease::set_palette`] does: the
@@ -259,7 +293,7 @@ impl ActionCx<'_> {
         first: u16,
         entries: &[PaletteEntry],
     ) -> Result<(), PaletteRangeError> {
-        self.phases.set_palette_impl(first, entries)
+        self.lease.set_palette(first, entries)
     }
 
     /// Cross-fade palette slots from `first` from the current on-screen palette
@@ -276,25 +310,25 @@ impl ActionCx<'_> {
         duration: Duration,
         curve: Curve,
     ) -> Result<(), PaletteRangeError> {
-        self.phases.fade_palette_impl(first, to, duration, curve)
+        self.lease.fade_palette(first, to, duration, curve)
     }
 
     /// Request an app-level [`MotionMode`], clamped against any stricter OS
-    /// cap set via [`Phases::set_motion_cap`].
+    /// cap set via [`Phases::set_motion_cap`](super::Phases::set_motion_cap).
     pub fn set_motion_mode(&mut self, mode: MotionMode) {
-        self.phases.set_motion_mode(mode);
+        self.lease.set_motion_mode(mode);
     }
 
     /// Current effective [`MotionMode`] (`min(os_cap, app_mode)`).
     #[must_use]
     pub const fn motion_mode(&self) -> MotionMode {
-        self.phases.motion_mode()
+        self.lease.motion_mode()
     }
 
     /// Overlay-band emitter table handle (`play`, `retire`, `retire_owner`,
     /// `stats`), matching [`Lease::band`].
     pub const fn band(&mut self) -> Band<'_> {
-        Band::new(self.phases)
+        self.lease.band()
     }
 }
 
@@ -305,7 +339,9 @@ impl Lease<'_> {
     /// happen.
     pub fn fire<S: Send + 'static, M: Copy, A>(&mut self, action: &Action<S, M, A>, arg: A) {
         let mut cx = ActionCx {
-            phases: &mut *self.phases,
+            lease: Lease {
+                phases: &mut *self.phases,
+            },
         };
         let Action {
             reduce,
@@ -326,11 +362,16 @@ impl Lease<'_> {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use std::time::Instant;
+
     use kui_records::FrameDelta;
 
     use super::*;
     use crate::cells::Local;
-    use crate::phase::{Config, DemandClass, Untracked};
+    use crate::input::{Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Stamp, Text};
+    use crate::node::{MountSpec, NodeFlags, NodeId, NodeKind};
+    use crate::phase::{Body, Config, DemandClass, EventCx, Phases, Untracked};
+    use crate::slots::At;
 
     crate::state! {
         struct Count {
@@ -414,6 +455,70 @@ mod tests {
         if cx.set_palette(first, &entries).is_ok() {
             cx.update(st, |writes, _| *writes.made.get_mut() += 1);
         }
+    }
+
+    /// Copies the count, moves the focus to `to`, beeps, and fires an
+    /// action of its own: what only a lease does.
+    fn copy_and_go(cx: &mut ActionCx<'_>, st: StateId<Count>, to: NodeId, (): ()) {
+        let lease = cx.lease();
+        let n = count(lease, st);
+        lease.write_clipboard(&n.to_string());
+        lease.focus(Some(to));
+        lease.beep();
+        lease.fire(&Action::on(st, bump), ());
+    }
+
+    /// Fires its action on a key.
+    struct Fires(Action<Count, NodeId>);
+
+    impl Body for Fires {
+        fn event(&mut self, cx: &mut EventCx<'_>, _event: &Event<'_>) -> Handled {
+            cx.lease().fire(&self.0, ());
+            Handled::Yes
+        }
+    }
+
+    /// A reducer reaches the window through its lease as a handler does:
+    /// fired from a key's handler, it reads a cell, copies it, moves the
+    /// focus, which lands once the key is delivered, beeps, and fires
+    /// another action.
+    #[test]
+    fn a_reducer_reaches_the_window_through_its_lease() {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        let mut lease = phases.lease();
+        let st = lease.insert_state(|cx| Count { n: cx.local(7) });
+        let spec = |flags| MountSpec {
+            flags,
+            ..MountSpec::new(NodeKind::new(1))
+        };
+        let page = lease.root();
+        let field = lease
+            .mount(Some(page), At::End, spec(NodeFlags::FOCUSABLE), ())
+            .expect("a field");
+        let fires = Fires(Action::new(st, field, copy_and_go));
+        lease
+            .mount(None, At::End, spec(NodeFlags::KEYS), fires)
+            .expect("a root that takes keys");
+        assert_eq!(phases.focused(), None, "the control: no focus yet");
+        assert!(phases.take_clipboard().is_none() && !phases.take_beep());
+        let now = Instant::now();
+        let mut pending = Pending::new();
+        pending.push(Input::Key {
+            key: Key::Named(NamedKey::Enter),
+            code: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+            text: Text::EMPTY,
+            command: None,
+            stamp: Stamp::at(now),
+        });
+        phases.dispatch(&mut pending, now);
+        assert_eq!(phases.focused(), Some(field), "the focus moved");
+        let (_, copied) = phases.take_clipboard().expect("a copy");
+        assert_eq!(&*copied, "7", "the count as it was read");
+        assert!(phases.take_beep());
+        assert_eq!(count(&phases.lease(), st), 8, "the action it fired");
     }
 
     #[test]
