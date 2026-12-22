@@ -6536,6 +6536,33 @@ mod tests {
         ms * MS as i64
     }
 
+    std::thread_local! {
+        /// Whether a [`NoDrawableLimit`] lives on this thread.
+        static NO_DRAWABLE_LIMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// While it lives, this thread's new simulators wait for no drawable.
+    ///
+    /// Frames may then queue deeper than the two or three drawables of a
+    /// real window let them, even past the frames the pacer keeps, so that it
+    /// reads none any more: such a scene shows a rule in the pacer, not what a
+    /// display does, and says so in its name.
+    struct NoDrawableLimit(());
+
+    impl NoDrawableLimit {
+        #[must_use]
+        fn set() -> Self {
+            NO_DRAWABLE_LIMIT.set(true);
+            Self(())
+        }
+    }
+
+    impl Drop for NoDrawableLimit {
+        fn drop(&mut self) {
+            NO_DRAWABLE_LIMIT.set(false);
+        }
+    }
+
     /// A window on a vsync'd display, on a fake clock. Refresh n is at
     /// `BASE + n·T`. A present call made at c is shown on the first
     /// refresh at least `deadline` after c, at most one new frame a
@@ -6596,10 +6623,13 @@ mod tests {
         /// The path's depth: a frame's latch is its glass less this many
         /// refreshes.
         depth: u64,
-        /// The drawables modelled (0: every acquire is in time), and how
-        /// long after a latch the compositor gives one back.
+        /// The drawables a scene sets ([`Sim::with_drawables`]; 0: as many as
+        /// kui-host gives the window), and how long after a latch the
+        /// compositor gives one back.
         drawables: u64,
         release: u64,
+        /// No drawable is ever waited for ([`NoDrawableLimit`]).
+        unlimited: bool,
         /// Each frame's glass and present call, by frame.
         frame_glass: Vec<Option<u64>>,
         /// The pacer's floor as each frame started, beside `starts`.
@@ -6721,7 +6751,8 @@ mod tests {
                 idle_frames: 0,
                 depth,
                 drawables: 0,
-                release: 0,
+                release: 1_100 * US,
+                unlimited: NO_DRAWABLE_LIMIT.get(),
                 frame_glass: Vec::new(),
                 floors: Vec::new(),
                 calls: Vec::new(),
@@ -6782,15 +6813,29 @@ mod tests {
             self
         }
 
+        /// The window's drawables: what the scene sets, else what kui-host
+        /// gives it, three in full screen (`FULL_SCREEN_DRAWABLES`) and the
+        /// display's count in a window.
+        fn drawables(&self) -> u64 {
+            if self.drawables > 0 {
+                self.drawables
+            } else if self.pacer.path.full_screen {
+                3
+            } else {
+                let display = self.pacer.display().expect("a display");
+                u64::from(display.drawables())
+            }
+        }
+
         /// When frame `id`'s drawable is free (`None`: at once): `release`
         /// after the latch of the frame `drawables - 1` before it.
         fn drawable_free(&self, id: u64) -> Option<u64> {
-            if self.drawables == 0 {
+            if self.unlimited {
                 return None;
             }
-            let frees = (id + 1).checked_sub(self.drawables)?;
+            let frees = (id + 1).checked_sub(self.drawables())?;
             let glass = self.frame_glass[frees as usize]?;
-            Some(glass - self.depth * self.period + self.release)
+            Some((glass + self.release).saturating_sub(self.depth * self.period))
         }
 
         fn unread(&self) -> usize {
@@ -7273,7 +7318,8 @@ mod tests {
     /// planned before the skip, are not judged again. Held two refreshes,
     /// one skip steps over two targets.
     #[test]
-    fn a_reading_at_the_floor_plus_n_skips_n_targets_once() {
+    fn a_reading_at_the_floor_plus_n_skips_n_targets_once_without_a_drawable_limit() {
+        let _unlimited = NoDrawableLimit::set();
         for held in [1, 2] {
             let mut sim = dell(600 * US);
             sim.run(200);
@@ -8473,7 +8519,8 @@ mod tests {
     /// The floor moving takes back the probe it had: on a floor raised
     /// again, m holds until a probe has run there.
     #[test]
-    fn a_floor_change_takes_back_the_probe() {
+    fn a_floor_change_takes_back_the_probe_without_a_drawable_limit() {
+        let _unlimited = NoDrawableLimit::set();
         let mut sim = dell(600 * US);
         sim.run(300);
         sim.deadline += DELL.period_ns;
@@ -8926,7 +8973,8 @@ mod tests {
     /// landed a refresh late until a probe drained them. A path that really
     /// went a refresh deeper over the rest still becomes the floor.
     #[test]
-    fn a_rest_keeps_the_floor_and_a_burst_landing_deeper_drains() {
+    fn a_rest_keeps_the_floor_and_a_burst_landing_deeper_drains_without_a_drawable_limit() {
+        let _unlimited = NoDrawableLimit::set();
         for display in [DELL, PANEL, LG] {
             let mut sim = Sim::new(display, 1, 250 * US as i64, 600 * US);
             sim.run(400);
@@ -8992,7 +9040,8 @@ mod tests {
     /// (its first frame's, then the floor-rise rule's three, the third with
     /// the rise's check), then the floor is the path's.
     #[test]
-    fn a_floor_kept_over_lone_frames_holds_until_a_burst() {
+    fn a_floor_kept_over_lone_frames_holds_until_a_burst_without_a_drawable_limit() {
+        let _unlimited = NoDrawableLimit::set();
         for display in [DELL, LG] {
             let mut sim = Sim::new(display, 1, 250 * US as i64, 600 * US);
             sim.run(400);
@@ -11029,7 +11078,8 @@ mod tests {
     /// change nothing end them. A queue d deep costs d + 2 startup probes,
     /// and one more confirms the floor they leave.
     #[test]
-    fn a_startup_queue_drains_however_deep() {
+    fn a_startup_queue_drains_however_deep_without_a_drawable_limit() {
+        let _unlimited = NoDrawableLimit::set();
         for deep in 0..=3 {
             let mut sim = dell(600 * US);
             sim.holds.push_back((0, deep));
@@ -12187,7 +12237,8 @@ mod tests {
     /// same path on the desktop (no full-screen recheck) they cost a skipped
     /// target and a repeat each.
     #[test]
-    fn a_composited_full_screen_path_costs_two_rechecks() {
+    fn a_composited_full_screen_path_costs_two_rechecks_without_a_drawable_limit() {
+        let _unlimited = NoDrawableLimit::set();
         let mut read = Vec::new();
         for path in [PacePath::WINDOWED, FULL] {
             let mut sim = Sim::gpu_end(PANEL, 2, 0, MS, DIRECT_GPU);
@@ -12428,7 +12479,8 @@ mod tests {
     /// full-screen startup that finds 0 arms none in 120 s, and a windowed
     /// lowest of 1 rechecked down to 0 holds none there.
     #[test]
-    fn a_lowest_of_zero_holds_no_recheck() {
+    fn a_lowest_of_zero_holds_no_recheck_without_a_drawable_limit() {
+        let _unlimited = NoDrawableLimit::set();
         let mut sim = Sim::gpu_end(PANEL, 0, 0, MS, DIRECT_GPU);
         sim.pacer.set_path(FULL);
         let mut e = Vec::new();
@@ -12461,7 +12513,8 @@ mod tests {
     /// behind the desktop's, and two rechecks drain it to 0 within 3 s), or
     /// armed at a doubled wait. A kept 0 takes none.
     #[test]
-    fn a_full_screen_return_rechecks_its_lowest() {
+    fn a_full_screen_return_rechecks_its_lowest_without_a_drawable_limit() {
+        let _unlimited = NoDrawableLimit::set();
         let mut sim = Sim::gpu_end(PANEL, 2, 0, MS, DIRECT_GPU);
         sim.pacer.set_path(FULL);
         let mut e = Vec::new();
@@ -12799,7 +12852,8 @@ mod tests {
     /// the move into full screen E never climbs by more than a step, at any
     /// anchor.
     #[test]
-    fn a_composited_path_a_refresh_deep_is_not_lowered_to_0() {
+    fn a_composited_path_a_refresh_deep_is_not_lowered_to_0_without_a_drawable_limit() {
+        let _unlimited = NoDrawableLimit::set();
         let step = PACED_MARGIN_STEP_UP.as_nanos() as i64;
         for anchor in [-1_000_i64, 0, 1_000] {
             let mut sim = direct_anchored(0, FULL, anchor * US as i64);
@@ -13027,7 +13081,8 @@ mod tests {
     /// cap of four keep-alives a lowering was tried and dropped (it split
     /// the climb: 618 and 502 repeated, confirmed at about 31.9 and 22.3 s).
     #[test]
-    fn a_creeping_e_holds_a_lowering_to_0_until_e_reaches_the_need() {
+    fn a_creeping_e_holds_a_lowering_to_0_until_e_reaches_the_need_without_a_drawable_limit() {
+        let _unlimited = NoDrawableLimit::set();
         let need = 1_700 * US as i64;
         let cases: [(&str, Late, u64, u64); 2] = [
             ("8 of 120", creep_8_in_120, 560, 14_500 * MS),
@@ -13845,6 +13900,43 @@ mod tests {
         }
     }
 
+    /// So do frames whose needs differ (P-1), at the first pause after a load
+    /// of two minutes. (With no drawable limit some took 210 s: a queue no
+    /// window has.)
+    #[test]
+    fn a_pause_brings_back_a_path_of_uneven_needs() {
+        let mut lifted = 0;
+        for seed in 0..24 {
+            let mut sim = direct_entered(seed, FULL, direct_need, 1_500 * US as i64);
+            let load = LateLoad {
+                from: 960,
+                to: 960 + 120 * 120,
+                late: 5,
+                of: 8,
+                by_us: 3_000,
+                phase: seed,
+            };
+            sim.call_late_of = Some(load.set());
+            sim.run(960 + 120 * 120);
+            if !sim.pacer.lifted {
+                continue;
+            }
+            lifted += 1;
+            let end = sim.floors.len();
+            for _ in 0..30 {
+                sim.after_idle(500 * MS);
+                sim.run(1_199);
+            }
+            assert!(
+                back_at_0(&sim, end).is_some_and(|back| back <= 12_000 * MS),
+                "seed {seed}: {}, {:?}",
+                floor_trace(&sim, end),
+                sim.pacer.recheck
+            );
+        }
+        assert!(lifted >= 12, "{lifted}");
+    }
+
     /// A slow first frame after each pause (F-1103, the correctness review of
     /// 2026-12-22): a GPU that slept ends it late, it reads 1, and the frames
     /// behind it queue there. So no frame after a pause reads 0, and only the
@@ -14348,7 +14440,8 @@ mod tests {
     /// floor 0 over 20% late past `FLOOR0_LATE_CREEP_SECS` (16 s), the creep
     /// cap raises floor 0 to 1 at ~16 s instead of letting creep drag on.
     #[test]
-    fn floor0_slow_creep_is_bounded_by_creep_cap() {
+    fn floor0_slow_creep_is_bounded_by_creep_cap_without_a_drawable_limit() {
+        let _unlimited = NoDrawableLimit::set();
         let mut sim = direct_entered(0, FULL, need_2700, -1_000 * US as i64);
         let mut e = Vec::new();
         let (low, t_low) = run_to_low(&mut sim, &mut e);
@@ -17315,7 +17408,8 @@ mod tests {
     /// its m held at the same 1.45 ms, ends every frame after the step late
     /// (the positive control).
     #[test]
-    fn the_gpu_end_plan_moves_the_call_with_a_gpu_step() {
+    fn the_gpu_end_plan_moves_the_call_with_a_gpu_step_without_a_drawable_limit() {
+        let _unlimited = NoDrawableLimit::set();
         let run = |plan: PacePlan, fixed: i64| {
             let mut sim = Sim::gpu_end(PANEL, 1, 0, MS, 1_400 * US);
             sim.pacer.set_plan(plan);
@@ -21525,7 +21619,8 @@ mod tests {
     /// about an eighth of the steady frames go cold and the rise drops
     /// skips; without the jitter a strict edge passes.
     #[test]
-    fn jittered_readings_keep_the_queues_last_refresh_warm() {
+    fn jittered_readings_keep_the_queues_last_refresh_warm_without_a_drawable_limit() {
+        let _unlimited = NoDrawableLimit::set();
         for deeper in [false, true] {
             let mut sim = Sim::gpu_end(PANEL, 0, 250 * US as i64, 600 * US, 3_000 * US);
             sim.jitter_of = Some(presented_jitter);
