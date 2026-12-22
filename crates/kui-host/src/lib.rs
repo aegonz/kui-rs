@@ -24,6 +24,8 @@ static TEST_ALLOCATOR: alloc_counter::CountingAllocator = alloc_counter::Countin
 mod alloc_counter;
 pub mod app;
 pub mod event;
+#[cfg(target_os = "macos")]
+mod file_url;
 pub mod graphics;
 pub mod input;
 pub mod metrics;

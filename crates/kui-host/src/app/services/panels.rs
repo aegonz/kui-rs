@@ -7,7 +7,7 @@
 //! its ticket, the panel and the job, whose sink waits for the answer.
 //!
 //! - **The completion answers only if its entry is still in the table,**
-//!   and takes it out: the picks, or an empty answer for the user's Cancel.
+//!   and takes it out: the picks, or the user's Cancel.
 //! - **A window that closes, or the run that ends,** takes its entries out
 //!   first and answers each `Lost`, then ends each panel (`cancel:`).
 //!   Ending a panel runs its completion as a user's Cancel; with its entry
@@ -27,9 +27,9 @@
 //! The AppKit side ([`AppKitPanels`]) makes `NSOpenPanel` and `NSSavePanel`
 //! and shows them with `beginSheetModalForWindow:completionHandler:` or
 //! `beginWithCompletionHandler:`. The types are `UTType`s, made at run time
-//! from a type identifier or a filename extension (the class is looked up
-//! by name and its framework linked by hand: its binding package is not in
-//! `Cargo.lock`, host-seam note decision 9).
+//! from each type's file endings (the class is looked up by name and its
+//! framework linked by hand: its binding package is not in `Cargo.lock`,
+//! host-seam note decision 9).
 //!
 //! The first panel of a run costs the main thread AppKit's load of the
 //! panel service, tens to hundreds of milliseconds: rule 3's named
@@ -41,12 +41,12 @@
 use std::cell::RefCell;
 use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use kui_types::files::{Files, Opened, Saved};
 use kui_types::host::{HostError, HostJob, HostReply, HostRequest, Ticket};
 
 use crate::app::host_seam::{MainWindow, drop_payload};
@@ -219,8 +219,8 @@ fn add(count: &AtomicU64, n: usize) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// The user picked these: an open panel's picks, or a save panel's one
-    /// path.
-    Picked(Vec<PathBuf>),
+    /// place.
+    Picked(Files),
     /// The user cancelled, or the panel was ended.
     Cancelled,
     /// The panel could not show: the OS's response.
@@ -510,19 +510,23 @@ impl Drop for Sheets {
     }
 }
 
-/// The reply a panel's outcome gives its request: the picks (empty, or
-/// `None`, for a Cancel), or `Os` for a panel that could not show.
-fn reply(request: &HostRequest, outcome: Outcome) -> Result<HostReply, HostError> {
+/// The reply a panel's outcome gives its request: the picks or the Cancel,
+/// `Os` for a panel that could not show, or `Lost` for a save panel that
+/// said yes to a place that is no file's.
+pub(crate) fn reply(request: &HostRequest, outcome: Outcome) -> Result<HostReply, HostError> {
     let open = match request {
         HostRequest::OpenPanel(_) => true,
         HostRequest::SavePanel(_) => false,
         _ => return Err(HostError::Unsupported),
     };
     match outcome {
-        Outcome::Picked(paths) if open => Ok(HostReply::Paths(paths)),
-        Outcome::Picked(paths) => Ok(HostReply::Path(paths.into_iter().next())),
-        Outcome::Cancelled if open => Ok(HostReply::Paths(Vec::new())),
-        Outcome::Cancelled => Ok(HostReply::Path(None)),
+        Outcome::Picked(files) if open => Ok(HostReply::Opened(Opened::Files(files))),
+        Outcome::Picked(files) => match files.files.into_iter().next() {
+            Some(file) => Ok(HostReply::Saved(Saved::File(file))),
+            None => Err(HostError::Lost),
+        },
+        Outcome::Cancelled if open => Ok(HostReply::Opened(Opened::Cancelled)),
+        Outcome::Cancelled => Ok(HostReply::Saved(Saved::Cancelled)),
         Outcome::Failed(status) => Err(HostError::Os(status)),
     }
 }
@@ -567,12 +571,10 @@ pub(crate) use appkit::AppKitPanels;
 #[cfg(target_os = "macos")]
 mod appkit {
     use std::cell::Cell;
-    use std::ffi::{CStr, OsStr, c_char};
-    use std::os::unix::ffi::OsStrExt as _;
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::path::PathBuf;
     use std::rc::Rc;
 
+    use kui_types::files::FileType;
     use kui_types::host::{HostError, HostRequest, OpenPanel, SavePanel};
     use objc2_06::MainThreadMarker;
     use objc2_06::msg_send;
@@ -587,6 +589,7 @@ mod appkit {
 
     use super::{Done, Outcome, Panel, Panels};
     use crate::app::host_seam::{MainWindow, drop_payload};
+    use crate::file_url::{Folders, files_of};
 
     // `UTType` (macOS 11), looked up by name at run time: its binding
     // package is not in `Cargo.lock` (host-seam note decision 9). The
@@ -869,11 +872,17 @@ mod appkit {
     /// How the panel ended, from its response: the picks for OK.
     fn outcome(kind: &Kind, response: NSModalResponse) -> Outcome {
         if response == NSModalResponseOK {
-            let paths = match kind {
-                Kind::Open(open) => open.URLs().iter().filter_map(|url| path(&url)).collect(),
-                Kind::Save(save) => save.URL().and_then(|url| path(&url)).into_iter().collect(),
-            };
-            Outcome::Picked(paths)
+            Outcome::Picked(match kind {
+                Kind::Open(open) => {
+                    let folders = if open.canChooseDirectories() {
+                        Folders::Taken
+                    } else {
+                        Folders::Refused
+                    };
+                    files_of(open.URLs().iter().map(Some), folders)
+                }
+                Kind::Save(save) => files_of([save.URL()], Folders::Taken),
+            })
         } else if response == NSModalResponseCancel {
             Outcome::Cancelled
         } else {
@@ -888,6 +897,8 @@ mod appkit {
     ) -> Result<Retained<NSOpenPanel>, HostError> {
         let types = content_types(&spec.types)?;
         let panel = NSOpenPanel::openPanel(mtm);
+        set_common(&panel, spec.directory.as_deref(), types.as_deref());
+        // After the types: from macOS 27, setting those sets both of these.
         panel.setCanChooseFiles(spec.files);
         panel.setCanChooseDirectories(spec.folders);
         panel.setAllowsMultipleSelection(spec.multiple);
@@ -900,7 +911,6 @@ mod appkit {
         if let Some(prompt) = &spec.prompt {
             panel.setPrompt(Some(&NSString::from_str(prompt)));
         }
-        set_common(&panel, spec.directory.as_deref(), types.as_deref());
         Ok(panel)
     }
 
@@ -936,68 +946,31 @@ mod appkit {
         }
     }
 
-    /// `types` as `UTType`s, in order; `None` when there are none (every
-    /// file). An identifier (`public.png`) is looked up as one, and a
-    /// string that is not one as a filename extension (`csv`, `.csv`): one
-    /// part gives a type, a dynamic one for an extension the system does
-    /// not know; a compound one (`tar.gz`) gives none.
+    /// `types` as `UTType`s, one for each ending, in order; `None` when there
+    /// are none (every file). The system gives a type of its own for an
+    /// ending it does not know.
     ///
     /// # Errors
     ///
-    /// `Unsupported` without the `UTType` class; `Invalid` for a type that
+    /// `Unsupported` without the `UTType` class; `Invalid` for an ending that
     /// names no file type.
     pub(super) fn content_types(
-        types: &[String],
+        types: &[FileType],
     ) -> Result<Option<Retained<NSArray<AnyObject>>>, HostError> {
         if types.is_empty() {
             return Ok(None);
         }
         let class = AnyClass::get(c"UTType").ok_or(HostError::Unsupported)?;
-        let mut found = Vec::with_capacity(types.len());
-        for kind in types {
-            let kind = kind.trim();
-            let by_identifier = || {
-                let string = NSString::from_str(kind);
-                // SAFETY: `+[UTType typeWithIdentifier:]` takes a string
-                // and returns a type or nil.
-                let found: Option<Retained<AnyObject>> =
-                    unsafe { msg_send![class, typeWithIdentifier: &*string] };
-                found
-            };
-            let by_extension = || {
-                let string = NSString::from_str(kind.trim_start_matches('.'));
-                // SAFETY: `+[UTType typeWithFilenameExtension:]` takes a
-                // string and returns a type or nil.
-                let found: Option<Retained<AnyObject>> =
-                    unsafe { msg_send![class, typeWithFilenameExtension: &*string] };
-                found
-            };
-            let identifier = kind.contains('.') && !kind.starts_with('.');
-            let utt = if identifier {
-                by_identifier().or_else(by_extension)
-            } else {
-                by_extension()
-            };
-            found.push(utt.ok_or(HostError::Invalid("a type names no file type"))?);
+        let mut found = Vec::new();
+        for extension in types.iter().flat_map(FileType::extensions) {
+            let string = NSString::from_str(extension);
+            // SAFETY: `+[UTType typeWithFilenameExtension:]` takes a string
+            // and returns a type or nil.
+            let made: Option<Retained<AnyObject>> =
+                unsafe { msg_send![class, typeWithFilenameExtension: &*string] };
+            found.push(made.ok_or(HostError::Invalid("a type names no file type"))?);
         }
         Ok(Some(NSArray::from_retained_slice(&found)))
-    }
-
-    /// `url`'s path, byte for byte as the file system calls take it;
-    /// `None` when it is not a file URL.
-    fn path(url: &NSURL) -> Option<PathBuf> {
-        // SAFETY: a file URL's `fileSystemRepresentation`: no argument, a
-        // NUL-terminated C string AppKit autoreleases (or NULL when the
-        // path cannot be represented); copied at once, before this main
-        // thread's pool can drain.
-        let path: *const c_char = unsafe { msg_send![url, fileSystemRepresentation] };
-        if path.is_null() {
-            return None;
-        }
-        // SAFETY: non-null, NUL-terminated, alive until the pool drains,
-        // which cannot happen inside this call.
-        let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
-        Some(PathBuf::from(OsStr::from_bytes(bytes)))
     }
 
     /// `window`'s AppKit window, on the main thread (`_mtm`).
@@ -1021,9 +994,8 @@ mod appkit {
         use super::*;
 
         /// The identifier of each type made, as `UTType` reports it.
-        fn identifiers(types: &[&str]) -> Result<Vec<String>, HostError> {
-            let types: Vec<String> = types.iter().map(|&kind| kind.to_owned()).collect();
-            let Some(made) = content_types(&types)? else {
+        fn identifiers(types: &[FileType]) -> Result<Vec<String>, HostError> {
+            let Some(made) = content_types(types)? else {
                 return Ok(Vec::new());
             };
             Ok(made
@@ -1036,29 +1008,45 @@ mod appkit {
                 .collect())
         }
 
-        /// Identifiers and extensions, with or without a dot, become the
-        /// system's types, in order; none means every file. No window: a
-        /// type is plain data.
+        /// Each type's endings become the system's types, in order; none means
+        /// every file. No window: a type is plain data.
         #[test]
         fn types_become_the_systems_types_in_order() {
             assert_eq!(identifiers(&[]), Ok(Vec::new()));
             assert_eq!(
-                identifiers(&["public.png", "csv", ".pdf", " public.plain-text "]),
-                Ok(vec![
-                    "public.png".to_owned(),
-                    "public.comma-separated-values-text".to_owned(),
-                    "com.adobe.pdf".to_owned(),
-                    "public.plain-text".to_owned(),
-                ])
+                identifiers(&[FileType::CSV, FileType::PICTURES]),
+                Ok([
+                    "public.comma-separated-values-text",
+                    "public.jpeg",
+                    "public.jpeg",
+                    "public.png",
+                    "public.heic",
+                    "public.heif",
+                ]
+                .map(str::to_owned)
+                .to_vec())
             );
-            let unknown = identifiers(&["kuiproofx", "gz"]).expect("dynamic types");
-            assert_eq!(unknown.len(), 2, "{unknown:?}");
-            assert!(unknown[0].starts_with("dyn."), "{unknown:?}");
-            assert_eq!(
-                identifiers(&["tar.gz"]),
-                Err(HostError::Invalid("a type names no file type")),
-                "a compound extension names no type"
-            );
+        }
+
+        /// The system makes a type of the endings a `FileType` takes, so a
+        /// panel that the fake shows is one that the system shows too. (It
+        /// makes none of a few invisible marks for the text's direction,
+        /// which `FileType` does not look for.)
+        #[test]
+        fn every_ending_a_type_takes_has_a_system_type() {
+            const ODD: FileType = FileType::new(&[
+                "kuiproofx",
+                "7z",
+                "c++",
+                "c#",
+                "$$$",
+                "x-y",
+                "a_b",
+                "donn\u{e9}es",
+            ]);
+            let made = identifiers(&[ODD]).expect("a type for each");
+            assert_eq!(made.len(), ODD.extensions().len(), "{made:?}");
+            assert!(made[0].starts_with("dyn."), "{made:?}");
         }
 
         /// A window takes a sheet while visible, minimized or hidden with
@@ -1139,6 +1127,7 @@ mod tests {
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
+    use kui_types::files::FileRef;
     use kui_types::host::{OpenPanel, ReplySink, SavePanel};
 
     use std::future::Future as _;
@@ -1348,6 +1337,10 @@ mod tests {
         job
     }
 
+    fn files(paths: &[&str]) -> Files {
+        paths.iter().copied().map(FileRef::at).collect()
+    }
+
     fn rig() -> (Rc<Sheets>, Held, Log) {
         let held = Held::default();
         (Sheets::new(Box::new(held.clone())), held, Log::default())
@@ -1356,8 +1349,8 @@ mod tests {
     /// The answers so far (a panel's: a reply holds no secret here).
     fn log_of(log: &Log) -> Vec<Result<HostReply, HostError>> {
         let copy = |reply: &HostReply| match reply {
-            HostReply::Paths(paths) => HostReply::Paths(paths.clone()),
-            HostReply::Path(path) => HostReply::Path(path.clone()),
+            HostReply::Opened(opened) => HostReply::Opened(opened.clone()),
+            HostReply::Saved(saved) => HostReply::Saved(saved.clone()),
             other => panic!("not a panel's answer: {other:?}"),
         };
         log.lock()
@@ -1370,7 +1363,7 @@ mod tests {
     /// The round trip: the sheet shows on its window, the user picks, the
     /// picks answer and the entry leaves the table.
     #[test]
-    fn a_pick_answers_the_paths() {
+    fn a_pick_answers_the_files() {
         let (sheets, held, log) = rig();
         let window = parent();
         let host_id = window.cell().host_id();
@@ -1381,14 +1374,17 @@ mod tests {
         sheets.show(job(&log, SavePanel::new(), None), None);
         assert_eq!(sheets.len(), 2);
         assert!(log_of(&log).is_empty(), "nothing answers before a pick");
-        let picked = vec![PathBuf::from("/tmp/a.csv"), PathBuf::from("/tmp/b.csv")];
+        let picked = Files {
+            refused: 1,
+            ..files(&["/tmp/a.csv", "/tmp/b.csv"])
+        };
         held.complete(0, Outcome::Picked(picked.clone()));
-        held.complete(1, Outcome::Picked(vec![PathBuf::from("/tmp/c.csv")]));
+        held.complete(1, Outcome::Picked(files(&["/tmp/c.csv"])));
         assert_eq!(
             log_of(&log),
             [
-                Ok(HostReply::Paths(picked)),
-                Ok(HostReply::Path(Some(PathBuf::from("/tmp/c.csv")))),
+                Ok(HostReply::Opened(Opened::Files(picked))),
+                Ok(HostReply::Saved(Saved::File(FileRef::at("/tmp/c.csv")))),
             ]
         );
         assert_eq!(sheets.len(), 0);
@@ -1396,10 +1392,12 @@ mod tests {
         assert_eq!(held.0.borrow().shown[1].0, None, "free-standing");
     }
 
-    /// The user's Cancel is an answer, an empty one; a panel that could not
-    /// show answers the OS's status.
+    /// The user's Cancel is an answer of its own; a panel that could not show
+    /// answers the OS's status, and a save panel with no place `Lost`, never
+    /// a Cancel the user did not make. An open panel whose every pick was
+    /// refused says that, and is no Cancel either.
     #[test]
-    fn a_cancel_answers_empty_and_a_failure_its_status() {
+    fn a_cancel_is_an_answer_and_a_failure_its_status() {
         let (sheets, held, log) = rig();
         sheets.show(job(&log, OpenPanel::files(), None), None);
         sheets.show(job(&log, SavePanel::new(), None), None);
@@ -1407,12 +1405,22 @@ mod tests {
         held.complete(0, Outcome::Cancelled);
         held.complete(1, Outcome::Cancelled);
         held.complete(2, Outcome::Failed(-1001));
+        sheets.show(job(&log, SavePanel::new(), None), None);
+        held.complete(3, Outcome::Picked(Files::default()));
+        let all_refused = Files {
+            files: Vec::new(),
+            refused: 1,
+        };
+        sheets.show(job(&log, OpenPanel::files(), None), None);
+        held.complete(4, Outcome::Picked(all_refused.clone()));
         assert_eq!(
             log_of(&log),
             [
-                Ok(HostReply::Paths(Vec::new())),
-                Ok(HostReply::Path(None)),
+                Ok(HostReply::Opened(Opened::Cancelled)),
+                Ok(HostReply::Saved(Saved::Cancelled)),
                 Err(HostError::Os(-1001)),
+                Err(HostError::Lost),
+                Ok(HostReply::Opened(Opened::Files(all_refused))),
             ]
         );
     }
@@ -1439,7 +1447,7 @@ mod tests {
     /// AppKit may run a completion inside the call that ends its panel, or
     /// inside the show. The table holds no borrow across either and takes
     /// an entry out before it ends it, so a close answers exactly one
-    /// `Lost` (not the end's empty pick), a cancel answers nothing, and a
+    /// `Lost` (not the end's own Cancel), a cancel answers nothing, and a
     /// show that fails at once answers its status and leaves no entry.
     #[test]
     fn a_completion_run_inside_the_end_or_the_show_answers_once() {
@@ -1451,11 +1459,7 @@ mod tests {
         let log = Log::default();
         sheets.show(job(&log, OpenPanel::files(), Some(id)), Some(&window));
         assert_eq!(sheets.end_window(id), 1);
-        assert_eq!(
-            log_of(&log),
-            [Err(HostError::Lost)],
-            "one Lost, no empty pick"
-        );
+        assert_eq!(log_of(&log), [Err(HostError::Lost)], "one Lost, no Cancel");
         let cancelled = job(&log, SavePanel::new(), Some(id));
         let ticket = cancelled.ticket;
         sheets.show(cancelled, Some(&window));
@@ -1504,7 +1508,7 @@ mod tests {
         assert_eq!(sheets.len(), 1, "the other window's sheet stays");
         assert_eq!(sheets.end_window(id1), 0, "nothing left on it");
         assert_eq!(sheets.end_all(), 1);
-        held.complete(1, Outcome::Picked(vec![PathBuf::from("/tmp/a")]));
+        held.complete(1, Outcome::Picked(files(&["/tmp/a"])));
         assert_eq!(log_of(&log), [Err(HostError::Lost), Err(HostError::Lost)]);
         assert_eq!(held.ended(), 2);
     }
@@ -1573,7 +1577,7 @@ mod tests {
         let (sheets, held, _log) = rig();
         let job = HostJob::new(OpenPanel::files().into(), Some(Box::new(Panics)));
         sheets.show(job, None);
-        held.complete(0, Outcome::Picked(Vec::new()));
+        held.complete(0, Outcome::Picked(Files::default()));
         assert_eq!(sheets.len(), 0);
     }
 
@@ -1625,7 +1629,7 @@ mod tests {
         );
         held.key_elsewhere(false);
         sheets.show(job(&log, OpenPanel::files(), Some(id)), Some(&window));
-        held.complete(3, Outcome::Picked(vec![PathBuf::from("/tmp/a.csv")]));
+        held.complete(3, Outcome::Picked(files(&["/tmp/a.csv"])));
         assert_eq!(key.sent.get(), 2, "key on the window or its sheet");
         held.key_elsewhere(true);
         sheets.show(job(&log, OpenPanel::files(), None), None);
@@ -1897,10 +1901,10 @@ mod tests {
         executor.drain();
         assert_eq!(held.0.borrow().shown[0].0, None, "free-standing");
         assert!(poll(&mut future).is_pending());
-        held.complete(0, Outcome::Picked(vec![PathBuf::from("/tmp/a.csv")]));
+        held.complete(0, Outcome::Picked(files(&["/tmp/a.csv"])));
         assert_eq!(
             poll(&mut future),
-            Poll::Ready(Ok(Some(PathBuf::from("/tmp/a.csv"))))
+            Poll::Ready(Ok(Saved::File(FileRef::at("/tmp/a.csv"))))
         );
         let dropped = handle.request(OpenPanel::folders());
         executor.drain();
@@ -1960,7 +1964,7 @@ mod tests {
         );
         executor.stop_main();
         assert_eq!(poll(&mut future), Poll::Ready(Err(HostError::Lost)));
-        held.complete(1, Outcome::Picked(vec![PathBuf::from("/tmp/a")]));
+        held.complete(1, Outcome::Picked(files(&["/tmp/a"])));
         held.complete(2, Outcome::Cancelled);
         assert_eq!(held.ended(), 3);
         assert_eq!(executor.sheets_showing(), 0);

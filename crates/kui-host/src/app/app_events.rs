@@ -27,7 +27,8 @@
 //!
 //! **Limits**, at launch and after: a URL over [`MAX_URL_BYTES`] is
 //! dropped (room for a sign-in callback's tokens), and an open-documents
-//! list keeps its first [`MAX_FILES`] paths; each with a warning. The same bound of [`EVENT_BOUND`] events waiting for the
+//! list keeps its first [`MAX_FILES`] files and counts the rest as refused;
+//! each with a warning. The same bound of [`EVENT_BOUND`] events waiting for the
 //! executor's pass holds after `ready`.
 //!
 //! **Security.** Any app or web page can open a custom-scheme URL. The
@@ -50,21 +51,22 @@
 //! measured on the host's headless timing rows against the loop before
 //! the route: while the window loop's event drain was inlined into its
 //! iteration, this variant's code there (`WindowEvent::App`'s arms and its
-//! string's and path list's drop) cost an idle refresh 7 instructions it
+//! string's and file list's drop) cost an idle refresh 7 instructions it
 //! never runs (661 to 668 per paced idle refresh, +1.06 %); with the drain
 //! out of line, an idle refresh reads 616 (-6.8 %), and the frame rows
-//! 0.1 % to 0.5 % less. Per event: one lock, one string or path list (each
-//! event owns them: one allocation per string; events are rare), one wake;
+//! 0.1 % to 0.5 % less. Per event: one lock, one string or file list (each
+//! event owns them: one allocation for a URL, three for a file; events are
+//! rare), one wake;
 //! on the executor's pass one atomic load while none waits, and per event
 //! a send down the window's channel.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use kui_types::files::Files;
 use parking_lot::Mutex;
 
 use crate::app::host_seam::drop_payload;
@@ -82,8 +84,11 @@ pub enum AppEvent {
     /// event's `Debug` form, which prints it whole).
     OpenUrl(String),
     /// Files opened from the Finder or dropped on the app's Dock icon (the
-    /// open-documents Apple Event), at most [`MAX_FILES`].
-    OpenFiles(Vec<PathBuf>),
+    /// open-documents Apple Event), at most [`MAX_FILES`]: the same value
+    /// as the open panel gives. What was sent with them and is no file on
+    /// this machine, is a folder (also a document that is one on disk, such
+    /// as `.rtfd`), or is past the limit, counts as refused.
+    OpenFiles(Files),
 }
 
 /// The most events the route holds for the owner window: before its setup
@@ -95,8 +100,8 @@ pub const EVENT_BOUND: usize = 32;
 /// (64 KiB); a longer one is dropped.
 pub const MAX_URL_BYTES: usize = 64 * 1024;
 
-/// The most paths an [`AppEvent::OpenFiles`] carries; the rest of a longer
-/// list are dropped.
+/// The most files an [`AppEvent::OpenFiles`] carries; the rest of a longer
+/// list count as refused.
 pub const MAX_FILES: usize = 4096;
 
 /// What the owner window does with each event, on the main thread: the
@@ -252,18 +257,21 @@ fn limited(event: AppEvent) -> Option<AppEvent> {
             );
             None
         }
-        AppEvent::OpenFiles(paths) if paths.is_empty() => {
+        AppEvent::OpenFiles(files) if files.files.is_empty() && files.refused == 0 => {
             tracing::debug!("an open-documents event with no files: dropped");
             None
         }
-        AppEvent::OpenFiles(mut paths) if paths.len() > MAX_FILES => {
+        AppEvent::OpenFiles(mut files) if files.files.len() > MAX_FILES => {
+            let listed = files.files.len();
             tracing::warn!(
-                listed = paths.len(),
+                listed,
                 kept = MAX_FILES,
                 "an open-documents event lists more files than the limit: the first are kept"
             );
-            paths.truncate(MAX_FILES);
-            Some(AppEvent::OpenFiles(paths))
+            files.files.truncate(MAX_FILES);
+            let cut = u32::try_from(listed - MAX_FILES).unwrap_or(u32::MAX);
+            files.refused = files.refused.saturating_add(cut);
+            Some(AppEvent::OpenFiles(files))
         }
         event => Some(event),
     }
@@ -477,25 +485,35 @@ impl AppEvents {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use std::ffi::{CStr, OsStr, c_char};
-    use std::os::unix::ffi::OsStrExt as _;
+    use std::ffi::c_void;
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::path::PathBuf;
     use std::ptr::NonNull;
     use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
     use block2_06::RcBlock;
     use objc2_06::rc::{Retained, autoreleasepool};
-    use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-    use objc2_06::{AnyThread, MainThreadMarker, define_class, msg_send, sel};
+    use objc2_06::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject};
+    use objc2_06::{AnyThread, MainThreadMarker, class, define_class, msg_send, sel};
     use objc2_app_kit_03::NSApplicationWillFinishLaunchingNotification;
     use objc2_foundation_03::{
-        NSAppleEventManager, NSNotification, NSNotificationCenter, NSObject, NSString, NSURL,
+        NSAppleEventManager, NSError, NSNotification, NSNotificationCenter, NSObject, NSString,
+        NSURL,
     };
 
     use super::{AppEvent, AppEventRoute, MAX_FILES, MAX_URL_BYTES, drop_payload};
+    use crate::file_url::{Folders, alias_url, files_of};
     use crate::ns_string::utf8_of;
 
+    /// `typeAEList`: a list, also one with nothing in it.
+    const LIST: u32 = u32::from_be_bytes(*b"list");
+    /// `typeFileURL`: the bytes of a URL.
+    const FILE_URL: u32 = u32::from_be_bytes(*b"furl");
+    /// `typeBookmarkData`: a bookmark.
+    const BOOKMARK: u32 = u32::from_be_bytes(*b"bmrk");
+    /// `typeAlias`: an alias record, the bookmark of earlier days.
+    const ALIAS: u32 = u32::from_be_bytes(*b"alis");
+    /// `typeNull`: a descriptor of nothing.
+    const NOTHING: u32 = u32::from_be_bytes(*b"null");
     /// `kInternetEventClass` and `kAEGetURL`, both `'GURL'`.
     pub(super) const GET_URL: (u32, u32) =
         (u32::from_be_bytes(*b"GURL"), u32::from_be_bytes(*b"GURL"));
@@ -610,59 +628,114 @@ mod mac {
     }
 
     /// The open-documents event's files: each item of its direct object's
-    /// list as a file URL, and its path. At most [`MAX_FILES`] are read (a
-    /// longer list is cut here, with a warning naming its length); a single
-    /// descriptor (not a list) is one file.
+    /// list, or the direct object itself when it is no list. At most
+    /// [`MAX_FILES`] items are read (a longer list is cut here, with a
+    /// warning naming its length, and the rest are refused). A list of
+    /// nothing gives nothing, not even something refused.
     fn read_files(event: &AnyObject) -> Option<AppEvent> {
         let direct = direct_object(event)?;
-        // SAFETY: a descriptor's `numberOfItems`: no argument, an
-        // `NSInteger` (0 for a descriptor that is not a list).
-        let count: isize = unsafe { msg_send![&*direct, numberOfItems] };
-        let mut paths = Vec::new();
-        if count <= 0 {
-            paths.extend(file_path(&direct));
-        } else {
-            if count > MAX_FILES as isize {
-                tracing::warn!(
-                    listed = count,
-                    kept = MAX_FILES,
-                    "an open-documents event lists more files than the limit: the first are kept"
-                );
-            }
-            for index in 1..=count.min(MAX_FILES as isize) {
-                // SAFETY: `descriptorAtIndex:` takes a 1-based
-                // `NSInteger` within `numberOfItems`, and returns a
-                // descriptor or nil.
-                let item: Option<Retained<AnyObject>> =
-                    unsafe { msg_send![&*direct, descriptorAtIndex: index] };
-                if let Some(item) = item {
-                    paths.extend(file_path(&item));
-                }
-            }
+        // SAFETY: a descriptor's `numberOfItems` and `descriptorType`: no
+        // argument, an `NSInteger` (0 for a descriptor that is not a list)
+        // and a `DescType` (a `u32` code).
+        let (count, kind): (isize, u32) = unsafe {
+            (
+                msg_send![&*direct, numberOfItems],
+                msg_send![&*direct, descriptorType],
+            )
+        };
+        // By its type, not its count: a script's description of a file has
+        // parts, and is one item all the same.
+        if kind != LIST && kind != NOTHING {
+            let files = files_of([url_in(&direct)], Folders::Refused);
+            return Some(AppEvent::OpenFiles(files));
         }
-        Some(AppEvent::OpenFiles(paths))
+        let listed = usize::try_from(count).unwrap_or(0);
+        if listed > MAX_FILES {
+            tracing::warn!(
+                listed,
+                kept = MAX_FILES,
+                "an open-documents event lists more files than the limit: the first are kept"
+            );
+        }
+        let items = (1..=listed.min(MAX_FILES)).map(|index| {
+            // SAFETY: `descriptorAtIndex:` takes a 1-based `NSInteger`
+            // within `numberOfItems`, and returns a descriptor or nil.
+            let item: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*direct, descriptorAtIndex: index as isize] };
+            url_in(&*item?)
+        });
+        let mut files = files_of(items, Folders::Refused);
+        let unread = u32::try_from(listed.saturating_sub(MAX_FILES)).unwrap_or(u32::MAX);
+        files.refused = files.refused.saturating_add(unread);
+        Some(AppEvent::OpenFiles(files))
     }
 
-    /// `item` as a file URL's path, byte for byte as the file system
-    /// calls take it (`fileSystemRepresentation`: a name's accented
-    /// letters decomposed, as the URL also gives them); `None` when it is
-    /// not a file (a coercion that fails).
-    fn file_path(item: &AnyObject) -> Option<PathBuf> {
-        // SAFETY: a descriptor's `fileURLValue` (macOS 10.11): no argument,
-        // a file URL or nil (coerced from an alias or a file URL).
-        let url: Option<Retained<NSURL>> = unsafe { msg_send![item, fileURLValue] };
-        let url = url?;
-        // SAFETY: a file URL's `fileSystemRepresentation`: no argument, a
-        // NUL-terminated C string that lives as long as the URL (or NULL
-        // when the path cannot be represented); copied before the URL
-        // drops.
-        let path: *const c_char = unsafe { msg_send![&*url, fileSystemRepresentation] };
-        if path.is_null() {
-            return None;
+    /// The URL in `item`, of whatever kind: the item may hold a web address.
+    /// `None` when it holds none, or none that can be found now.
+    ///
+    /// The item is asked by its type and not simply for its file, since any
+    /// program may send one:
+    ///
+    /// - The system makes a file of a text as well, read as an old path with
+    ///   colons: "no file" would be the file `/no file`, which nobody sent.
+    /// - To find a bookmark's file it mounts a disk image or a server that is
+    ///   not there, on this thread.
+    /// - Aliases are read here ([`alias_url`]): the system's reader is not
+    ///   given data from other programs.
+    ///
+    /// One wait is left: for a bookmark's file on a server that is mounted and
+    /// no longer answers.
+    fn url_in(item: &AnyObject) -> Option<Retained<NSURL>> {
+        // SAFETY: a descriptor's `descriptorType` and `data`: no argument, a
+        // `DescType` (a `u32` code), and its bytes, an `NSData`.
+        let (kind, data): (u32, Option<Retained<AnyObject>>) =
+            unsafe { (msg_send![item, descriptorType], msg_send![item, data]) };
+        let data = data?;
+        let bytes = bytes_of(&data);
+        match kind {
+            // SAFETY: a descriptor's `fileURLValue` (macOS 10.11): no
+            // argument, a URL or nil. Of this type it reads the bytes as a
+            // URL, and no disk. A long one takes long: 48 ms for each MB.
+            FILE_URL if bytes.len() <= MAX_URL_BYTES => unsafe { msg_send![item, fileURLValue] },
+            BOOKMARK if bytes.starts_with(b"book") => bookmarked(&data),
+            ALIAS => alias_url(bytes),
+            _ => None,
         }
-        // SAFETY: non-null, NUL-terminated, alive while `url` is.
-        let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
-        Some(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+
+    /// What `data`, an `NSData` that nothing changes, holds.
+    fn bytes_of(data: &AnyObject) -> &[u8] {
+        // SAFETY: an `NSData`'s `length` and `bytes`: no arguments, an
+        // `NSUInteger` and where that many bytes start (or NULL for none),
+        // which live as long as the data, borrowed here.
+        unsafe {
+            let length: usize = msg_send![data, length];
+            let bytes: *const c_void = msg_send![data, bytes];
+            if bytes.is_null() {
+                return &[];
+            }
+            std::slice::from_raw_parts(bytes.cast::<u8>(), length)
+        }
+    }
+
+    /// Where the file of the bookmark `data` is, if it can be found without
+    /// mounting a volume and without asking the person anything.
+    fn bookmarked(data: &AnyObject) -> Option<Retained<NSURL>> {
+        /// `NSURLBookmarkResolutionWithoutUI` and `..WithoutMounting`.
+        const QUIET: usize = (1 << 8) | (1 << 9);
+        // SAFETY: Foundation's class method, with its signature: an `NSData`
+        // of any bytes, options (an `NSUInteger`), no base URL and no wish
+        // for the two results in, a URL or nil out.
+        unsafe {
+            msg_send![
+                class!(NSURL),
+                URLByResolvingBookmarkData: data,
+                options: QUIET,
+                relativeToURL: None::<&NSURL>,
+                bookmarkDataIsStale: std::ptr::null_mut::<Bool>(),
+                error: None::<&mut Option<Retained<NSError>>>
+            ]
+        }
     }
 
     /// The process's one target, made on the first install and never
@@ -809,6 +882,8 @@ mod mac {
 
 #[cfg(test)]
 mod tests {
+    use kui_types::files::FileRef;
+
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
@@ -863,7 +938,9 @@ mod tests {
         events.route().push(url(1));
         events
             .route()
-            .push(AppEvent::OpenFiles(vec![PathBuf::from("/a/b.csv")]));
+            .push(AppEvent::OpenFiles(Files::from_iter([FileRef::at(
+                "/a/b.csv",
+            )])));
         events.route().push(url(2));
         events.pump();
         assert_eq!(wakes.count(), 0, "nothing to deliver before ready");
@@ -874,7 +951,7 @@ mod tests {
             *seen.borrow(),
             [
                 url(1),
-                AppEvent::OpenFiles(vec![PathBuf::from("/a/b.csv")]),
+                AppEvent::OpenFiles(Files::from_iter([FileRef::at("/a/b.csv")])),
                 url(2)
             ],
             "flushed at ready, in arrival order, with no pass"
@@ -934,8 +1011,10 @@ mod tests {
     }
 
     /// A URL over [`MAX_URL_BYTES`] is dropped (one at the limit is kept);
-    /// a file list keeps its first [`MAX_FILES`] paths; an empty one is
-    /// dropped; the same before and after `ready`.
+    /// a file list keeps its first [`MAX_FILES`] files and counts the rest;
+    /// an empty one is dropped, but one that holds only what was refused
+    /// arrives, so that the app can say so; the same before and after
+    /// `ready`.
     #[test]
     fn the_length_caps_hold_at_launch_and_after() {
         let (events, _) = route();
@@ -943,28 +1022,40 @@ mod tests {
         let at_limit = format!("kuiproof://{}", "a".repeat(MAX_URL_BYTES - 11));
         assert_eq!(at_limit.len(), MAX_URL_BYTES);
         let over = format!("{at_limit}b");
-        let many: Vec<PathBuf> = (0..MAX_FILES + 5)
-            .map(|n| PathBuf::from(format!("/f/{n}")))
+        let many: Files = (0..MAX_FILES + 5)
+            .map(|n| FileRef::at(format!("/f/{n}")))
             .collect();
+        let many = Files { refused: 2, ..many };
+        let refused = Files {
+            files: Vec::new(),
+            refused: 1,
+        };
         for _ in 0..2 {
             events.route().push(AppEvent::OpenUrl(over.clone()));
             events.route().push(AppEvent::OpenUrl(at_limit.clone()));
             events.route().push(AppEvent::OpenFiles(many.clone()));
-            events.route().push(AppEvent::OpenFiles(Vec::new()));
+            events.route().push(AppEvent::OpenFiles(Files::default()));
+            events.route().push(AppEvent::OpenFiles(refused.clone()));
             if seen.borrow().is_empty() {
                 events.ready(Some(sink(&seen)));
             } else {
                 events.pump();
             }
         }
-        let kept = AppEvent::OpenFiles(many[..MAX_FILES].to_vec());
+        let kept = AppEvent::OpenFiles(Files {
+            files: many.files[..MAX_FILES].to_vec(),
+            refused: 2 + 5,
+        });
+        let refused = AppEvent::OpenFiles(refused);
         assert_eq!(
             *seen.borrow(),
             [
                 AppEvent::OpenUrl(at_limit.clone()),
                 kept.clone(),
+                refused.clone(),
                 AppEvent::OpenUrl(at_limit),
-                kept
+                kept,
+                refused,
             ]
         );
         assert_eq!(events.dropped(), 0, "a cap is not the bound");

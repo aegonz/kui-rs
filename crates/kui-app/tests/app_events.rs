@@ -22,7 +22,6 @@
 //! after exit) is kui-host's `app_events` tests; the Apple Events reaching
 //! it are kui-host's `tests/app_events.rs`.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,6 +37,7 @@ use kui_host::app::wake::WakeReason;
 use kui_host::event::WindowEvent;
 use kui_records::Paint;
 use kui_types::Color;
+use kui_types::files::{FileRef, Files};
 
 type Log = Arc<Mutex<Vec<String>>>;
 
@@ -76,11 +76,15 @@ impl Body for Root {
     }
 }
 
+fn files(paths: &[&str]) -> Files {
+    paths.iter().copied().map(FileRef::at).collect()
+}
+
 /// What a handler logs for `event`.
 fn line(who: &str, event: &AppEvent) -> String {
     match event {
         AppEvent::OpenUrl(url) => format!("{who} {url}"),
-        AppEvent::OpenFiles(paths) => format!("{who} files {}", paths.len()),
+        AppEvent::OpenFiles(files) => format!("{who} files {}", files.files.len()),
         _ => format!("{who} other"),
     }
 }
@@ -164,10 +168,9 @@ fn handlers_run_in_order_and_a_write_shows_on_the_next_frame() {
     taken(&log);
 
     harness.send(url("kuiproof://ping?n=1"));
-    harness.send(WindowEvent::App(AppEvent::OpenFiles(vec![
-        PathBuf::from("/a.csv"),
-        PathBuf::from("/b.csv"),
-    ])));
+    harness.send(WindowEvent::App(AppEvent::OpenFiles(files(&[
+        "/a.csv", "/b.csv",
+    ]))));
     let step = harness.step();
     assert_eq!(
         taken(&log),
@@ -272,7 +275,7 @@ fn a_covered_owner_handles_an_app_event_with_no_frame() {
 fn launch_events_are_handled_before_the_first_frame() {
     let launch = vec![
         AppEvent::OpenUrl("kuiproof://launch?n=2".to_owned()),
-        AppEvent::OpenFiles(vec![PathBuf::from("/a.csv")]),
+        AppEvent::OpenFiles(files(&["/a.csv"])),
     ];
     let (mut harness, log, links) = window_on(Env::PANEL, true, launch.clone());
     assert_eq!(

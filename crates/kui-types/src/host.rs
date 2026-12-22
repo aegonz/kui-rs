@@ -37,6 +37,8 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::files::{FileType, Opened, Saved};
+
 /// A request's process-wide number. A [`HostRequest::Cancel`] names the
 /// request it ends by it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -229,7 +231,8 @@ fn host_of(rest: &str) -> Option<&str> {
 }
 
 /// Show files in the Finder, selected, after an export (host-seam note
-/// §4 (c)). Answers `()`.
+/// §4 (c)): `Reveal::new(file.path())` for a [`FileRef`](crate::files::FileRef).
+/// Answers `()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reveal {
     /// The files to select.
@@ -313,8 +316,12 @@ pub struct TitleBarAction;
 /// Pick files or folders to open (host-seam note §4 (e)).
 ///
 /// An open panel, as a sheet on the asking window, or free-standing when
-/// asked from a handle (no window). Answers the paths picked,
-/// `Vec<PathBuf>`, empty when the user cancels.
+/// asked from a handle (no window). Answers [`Opened`]: the files picked,
+/// or that the user cancelled.
+///
+/// A document that is a folder on disk (`.rtfd`) cannot be had from a panel
+/// for files, since KUI could not read it as one: with types set it is not
+/// offered, and without it counts as refused.
 ///
 /// One sheet shows on a window at a time: a second request while one shows
 /// answers [`HostError::Busy`] (a view starts it with `try_start`).
@@ -339,16 +346,8 @@ pub struct OpenPanel {
     /// The folder it shows first, absolute; the one the user last saw
     /// when `None`.
     pub directory: Option<PathBuf>,
-    /// The types it enables: type identifiers (`public.png`) or filename
-    /// extensions (`csv`, one part: `gz`, not `tar.gz`, which names no
-    /// type); every file when empty. An identifier must be one the system
-    /// or the app's Info.plist declares: the system host answers
-    /// [`HostError::Invalid`] for a compound extension or an undeclared
-    /// identifier, so an app's own format is best given as its one-part
-    /// extension. The check here ([`OpenPanel::check`]) and the fake host
-    /// accept both; a test makes the fake refuse one with
-    /// `ScriptedPanels::refuse_type` (kui-host).
-    pub types: Vec<String>,
+    /// The types it enables; every file when empty.
+    pub types: Vec<FileType>,
     /// Whether more than one may be picked.
     pub multiple: bool,
     /// Whether folders may be picked.
@@ -393,11 +392,10 @@ impl OpenPanel {
         self
     }
 
-    /// Enable only `types`: type identifiers or filename extensions, as
-    /// [`Self::types`] says (one part; a declared identifier).
+    /// Enable only files of `types`.
     #[must_use]
-    pub fn of_types(mut self, types: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.types = types.into_iter().map(Into::into).collect();
+    pub fn of(mut self, types: &[FileType]) -> Self {
+        self.types = types.to_vec();
         self
     }
 
@@ -422,9 +420,9 @@ impl OpenPanel {
         self
     }
 
-    /// Whether it may be shown: it picks files or folders, its directory
-    /// is absolute and UTF-8, and no type is empty. Every executor, the
-    /// fake host's included, checks it first.
+    /// Whether it may be shown: it picks files or folders, and its directory
+    /// is absolute and UTF-8. Every executor, the fake host's included,
+    /// checks it first.
     ///
     /// # Errors
     ///
@@ -435,16 +433,17 @@ impl OpenPanel {
                 "the panel picks neither files nor folders",
             ));
         }
-        check_panel(self.directory.as_deref(), &self.types)
+        check_directory(self.directory.as_deref())
     }
 }
 
 /// Pick where to save a file (host-seam note §4 (e)).
 ///
 /// A save panel, as a sheet on the asking window, or free-standing when
-/// asked from a handle. Answers the path picked, `Option<PathBuf>`, `None`
-/// when the user cancels. A file may already be there if the user chose to
-/// replace it.
+/// asked from a handle. Answers [`Saved`]: the place picked, or that the
+/// user cancelled. A file may already be there if the user chose to replace
+/// it. A place the system does not name as a file answers
+/// [`HostError::Lost`].
 ///
 /// One sheet shows on a window at a time, and a free-standing one does not
 /// bring the app forward (send [`Activate`] first), as for [`OpenPanel`].
@@ -455,16 +454,11 @@ pub struct SavePanel {
     /// The folder it shows first, absolute; the one the user last saw
     /// when `None`.
     pub directory: Option<PathBuf>,
-    /// The types it may save as: type identifiers or filename extensions
-    /// (one part: `gz`, not `tar.gz`); any when empty. The first one's
-    /// extension is added to a name typed without one. As for
-    /// [`OpenPanel::types`], the system host answers [`HostError::Invalid`]
-    /// for a compound extension or an identifier neither the system nor
-    /// the app's Info.plist declares, where the check and the fake host
-    /// accept it: give an app's own format as its one-part extension
-    /// (`SavePanel::new().of_types(["layout"])`, not `com.example.layout`
-    /// from a binary with no Info.plist).
-    pub types: Vec<String>,
+    /// The types it may save as; any when empty. A name typed without an
+    /// ending gets the system's own for the first of them, which may be
+    /// another spelling: `jpeg` for `jpg`. Where that matters, give the
+    /// whole name with [`Self::named`].
+    pub types: Vec<FileType>,
     /// Whether the panel offers to make a new folder.
     pub create_folders: bool,
 }
@@ -488,11 +482,10 @@ impl SavePanel {
         self
     }
 
-    /// Save only as `types`: type identifiers or filename extensions, as
-    /// [`Self::types`] says (one part; a declared identifier).
+    /// Save only as one of `types`.
     #[must_use]
-    pub fn of_types(mut self, types: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.types = types.into_iter().map(Into::into).collect();
+    pub fn of(mut self, types: &[FileType]) -> Self {
+        self.types = types.to_vec();
         self
     }
 
@@ -510,9 +503,8 @@ impl SavePanel {
         self
     }
 
-    /// Whether it may be shown: its name holds no `/`, its directory is
-    /// absolute and UTF-8, and no type is empty. Every executor checks it
-    /// first.
+    /// Whether it may be shown: its name holds no `/`, and its directory is
+    /// absolute and UTF-8. Every executor checks it first.
     ///
     /// # Errors
     ///
@@ -521,7 +513,7 @@ impl SavePanel {
         if self.name.as_deref().is_some_and(|name| name.contains('/')) {
             return Err(HostError::Invalid("the name holds a '/'"));
         }
-        check_panel(self.directory.as_deref(), &self.types)
+        check_directory(self.directory.as_deref())
     }
 }
 
@@ -531,8 +523,8 @@ impl Default for SavePanel {
     }
 }
 
-/// The rules both panels share: an absolute UTF-8 directory, no empty type.
-fn check_panel(directory: Option<&std::path::Path>, types: &[String]) -> Result<(), HostError> {
+/// The rule both panels share: an absolute UTF-8 directory.
+fn check_directory(directory: Option<&std::path::Path>) -> Result<(), HostError> {
     if let Some(directory) = directory {
         if directory.to_str().is_none() {
             return Err(HostError::Invalid("the directory is not UTF-8"));
@@ -540,12 +532,6 @@ fn check_panel(directory: Option<&std::path::Path>, types: &[String]) -> Result<
         if !directory.is_absolute() {
             return Err(HostError::Invalid("the directory is not absolute"));
         }
-    }
-    if types
-        .iter()
-        .any(|kind| kind.trim().trim_start_matches('.').is_empty())
-    {
-        return Err(HostError::Invalid("a type is empty"));
     }
     Ok(())
 }
@@ -1012,11 +998,11 @@ impl sealed::Request for SavePanel {
 }
 
 impl Ask for OpenPanel {
-    type Answer = Vec<PathBuf>;
+    type Answer = Opened;
 }
 
 impl Ask for SavePanel {
-    type Answer = Option<PathBuf>;
+    type Answer = Saved;
 }
 
 impl sealed::Request for StoreSecret {
@@ -1105,9 +1091,9 @@ pub enum HostRequest {
     /// [`HostReply::Done`].
     TitleBarAction(TitleBarAction),
     /// Pick files or folders to open (§4 (e)). Answers
-    /// [`HostReply::Paths`].
+    /// [`HostReply::Opened`].
     OpenPanel(OpenPanel),
-    /// Pick where to save (§4 (e)). Answers [`HostReply::Path`].
+    /// Pick where to save (§4 (e)). Answers [`HostReply::Saved`].
     SavePanel(SavePanel),
     /// Store, read or delete a Keychain item (§4 (f)), on the worker.
     /// Answers [`HostReply::Done`], [`HostReply::Secret`] or
@@ -1258,8 +1244,8 @@ impl From<SavePanel> for HostRequest {
     }
 }
 
-/// A request's answer. A user's Cancel in a panel is an answer (an empty
-/// one), not an error.
+/// A request's answer. A user's Cancel in a panel is an answer of its own,
+/// not an error.
 #[non_exhaustive]
 #[derive(Debug, PartialEq, Eq)]
 pub enum HostReply {
@@ -1269,10 +1255,10 @@ pub enum HostReply {
     Secret(Option<Secret>),
     /// Whether a Keychain delete found an item to delete.
     Deleted(bool),
-    /// An open panel's picks; empty when the user cancelled.
-    Paths(Vec<PathBuf>),
-    /// A save panel's pick; `None` when the user cancelled.
-    Path(Option<PathBuf>),
+    /// An open panel's picks, or its Cancel.
+    Opened(Opened),
+    /// A save panel's pick, or its Cancel.
+    Saved(Saved),
 }
 
 /// Why a request gave no answer.
@@ -1340,8 +1326,8 @@ impl FromReply for () {
             HostReply::Done => Ok(()),
             HostReply::Secret(_)
             | HostReply::Deleted(_)
-            | HostReply::Paths(_)
-            | HostReply::Path(_) => Err(OTHER_KIND),
+            | HostReply::Opened(_)
+            | HostReply::Saved(_) => Err(OTHER_KIND),
         }
     }
 }
@@ -1350,9 +1336,10 @@ impl FromReply for Option<Secret> {
     fn from_reply(reply: HostReply) -> Result<Self, HostError> {
         match reply {
             HostReply::Secret(secret) => Ok(secret),
-            HostReply::Done | HostReply::Deleted(_) | HostReply::Paths(_) | HostReply::Path(_) => {
-                Err(OTHER_KIND)
-            }
+            HostReply::Done
+            | HostReply::Deleted(_)
+            | HostReply::Opened(_)
+            | HostReply::Saved(_) => Err(OTHER_KIND),
         }
     }
 }
@@ -1361,32 +1348,33 @@ impl FromReply for bool {
     fn from_reply(reply: HostReply) -> Result<Self, HostError> {
         match reply {
             HostReply::Deleted(found) => Ok(found),
-            HostReply::Done | HostReply::Secret(_) | HostReply::Paths(_) | HostReply::Path(_) => {
+            HostReply::Done | HostReply::Secret(_) | HostReply::Opened(_) | HostReply::Saved(_) => {
                 Err(OTHER_KIND)
             }
         }
     }
 }
 
-impl FromReply for Vec<PathBuf> {
+impl FromReply for Opened {
     fn from_reply(reply: HostReply) -> Result<Self, HostError> {
         match reply {
-            HostReply::Paths(paths) => Ok(paths),
-            HostReply::Done | HostReply::Secret(_) | HostReply::Deleted(_) | HostReply::Path(_) => {
-                Err(OTHER_KIND)
-            }
-        }
-    }
-}
-
-impl FromReply for Option<PathBuf> {
-    fn from_reply(reply: HostReply) -> Result<Self, HostError> {
-        match reply {
-            HostReply::Path(path) => Ok(path),
+            HostReply::Opened(opened) => Ok(opened),
             HostReply::Done
             | HostReply::Secret(_)
             | HostReply::Deleted(_)
-            | HostReply::Paths(_) => Err(OTHER_KIND),
+            | HostReply::Saved(_) => Err(OTHER_KIND),
+        }
+    }
+}
+
+impl FromReply for Saved {
+    fn from_reply(reply: HostReply) -> Result<Self, HostError> {
+        match reply {
+            HostReply::Saved(saved) => Ok(saved),
+            HostReply::Done
+            | HostReply::Secret(_)
+            | HostReply::Deleted(_)
+            | HostReply::Opened(_) => Err(OTHER_KIND),
         }
     }
 }
@@ -1551,6 +1539,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::files::FileRef;
 
     /// The drop observer: what each `Secret` held as its drop ended, just
     /// before its buffer is freed, on this thread.
@@ -1707,48 +1696,47 @@ mod tests {
             Err(OTHER_KIND)
         );
         assert_eq!(bool::from_reply(HostReply::Done), Err(OTHER_KIND));
-        let picked = vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")];
-        assert_eq!(
-            <Vec<PathBuf>>::from_reply(HostReply::Paths(picked.clone())),
-            Ok(picked)
-        );
-        assert_eq!(
-            <Vec<PathBuf>>::from_reply(HostReply::Paths(Vec::new())),
-            Ok(Vec::new())
-        );
-        assert_eq!(
-            <Option<PathBuf>>::from_reply(HostReply::Path(Some("/tmp/a".into()))),
-            Ok(Some(PathBuf::from("/tmp/a")))
-        );
-        assert_eq!(
-            <Option<PathBuf>>::from_reply(HostReply::Path(None)),
-            Ok(None)
-        );
-        for other in [
-            HostReply::Done,
-            HostReply::Secret(None),
-            HostReply::Deleted(true),
-            HostReply::Path(None),
-        ] {
-            assert_eq!(<Vec<PathBuf>>::from_reply(other), Err(OTHER_KIND));
+        let picked = Opened::Files(["/tmp/a", "/tmp/b"].map(FileRef::at).into_iter().collect());
+        for opened in [picked, Opened::Cancelled] {
+            assert_eq!(
+                Opened::from_reply(HostReply::Opened(opened.clone())),
+                Ok(opened)
+            );
+        }
+        for saved in [Saved::File(FileRef::at("/tmp/a")), Saved::Cancelled] {
+            assert_eq!(
+                Saved::from_reply(HostReply::Saved(saved.clone())),
+                Ok(saved)
+            );
         }
         for other in [
             HostReply::Done,
             HostReply::Secret(None),
             HostReply::Deleted(true),
-            HostReply::Paths(Vec::new()),
+            HostReply::Saved(Saved::Cancelled),
         ] {
-            assert_eq!(<Option<PathBuf>>::from_reply(other), Err(OTHER_KIND));
+            assert_eq!(Opened::from_reply(other), Err(OTHER_KIND));
         }
-        for panel in [HostReply::Paths(Vec::new()), HostReply::Path(None)] {
+        for other in [
+            HostReply::Done,
+            HostReply::Secret(None),
+            HostReply::Deleted(true),
+            HostReply::Opened(Opened::Cancelled),
+        ] {
+            assert_eq!(Saved::from_reply(other), Err(OTHER_KIND));
+        }
+        for panel in [
+            HostReply::Opened(Opened::Cancelled),
+            HostReply::Saved(Saved::Cancelled),
+        ] {
             assert_eq!(<()>::from_reply(panel), Err(OTHER_KIND));
         }
         assert_eq!(
-            <Option<Secret>>::from_reply(HostReply::Path(None)),
+            <Option<Secret>>::from_reply(HostReply::Saved(Saved::Cancelled)),
             Err(OTHER_KIND)
         );
         assert_eq!(
-            bool::from_reply(HostReply::Paths(Vec::new())),
+            bool::from_reply(HostReply::Opened(Opened::Cancelled)),
             Err(OTHER_KIND)
         );
     }
@@ -1978,6 +1966,9 @@ mod tests {
             OpenUrl::web("a.example").check()
         );
         assert_eq!(HostRequest::from(Activate).check(), Ok(()));
+        // What a panel saved shows in the Finder.
+        let saved = FileRef::at("/tmp/June.csv");
+        assert_eq!(Reveal::new(saved.path()), Reveal::new(["/tmp/June.csv"]));
     }
 
     /// Each request type names its answer's type.
@@ -2005,10 +1996,10 @@ mod tests {
             HostRequest::from_ask(Activate),
             HostRequest::Activate(Activate)
         );
-        fn paths<A: Ask<Answer = Vec<PathBuf>>>(_: A) {}
-        fn path<A: Ask<Answer = Option<PathBuf>>>(_: A) {}
-        paths(OpenPanel::files());
-        path(SavePanel::new());
+        fn opened<A: Ask<Answer = Opened>>(_: A) {}
+        fn saved<A: Ask<Answer = Saved>>(_: A) {}
+        opened(OpenPanel::files());
+        saved(SavePanel::new());
         assert_eq!(
             HostRequest::from_ask(OpenPanel::folders()),
             HostRequest::OpenPanel(OpenPanel::folders())
@@ -2059,7 +2050,7 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_picks_something_from_an_absolute_folder_with_no_empty_type() {
+    fn a_panel_picks_something_from_an_absolute_folder() {
         assert_eq!(OpenPanel::files().check(), Ok(()));
         assert_eq!(OpenPanel::folders().multiple().check(), Ok(()));
         let neither = OpenPanel {
@@ -2072,20 +2063,8 @@ mod tests {
                 "the panel picks neither files nor folders"
             ))
         );
-        let typed = OpenPanel::files().of_types(["public.png", "csv", ".txt", "tar.gz"]);
-        assert_eq!(typed.check(), Ok(()));
-        for empty in ["", " ", "."] {
-            assert_eq!(
-                OpenPanel::files().of_types([empty]).check(),
-                Err(HostError::Invalid("a type is empty")),
-                "{empty:?}"
-            );
-            assert_eq!(
-                SavePanel::new().of_types([empty]).check(),
-                Err(HostError::Invalid("a type is empty")),
-                "{empty:?}"
-            );
-        }
+        let offered = OpenPanel::files().of(&[FileType::CSV, FileType::PICTURES]);
+        assert_eq!(offered.check(), Ok(()));
         assert_eq!(OpenPanel::files().in_directory("/tmp").check(), Ok(()));
         assert_eq!(
             OpenPanel::files().in_directory("tmp").check(),

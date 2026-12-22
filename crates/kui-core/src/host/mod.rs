@@ -433,7 +433,6 @@ const fn failure(error: HostError) -> Failure<HostError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     use crate::cells::Changes;
     use crate::inbox::{Budget, Inbox};
@@ -728,7 +727,7 @@ mod tests {
         let changes = Changes::new(64, || {});
         let outbox = Arc::new(HostOutbox::new());
         let (_inbox, replies) = Inbox::new(&changes, 1, Newer);
-        let mut call = HostCall::<Vec<PathBuf>>::new(Arc::clone(&outbox), replies);
+        let mut call = HostCall::<kui_types::files::Opened>::new(Arc::clone(&outbox), replies);
         let mut remote = Local::tracked(Remote::Idle, 7);
         let mut marks = Marks::new();
         let take = || {

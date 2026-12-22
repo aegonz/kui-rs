@@ -1195,7 +1195,8 @@ impl<'w> SetupCx<'w> {
     /// over
     /// [`MAX_URL_BYTES`](kui_host::app::app_events::MAX_URL_BYTES) is
     /// dropped, and a file list keeps its first
-    /// [`MAX_FILES`](kui_host::app::app_events::MAX_FILES) paths.
+    /// [`MAX_FILES`](kui_host::app::app_events::MAX_FILES) files and counts
+    /// the rest as refused.
     pub fn on_app_event(
         &mut self,
         handler: impl FnMut(&mut AppEventCx<'_>, &AppEvent) + Send + 'static,

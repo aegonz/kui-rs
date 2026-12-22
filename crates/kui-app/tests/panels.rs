@@ -3,8 +3,9 @@
 //! fake host.
 //!
 //! - A panel request round-trips: the fake holds it as the panel it is, and
-//!   the picks settle the remote; the user's Cancel is an answer, an empty
-//!   one.
+//!   the picks settle the remote; the user's Cancel is an answer of its own.
+//! - One function of the app takes in the files of a panel and those opened
+//!   from the Finder.
 //! - The running fake answers each panel from its script (`ScriptedPanels`):
 //!   the next pick, or a Cancel.
 //! - A panel's cancel reaches the host at once (it can close the panel
@@ -12,9 +13,8 @@
 //! - `try_start` refuses while a panel is up (one sheet per window); a
 //!   second call's panel on the same window reaches the host and fails
 //!   `Busy`, as on the system host.
-//! - A type the test makes the scripted panels refuse fails `Invalid`, as
-//!   the system host answers a compound extension or an undeclared
-//!   identifier.
+//! - A panel that its own check refuses fails `Invalid`, as on the system
+//!   host.
 //! - Idle: no frame and no main wake while a panel shows, none after its
 //!   answer, and steady frames after the answer allocate nothing.
 //!
@@ -23,8 +23,9 @@
 //! handle) is the process executor's: kui-host's `services/panels.rs`
 //! tests it with held stand-in panels.
 
-use std::path::PathBuf;
+use std::cell::Cell;
 
+use kui_app::AppEvent;
 use kui_app::testing::{Env, Harness};
 use kui_core::cells::Local;
 use kui_core::host::{
@@ -33,28 +34,32 @@ use kui_core::host::{
 };
 use kui_core::node::{MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::lane::Paint;
-use kui_core::phase::{Body, PaintCx, Rd, StateId, Untracked};
+use kui_core::phase::{Body, Config, Marks, PaintCx, Rd, StateId, Untracked};
 use kui_core::remote::{Failure, Remote, ReqId};
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
 use kui_host::app::host_seam::Seen;
+use kui_host::event::WindowEvent;
 use kui_records::KindId;
 use kui_types::Color;
+use kui_types::files::{FileRef, FileType, Files, Opened, Saved};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
 
-type Picked = Remote<Vec<PathBuf>, HostError>;
-type Saved = Remote<Option<PathBuf>, HostError>;
+type Picked = Remote<Opened, HostError>;
+type Exported = Remote<Saved, HostError>;
 
 kui_core::state! {
     /// An import's and an export's state: the remotes the view reads and
     /// the calls that show the panels.
-    struct Files {
+    struct Import {
         picked: Local<Picked>,
-        open: Untracked<HostCall<Vec<PathBuf>>>,
-        saved: Local<Saved>,
-        save: Untracked<HostCall<Option<PathBuf>>>,
+        open: Untracked<HostCall<Opened>>,
+        saved: Local<Exported>,
+        save: Untracked<HostCall<Saved>>,
+        /// What came in, from a panel or from the Finder.
+        taken: Local<Vec<Files>>,
         link: Local<Remote<(), HostError>>,
         url: Untracked<HostCall<()>>,
         /// A tick the view also reads: steady frames.
@@ -64,7 +69,7 @@ kui_core::state! {
 
 /// The view: a square whose colour follows the picks, its Paints counted.
 struct FilesView {
-    st: StateId<Files>,
+    st: StateId<Import>,
     paints: u64,
 }
 
@@ -75,7 +80,10 @@ impl Body for FilesView {
         let shade = match rd.local(&files.picked) {
             Remote::Idle => 0,
             Remote::Pending { .. } => 1,
-            Remote::Ready { value, .. } => 2 + u8::try_from(value.len()).unwrap_or(0),
+            Remote::Ready { value, .. } => match value {
+                Opened::Files(files) => 3 + u8::try_from(files.files.len()).unwrap_or(0),
+                Opened::Cancelled => 2,
+            },
             Remote::Failed { .. } => 99,
         };
         let tick = u8::try_from(*rd.local(&files.tick) % 200).unwrap_or(0);
@@ -88,7 +96,7 @@ impl Body for FilesView {
 
 struct Window {
     h: Harness,
-    st: StateId<Files>,
+    st: StateId<Import>,
     view: NodeId,
 }
 
@@ -97,25 +105,26 @@ impl Window {
         let mut h = Harness::new(Env::PANEL, ());
         let root = h.root();
         let (st, view) = h.edit(|lease| {
-            let (open, open_replies) = lease.host_call::<Vec<PathBuf>>();
-            let (save, save_replies) = lease.host_call::<Option<PathBuf>>();
+            let (open, open_replies) = lease.host_call::<Opened>();
+            let (save, save_replies) = lease.host_call::<Saved>();
             let (url, url_replies) = lease.host_call::<()>();
-            let st = lease.insert_state(|cx| Files {
+            let st = lease.insert_state(|cx| Import {
                 picked: cx.local(Remote::Idle),
                 open: Untracked::new(open),
                 saved: cx.local(Remote::Idle),
                 save: Untracked::new(save),
+                taken: cx.local(Vec::new()),
                 link: cx.local(Remote::Idle),
                 url: Untracked::new(url),
                 tick: cx.local(0),
             });
-            lease.own_inbox(open_replies, st, |s: &mut Files, marks, reply| {
+            lease.own_inbox(open_replies, st, |s: &mut Import, marks, reply| {
                 reply.apply(&mut s.picked, marks);
             });
-            lease.own_inbox(save_replies, st, |s: &mut Files, marks, reply| {
+            lease.own_inbox(save_replies, st, |s: &mut Import, marks, reply| {
                 reply.apply(&mut s.saved, marks);
             });
-            lease.own_inbox(url_replies, st, |s: &mut Files, marks, reply| {
+            lease.own_inbox(url_replies, st, |s: &mut Import, marks, reply| {
                 reply.apply(&mut s.link, marks);
             });
             let spec = MountSpec {
@@ -193,7 +202,7 @@ impl Window {
             .clone()
     }
 
-    fn saved(&mut self) -> Saved {
+    fn saved(&mut self) -> Exported {
         let st = self.st;
         let lease = self.h.core_mut().lease();
         lease
@@ -219,17 +228,21 @@ impl Window {
     }
 }
 
-fn paths(names: &[&str]) -> Vec<PathBuf> {
-    names.iter().map(PathBuf::from).collect()
+fn files(paths: &[&str]) -> Files {
+    paths.iter().copied().map(FileRef::at).collect()
+}
+
+fn opened(paths: &[&str]) -> Opened {
+    Opened::Files(files(paths))
 }
 
 /// An open panel round-trips: the fake host holds the panel request as
 /// asked, and the picks settle the remote on the next frame; a save
-/// panel's pick, then the user's Cancel, an empty answer.
+/// panel's pick, then the user's Cancel.
 #[test]
-fn a_panel_round_trips_and_a_cancel_answers_empty() {
+fn a_panel_round_trips_and_a_cancel_is_an_answer() {
     let mut w = Window::new();
-    let asked = OpenPanel::files().multiple().of_types(["csv"]);
+    let asked = OpenPanel::files().multiple().of(&[FileType::CSV]);
     assert_eq!(w.open(asked.clone()), Ok(ReqId::new(1)));
     w.h.step();
     let ticket = w.held();
@@ -237,8 +250,8 @@ fn a_panel_round_trips_and_a_cancel_answers_empty() {
         assert_eq!(jobs[0].request, HostRequest::OpenPanel(asked));
         assert_eq!(jobs[0].executor(), Executor::Main);
     });
-    let picked = paths(&["/tmp/a.csv", "/tmp/b.csv"]);
-    assert!(w.h.host().answer(ticket, HostReply::Paths(picked.clone())));
+    let picked = opened(&["/tmp/a.csv", "/tmp/b.csv"]);
+    assert!(w.h.host().answer(ticket, HostReply::Opened(picked.clone())));
     let paints = w.paints();
     w.h.step();
     assert_eq!(
@@ -252,28 +265,31 @@ fn a_panel_round_trips_and_a_cancel_answers_empty() {
     w.save(SavePanel::new().named("report.csv")).unwrap();
     w.h.step();
     let save = w.held();
-    assert!(
-        w.h.host()
-            .answer(save, HostReply::Path(Some("/tmp/r.csv".into())))
-    );
+    assert!(w.h.host().answer(
+        save,
+        HostReply::Saved(Saved::File(FileRef::at("/tmp/r.csv")))
+    ));
     w.h.step();
     assert_eq!(
         w.saved(),
         Remote::Ready {
             req: ReqId::new(1),
-            value: Some(PathBuf::from("/tmp/r.csv"))
+            value: Saved::File(FileRef::at("/tmp/r.csv"))
         }
     );
     w.save(SavePanel::new()).unwrap();
     w.h.step();
     let cancelled = w.held();
-    assert!(w.h.host().answer(cancelled, HostReply::Path(None)));
+    assert!(
+        w.h.host()
+            .answer(cancelled, HostReply::Saved(Saved::Cancelled))
+    );
     w.h.step();
     assert_eq!(
         w.saved(),
         Remote::Ready {
             req: ReqId::new(2),
-            value: None
+            value: Saved::Cancelled
         },
         "the user's Cancel is an answer"
     );
@@ -294,7 +310,7 @@ fn the_running_fake_answers_panels_from_its_script() {
         w.picked(),
         Remote::Ready {
             req: ReqId::new(1),
-            value: paths(&["/tmp/a.csv"])
+            value: opened(&["/tmp/a.csv"])
         }
     );
     w.open(OpenPanel::files()).unwrap();
@@ -304,7 +320,7 @@ fn the_running_fake_answers_panels_from_its_script() {
         w.picked(),
         Remote::Ready {
             req: ReqId::new(2),
-            value: Vec::new()
+            value: Opened::Cancelled
         },
         "the scripted Cancel"
     );
@@ -315,7 +331,7 @@ fn the_running_fake_answers_panels_from_its_script() {
         w.saved(),
         Remote::Ready {
             req: ReqId::new(1),
-            value: None
+            value: Saved::Cancelled
         },
         "nothing scripted: a Cancel"
     );
@@ -332,7 +348,10 @@ fn try_start_refuses_while_a_panel_is_up() {
     assert_eq!(w.open(OpenPanel::folders()), Err(HostRefused::Busy));
     w.h.step();
     let ticket = w.held();
-    assert!(w.h.host().answer(ticket, HostReply::Paths(Vec::new())));
+    assert!(
+        w.h.host()
+            .answer(ticket, HostReply::Opened(Opened::Cancelled))
+    );
     w.h.step();
     assert_eq!(w.open(OpenPanel::folders()), Ok(ReqId::new(2)));
 }
@@ -361,14 +380,14 @@ fn a_second_call_s_panel_on_one_window_fails_busy() {
     assert_eq!(w.held(), import, "the import is still the one held");
     assert!(
         w.h.host()
-            .answer(import, HostReply::Paths(paths(&["/tmp/a.csv"])))
+            .answer(import, HostReply::Opened(opened(&["/tmp/a.csv"])))
     );
     w.h.step();
     assert_eq!(
         w.picked(),
         Remote::Ready {
             req: ReqId::new(1),
-            value: paths(&["/tmp/a.csv"])
+            value: opened(&["/tmp/a.csv"])
         }
     );
     assert_eq!(w.save(SavePanel::new()), Ok(ReqId::new(2)), "free again");
@@ -376,27 +395,92 @@ fn a_second_call_s_panel_on_one_window_fails_busy() {
     assert_eq!(w.h.host().tickets().len(), 1, "the export is held");
 }
 
-/// A panel for a type the system host cannot make (a compound extension,
-/// an undeclared identifier) fails `Invalid` once the test tells the
-/// scripted panels so, and is never held: the headless side of a bare
-/// binary's `of_types(["com.example.layout"])`.
+/// A panel that its own check refuses fails `Invalid` and is never held, as
+/// on the system host.
 #[test]
-fn a_refused_type_fails_invalid() {
+fn a_panel_its_check_refuses_fails_invalid() {
     let mut w = Window::new();
-    w.h.host().panels().refuse_type("com.example.layout");
-    w.save(SavePanel::new().of_types(["com.example.layout"]))
-        .unwrap();
+    w.save(SavePanel::new().in_directory("tmp")).unwrap();
     w.h.step();
     w.h.step();
     assert_eq!(
         w.saved(),
         Remote::Failed {
             req: ReqId::new(1),
-            error: Failure::App(HostError::Invalid("a type names no file type")),
+            error: Failure::App(HostError::Invalid("the directory is not absolute")),
             last: None,
         }
     );
     assert!(w.h.host().tickets().is_empty(), "never held");
+}
+
+/// One function of the app takes in the files of the open panel and those
+/// opened from the Finder, with the names and the count of the refused. Both
+/// sides are fakes here, given one value: that the system's two ways make
+/// the same value is kui-host's to test, where one function reads both
+/// (`file_url`).
+#[test]
+fn one_function_takes_in_the_panels_files_and_the_finders() {
+    fn take_in(import: &mut Import, marks: &mut Marks, files: Files) {
+        import.taken.edit(marks, |taken| taken.push(files));
+    }
+    let made = Cell::new(None);
+    let mut h = Harness::with_root(Env::PANEL, Config::default(), |cx| {
+        let (open, replies) = cx.host_call::<Opened>();
+        let (save, _) = cx.host_call::<Saved>();
+        let (url, _) = cx.host_call::<()>();
+        let st = cx.insert_state(|cx| Import {
+            picked: cx.local(Remote::Idle),
+            open: Untracked::new(open),
+            saved: cx.local(Remote::Idle),
+            save: Untracked::new(save),
+            taken: cx.local(Vec::new()),
+            link: cx.local(Remote::Idle),
+            url: Untracked::new(url),
+            tick: cx.local(0),
+        });
+        cx.own_inbox(replies, st, |s: &mut Import, marks, reply| {
+            reply.apply(&mut s.picked, marks);
+            if let Remote::Ready {
+                value: Opened::Files(files),
+                ..
+            } = s.picked.current()
+            {
+                let files = files.clone();
+                take_in(s, marks, files);
+            }
+        });
+        cx.on_app_event(move |cx, event| {
+            if let AppEvent::OpenFiles(files) = event {
+                cx.update(st, |s, marks| take_in(s, marks, files.clone()));
+            }
+        });
+        made.set(Some(st));
+        FilesView { st, paints: 0 }
+    });
+    let st = made.get().expect("setup ran");
+    let sent = Files {
+        refused: 1,
+        ..files(&["/tmp/July 2026.csv", "/tmp/August 2026.csv"])
+    };
+    h.host().run_in_order(true);
+    h.host().panels().pick_files(sent.clone());
+    h.edit(|lease| {
+        lease.update(st, |s, marks| {
+            let panel = OpenPanel::files().multiple();
+            s.open.get_mut().start(&mut s.picked, marks, panel)
+        })
+    })
+    .expect("the state")
+    .expect("started");
+    h.steps(4);
+    h.send(WindowEvent::App(AppEvent::OpenFiles(sent.clone())));
+    h.steps(4);
+    let lease = h.core_mut().lease();
+    let taken = lease.state(st).expect("the state").taken.get(&lease);
+    assert_eq!(*taken, [sent.clone(), sent]);
+    let names: Vec<&str> = taken[1].files.iter().map(FileRef::name).collect();
+    assert_eq!(names, ["July 2026.csv", "August 2026.csv"]);
 }
 
 /// A panel's cancel reaches the host at once: the panel showing can be
@@ -458,7 +542,7 @@ fn an_idle_window_with_a_panel_up_does_nothing() {
     assert_eq!(w.h.host().main_wakes(), wakes, "and no wake");
     assert!(
         w.h.host()
-            .answer(ticket, HostReply::Paths(paths(&["/tmp/a"])))
+            .answer(ticket, HostReply::Opened(opened(&["/tmp/a"])))
     );
     w.h.step();
     assert_eq!(w.h.steps(8).frames, 0, "idle after the answer");

@@ -23,6 +23,7 @@
 
 pub mod catalog;
 mod color;
+pub mod files;
 mod frame_path;
 mod geometry;
 pub mod host;

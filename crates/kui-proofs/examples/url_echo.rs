@@ -71,6 +71,7 @@ use kui_app::{AppEvent, WindowCounts, WindowOptions, run};
 use kui_core::cells::Local;
 use kui_core::phase::{Body, PaintCx, Rd, StateId, lane};
 use kui_records::Paint;
+use kui_types::files::FileRef;
 use kui_types::host::OpenUrl;
 use kui_types::{Color, Size};
 
@@ -120,9 +121,9 @@ fn record(frames: u64, what: &str) {
 fn described(event: &AppEvent) -> String {
     match event {
         AppEvent::OpenUrl(url) => format!("url={url}"),
-        AppEvent::OpenFiles(paths) => {
-            let mut text = format!("files={}", paths.len());
-            for path in paths {
+        AppEvent::OpenFiles(opened) => {
+            let mut text = format!("files={} refused={}", opened.files.len(), opened.refused);
+            for path in opened.files.iter().filter_map(FileRef::path) {
                 text.push(' ');
                 text.push_str(&path.to_string_lossy());
             }

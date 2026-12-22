@@ -126,6 +126,7 @@
 //!     _: (Toast<u32>, Toasts<u32>, ToastId, ToastHost<Counter, u32, Counter, ()>),
 //!     _: (Checkbox, Change<bool>, To<Action<Counter, (), bool>>),
 //!     _: (SessionOptions, RememberKey, Remembered),
+//!     _: (FileRef, FileType, Files),
 //! ) {
 //! }
 //! # #[derive(PartialEq)] struct Bar;
@@ -412,6 +413,10 @@ pub mod prelude {
     // has a `Slot` of its own.
     pub use kui_app::SessionOptions;
     pub use kui_types::{RememberKey, Remembered};
+    // Files as values: what the open panel and the Finder give an app, and
+    // the kinds a panel offers (kui-types). The panels' own answers stay
+    // with their requests, in `kui::types`.
+    pub use kui_types::files::{FileRef, FileType, Files};
     // The cells an app's state is made of (kui-core).
     pub use kui_core::cells::{ByPtr, Latest, LatestTx, Local, Shared, SharedTx, Words};
     // The window's state, its fields that are not cells, and its updates

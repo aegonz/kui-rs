@@ -183,6 +183,7 @@ use kui_host::app::host_seam::{
     HostFuture, HostHandle, PanelEnds, focus_losses, main_job_times, panel_ends,
 };
 use kui_records::Paint;
+use kui_types::files::{Opened, Saved};
 use kui_types::{Color, Size};
 
 /// The first open sheet's text in the pick and twice arms: replaced.
@@ -535,10 +536,10 @@ impl Grid {
 kui_core::state! {
     /// The panels' calls and what they answered.
     struct Check {
-        picked: Local<Remote<Vec<PathBuf>, HostError>>,
-        open: Untracked<HostCall<Vec<PathBuf>>>,
-        saved: Local<Remote<Option<PathBuf>, HostError>>,
-        save: Untracked<HostCall<Option<PathBuf>>>,
+        picked: Local<Remote<Opened, HostError>>,
+        open: Untracked<HostCall<Opened>>,
+        saved: Local<Remote<Saved, HostError>>,
+        save: Untracked<HostCall<Saved>>,
         tick: Local<u64>,
         arm: Untracked<Arm>,
         /// The pick arm shows the save sheet after the open one.
@@ -593,15 +594,27 @@ fn idle_read(counts: &WindowCounts) {
     }
 }
 
-fn on_open(check: &mut Check, marks: &mut Marks, reply: &mut Reply<Vec<PathBuf>, HostError>) {
+/// How many files the user picked: none for a Cancel.
+fn picks(opened: &Opened) -> usize {
+    match opened {
+        Opened::Files(files) => files.files.len(),
+        Opened::Cancelled => 0,
+    }
+}
+
+fn on_open(check: &mut Check, marks: &mut Marks, reply: &mut Reply<Opened, HostError>) {
     reply.apply(&mut check.picked, marks);
     let arm = *check.arm.get_mut();
     match check.picked.current() {
         Remote::Ready { value, .. } => {
-            record(&format!("open answered n={} {}", value.len(), show_times()));
+            record(&format!(
+                "open answered n={} {}",
+                picks(value),
+                show_times()
+            ));
             if arm == Arm::Close {
                 fail("close: the sheet answered a pick, not Lost".to_owned());
-            } else if !value.is_empty() {
+            } else if picks(value) > 0 {
                 mark("open-ready");
             } else if matches!(arm, Arm::Pick | Arm::Twice) {
                 fail(format!("{}: the open answered nothing picked", arm.name()));
@@ -626,16 +639,16 @@ fn on_open(check: &mut Check, marks: &mut Marks, reply: &mut Reply<Vec<PathBuf>,
     }
 }
 
-fn on_save(check: &mut Check, marks: &mut Marks, reply: &mut Reply<Option<PathBuf>, HostError>) {
+fn on_save(check: &mut Check, marks: &mut Marks, reply: &mut Reply<Saved, HostError>) {
     reply.apply(&mut check.saved, marks);
     match check.saved.current() {
         Remote::Ready { value, .. } => {
             record(&format!(
                 "save answered some={} {}",
-                value.is_some(),
+                matches!(value, Saved::File(_)),
                 show_times()
             ));
-            if value.is_some() {
+            if matches!(value, Saved::File(_)) {
                 mark("save-ready");
             } else {
                 fail("pick: the save answered nothing picked".to_owned());
@@ -755,7 +768,7 @@ impl Body for Bar {
 /// quit, whose answer the exit hook reads.
 struct Scope {
     host: HostHandle,
-    quit_panel: Mutex<Option<HostFuture<Vec<PathBuf>>>>,
+    quit_panel: Mutex<Option<HostFuture<Opened>>>,
 }
 
 /// Wakes the thread that waits ([`block_on`]).
@@ -786,13 +799,13 @@ fn block_on<F: Future>(future: F) -> F::Output {
 fn free_panels(scope: &Scope) {
     thread::sleep(FREE_AFTER);
     match block_on(scope.host.request(OpenPanel::files().titled(FREE_PICK_CUE))) {
-        Ok(paths) => {
+        Ok(opened) => {
             record(&format!(
                 "free open answered n={} {}",
-                paths.len(),
+                picks(&opened),
                 show_times()
             ));
-            if paths.is_empty() {
+            if picks(&opened) == 0 {
                 fail("free: the open answered nothing picked".to_owned());
             } else {
                 mark("free-picked");
@@ -835,7 +848,7 @@ fn on_exit(scope: &Scope, cx: &mut ExitCx<'_>) {
                 record("free quit answered lost");
                 mark("free-quit-lost");
             }
-            Some(Ok(paths)) => record(&format!("free quit answered n={}", paths.len())),
+            Some(Ok(opened)) => record(&format!("free quit answered n={}", picks(&opened))),
             Some(Err(error)) => record(&format!("free quit failed {}", word(&error))),
             None => record("free quit unanswered"),
         }
@@ -987,8 +1000,8 @@ fn setup(cx: &mut SetupCx<'_>, scope: &Arc<Scope>, arm: Arm, feed_stop: Arc<Atom
     let counts = cx.counts();
     let _ = COUNTS.set(Arc::clone(&counts));
     let grid = Arc::new(Mutex::new(Grid::default()));
-    let (open, open_replies) = cx.host_call::<Vec<PathBuf>>();
-    let (save, save_replies) = cx.host_call::<Option<PathBuf>>();
+    let (open, open_replies) = cx.host_call::<Opened>();
+    let (save, save_replies) = cx.host_call::<Saved>();
     let (feed_inbox, feed) = Inbox::new(
         cx.changes(),
         8,

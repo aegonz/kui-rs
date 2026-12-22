@@ -18,8 +18,9 @@
 //!   a single file not in a list is one file;
 //! - an event with no direct object, a URL with no UTF-8 form (a lone
 //!   UTF-16 surrogate: handled, nothing delivered), a URL over the limit,
-//!   and a list longer than the limit (cut to it) are handled as the
-//!   route's rules say;
+//!   a list longer than the limit (cut to it, the rest counted), a list
+//!   with things that are no files, and a list of nothing are handled as
+//!   the route's rules say;
 //! - a second install while one is live is refused; the drop removes both
 //!   handlers, and a later install works again.
 //!
@@ -49,12 +50,13 @@ mod mac {
     use kui_host::app::app_events::{AppEvent, MAX_FILES, MAX_URL_BYTES};
     use kui_host::app::host_seam::ProcessExecutor;
     use kui_host::app::ime_slot::ImeWake;
+    use kui_types::files::{FileRef, Files};
     use kui_types::host::HostJob;
-    use objc2_06::rc::{Retained, autoreleasepool};
+    use objc2_06::rc::{Allocated, Retained, autoreleasepool};
     use objc2_06::runtime::{AnyClass, AnyObject, Sel};
     use objc2_06::{MainThreadMarker, class, msg_send, sel};
     use objc2_app_kit_03::{NSApplication, NSApplicationActivationPolicy};
-    use objc2_foundation_03::{NSAppleEventManager, NSString, NSURL};
+    use objc2_foundation_03::{NSAppleEventManager, NSError, NSString, NSURL};
 
     /// `errAEEventNotHandled`: no handler took the event.
     const NOT_HANDLED: i16 = -1708;
@@ -167,12 +169,16 @@ mod mac {
 
     /// An open-documents event listing `paths` as file URLs.
     fn open_documents(paths: &[PathBuf]) -> Retained<AnyObject> {
+        open_items(paths.iter().map(|path| file_descriptor(path)))
+    }
+
+    /// An open-documents event whose direct object is the list of `items`.
+    fn open_items(items: impl IntoIterator<Item = Retained<AnyObject>>) -> Retained<AnyObject> {
         let event = apple_event(b"aevt", b"odoc");
         // SAFETY: Foundation's class method: an empty list descriptor.
         let list: Retained<AnyObject> =
             unsafe { msg_send![class!(NSAppleEventDescriptor), listDescriptor] };
-        for path in paths {
-            let item = file_descriptor(path);
+        for item in items {
             // SAFETY: the list's method, with its signature: a descriptor
             // and an `NSInteger` index in (0: the end of the list), nothing
             // out.
@@ -182,6 +188,118 @@ mod mac {
         }
         set_direct(&event, &list);
         event
+    }
+
+    /// A bookmark of the file at `path`, which is there.
+    fn bookmark_of(path: &Path) -> Retained<AnyObject> {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        // SAFETY: Foundation's method, with its signature: no options (an
+        // `NSUInteger`), no keys, no base URL and no wish for the error in,
+        // the bookmark's data or nil out.
+        let data: Option<Retained<AnyObject>> = unsafe {
+            msg_send![
+                &*url,
+                bookmarkDataWithOptions: 0_usize,
+                includingResourceValuesForKeys: None::<&AnyObject>,
+                relativeToURL: None::<&NSURL>,
+                error: None::<&mut Option<Retained<NSError>>>
+            ]
+        };
+        data.expect("a bookmark of a file that is there")
+    }
+
+    /// An alias of the file at `path`, which is there: what a script sends.
+    fn alias(path: &Path) -> Retained<AnyObject> {
+        let source = format!("(POSIX file \"{}\") as alias", path.display());
+        let source = NSString::from_str(&source);
+        // SAFETY: Foundation's methods, each with its signature: a script's
+        // text in, the script out; no wish for the error in, its result, a
+        // descriptor, or nil out.
+        let made: Option<Retained<AnyObject>> = unsafe {
+            let script: Allocated<AnyObject> = msg_send![class!(NSAppleScript), alloc];
+            let script: Retained<AnyObject> = msg_send![script, initWithSource: &*source];
+            msg_send![&*script, executeAndReturnError: None::<&mut Option<Retained<AnyObject>>>]
+        };
+        made.expect("an alias of a file that is there")
+    }
+
+    /// `data`, an `NSData`, as an item of the type `kind`.
+    fn item(kind: &[u8; 4], data: &AnyObject) -> Retained<AnyObject> {
+        // SAFETY: Foundation's class method, with its signature: a type (a
+        // `u32` code) and the data in, a descriptor out.
+        unsafe {
+            msg_send![
+                class!(NSAppleEventDescriptor),
+                descriptorWithDescriptorType: u32::from_be_bytes(*kind),
+                data: data
+            ]
+        }
+    }
+
+    /// The bytes of `item`.
+    fn bytes_of(item: &AnyObject) -> Vec<u8> {
+        // SAFETY: a descriptor's `data` and an `NSData`'s `length` and
+        // `bytes`: no arguments, the data, how many bytes it has and where
+        // they start; copied while the data lives.
+        unsafe {
+            let data: Retained<AnyObject> = msg_send![item, data];
+            let length: usize = msg_send![&*data, length];
+            let bytes: *const c_void = msg_send![&*data, bytes];
+            std::slice::from_raw_parts(bytes.cast::<u8>(), length).to_vec()
+        }
+    }
+
+    /// The alias `record` as the data of a bookmark.
+    fn alias_in_a_bookmark(record: &[u8]) -> Retained<AnyObject> {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFURLCreateBookmarkDataFromAliasRecord(
+                allocator: *const c_void,
+                alias: *const AnyObject,
+            ) -> *mut AnyObject;
+        }
+        let record = data(record);
+        // SAFETY: the default allocator and an `NSData`, which is a `CFData`;
+        // the caller owns what comes back, a `CFData` or NULL.
+        let made = unsafe {
+            Retained::from_raw(CFURLCreateBookmarkDataFromAliasRecord(
+                std::ptr::null(),
+                &raw const *record,
+            ))
+        };
+        made.expect("a bookmark of a whole alias")
+    }
+
+    /// `bytes` as an `NSData`.
+    fn data(bytes: &[u8]) -> Retained<AnyObject> {
+        // SAFETY: Foundation's class method, with its signature: a pointer to
+        // `bytes.len()` bytes, copied into the data.
+        unsafe {
+            msg_send![
+                class!(NSData),
+                dataWithBytes: bytes.as_ptr().cast::<c_void>(),
+                length: bytes.len()
+            ]
+        }
+    }
+
+    /// A text. The system would read it as an old path with colons, and make
+    /// it the file "/no file".
+    fn word() -> Retained<AnyObject> {
+        let word = NSString::from_str("no file");
+        // SAFETY: Foundation's class method, with its signature: a string
+        // in, a descriptor out.
+        unsafe { msg_send![class!(NSAppleEventDescriptor), descriptorWithString: &*word] }
+    }
+
+    /// A web address, sent as if it were a file's.
+    fn web_address() -> Retained<AnyObject> {
+        item(b"furl", &data(b"https://a.example/tmp/second.txt"))
+    }
+
+    /// The files at `paths`, none refused.
+    fn files_at(paths: &[PathBuf]) -> Files {
+        paths.iter().map(FileRef::at).collect()
     }
 
     /// Whether `reply` carries an error (`'errn'`).
@@ -254,7 +372,7 @@ mod mac {
         autoreleasepool(|_| the_events_reach_the_route(&app));
         autoreleasepool(|_| one_at_a_time());
         println!("test app_events::one_at_a_time ... ok");
-        println!("test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+        println!("test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
     }
 
     /// Three checks in order on one install (`finishLaunching` runs once
@@ -299,7 +417,7 @@ mod mac {
             taken(&seen),
             [
                 AppEvent::OpenUrl("kuiproof://launch?n=2".to_owned()),
-                AppEvent::OpenFiles(received.to_vec()),
+                AppEvent::OpenFiles(files_at(&received)),
             ],
             "at ready, in arrival order"
         );
@@ -317,7 +435,7 @@ mod mac {
         assert_eq!(
             taken(&seen),
             [
-                AppEvent::OpenFiles(received[..1].to_vec()),
+                AppEvent::OpenFiles(files_at(&received[..1])),
                 AppEvent::OpenUrl("kuiproof://running".to_owned()),
             ],
             "after finishLaunching, both still reach the route"
@@ -326,7 +444,8 @@ mod mac {
 
         // The limits: no direct object is nothing, and so is a string with
         // no UTF-8 form (a lone surrogate); a URL over the limit is
-        // dropped, one at it kept; a long list keeps its first paths.
+        // dropped, one at it kept; a long list keeps its first files and
+        // counts the rest.
         let at_limit = format!("kuiproof://{}", "a".repeat(MAX_URL_BYTES - 11));
         assert_eq!(dispatch(&get_url(None)), (0, false));
         assert_eq!(dispatch(&get_url_lone_surrogate()), (0, false));
@@ -344,12 +463,84 @@ mod mac {
             taken(&seen),
             [
                 AppEvent::OpenUrl(at_limit),
-                AppEvent::OpenFiles(many[..MAX_FILES].to_vec()),
+                AppEvent::OpenFiles(Files {
+                    files: files_at(&many[..MAX_FILES]).files,
+                    refused: 2,
+                }),
             ]
         );
         assert_eq!(executor.app_events().dropped(), 0);
         println!("test app_events::the_limits_hold ... ok");
+        what_is_no_file_is_counted(&executor, &seen);
+        println!("test app_events::what_is_no_file_is_counted ... ok");
         drop(installed);
+    }
+
+    /// What an open event holds beside files, on the install above. A text, a
+    /// web address and a folder are counted, and the files between them, sent
+    /// as a URL, a bookmark and an alias, still arrive. An empty list and a
+    /// descriptor of nothing are nothing at all; a single text and a single
+    /// folder are one refused each, and so is every damaged item.
+    fn what_is_no_file_is_counted(executor: &ProcessExecutor, seen: &Seen) {
+        let second = PathBuf::from("/tmp/second.txt");
+        let here = std::env::current_exe().expect("this program's file");
+        let here = here.canonicalize().expect("its real path");
+        let one_refused = Files {
+            files: Vec::new(),
+            refused: 1,
+        };
+        let mixed = [
+            word(),
+            web_address(),
+            file_descriptor(&second),
+            item(b"bmrk", &bookmark_of(&here)),
+            alias(&here),
+            file_descriptor(Path::new("/usr")),
+        ];
+        assert_eq!(dispatch(&open_items(mixed)), (0, false));
+        assert_eq!(dispatch(&open_documents(&[])), (0, false));
+        let nothing = apple_event(b"aevt", b"odoc");
+        // SAFETY: Foundation's class method: a descriptor of nothing.
+        let null: Retained<AnyObject> =
+            unsafe { msg_send![class!(NSAppleEventDescriptor), nullDescriptor] };
+        set_direct(&nothing, &null);
+        assert_eq!(dispatch(&nothing), (0, false));
+        // Nothing, zeroes and a text in the place of each kind of file; an
+        // alias whose size is wrong; one sent as a bookmark; and an address
+        // of a file that is there, over the limit.
+        let damaged = [b"furl", b"bmrk", b"alis"].into_iter().flat_map(|kind| {
+            [&b""[..], &[0; 80], b"no file"].map(|bytes| item(kind, &data(bytes)))
+        });
+        let good = bytes_of(&alias(&here));
+        let mut alias_of_a_wrong_size = good.clone();
+        alias_of_a_wrong_size[4] = 0xff;
+        let long_url = format!("file://{}?{}", here.display(), "a".repeat(MAX_URL_BYTES));
+        let damaged = damaged.chain([
+            item(b"alis", &data(&alias_of_a_wrong_size)),
+            item(b"bmrk", &alias_in_a_bookmark(&good)),
+            item(b"furl", &data(long_url.as_bytes())),
+        ]);
+        assert_eq!(dispatch(&open_items(damaged)), (0, false));
+        let one_word = apple_event(b"aevt", b"odoc");
+        set_direct(&one_word, &word());
+        assert_eq!(dispatch(&one_word), (0, false));
+        assert_eq!(dispatch(&open_document(Path::new("/usr"))), (0, false));
+        executor.drain();
+        assert_eq!(
+            taken(seen),
+            [
+                AppEvent::OpenFiles(Files {
+                    files: files_at(&[second, here.clone(), here]).files,
+                    refused: 3,
+                }),
+                AppEvent::OpenFiles(Files {
+                    files: Vec::new(),
+                    refused: 12,
+                }),
+                AppEvent::OpenFiles(one_refused.clone()),
+                AppEvent::OpenFiles(one_refused),
+            ]
+        );
     }
 
     /// A second install while one is live is refused and leaves the first

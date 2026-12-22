@@ -1131,13 +1131,12 @@ mod fake {
         },
         /// A request refused at once, answered `error`, as the system host
         /// does: by its own check ([`HostRequest::check`]: a URL that may
-        /// not open, a reveal with no file); a panel for a type the
-        /// scripted panels refuse (`Invalid`, [`ScriptedPanels::refuse_type`]);
-        /// a second panel for a window a held panel shows on (`Busy`).
+        /// not open, a reveal with no file); a second panel for a window a held panel shows on
+        /// (`Busy`).
         Refused {
             /// Its ticket.
             ticket: Ticket,
-            /// The check's error, the refused type's, or `Busy`.
+            /// The check's error, or `Busy`.
             error: HostError,
         },
         /// A cancel of `ticket`: `held` when it found that job held, and
@@ -1163,12 +1162,11 @@ mod fake {
     /// `wakes`: its panel may show), as there, and reaches it at once. A
     /// request its own check refuses
     /// ([`HostRequest::check`]) is answered that error at once, as the
-    /// system host answers it; so is a panel for a type the scripted panels
-    /// refuse ([`ScriptedPanels::refuse_type`]: `Invalid`). A held panel
+    /// system host answers it. A held panel
     /// is the sheet showing on its window: a second panel asked for the
     /// same window while it is held answers `Busy` at once, as the system
-    /// host's one sheet per window does (after the check and before the
-    /// types, as there), in either mode; a free-standing panel (no window)
+    /// host's one sheet per window does (after the check, as there), in
+    /// either mode; a free-standing panel (no window)
     /// is not limited, and a panel the test took out ([`Self::take`]) no
     /// longer counts.
     ///
@@ -1291,10 +1289,11 @@ mod fake {
                             held: at.is_some(),
                         });
                         cancelled.push(job);
-                    } else if let Err(error) = job.request.check().and_then(|()| {
-                        Self::sheet_free(&inner.held, &job)?;
-                        self.panels.refuses(&job.request)
-                    }) {
+                    } else if let Err(error) = job
+                        .request
+                        .check()
+                        .and_then(|()| Self::sheet_free(&inner.held, &job))
+                    {
                         inner.seen.push(Seen::Refused {
                             ticket: job.ticket,
                             error,
@@ -1452,6 +1451,7 @@ mod fake {
     mod tests {
         use std::sync::{Arc, Mutex as StdMutex};
 
+        use kui_types::files::{FileRef, Files, Opened};
         use kui_types::host::{OpenPanel, OpenUrl, ReplySink, SavePanel};
 
         use super::*;
@@ -1680,7 +1680,7 @@ mod fake {
                 Some(&Err(HostError::Busy)),
                 "window 2 holds one too"
             );
-            assert!(host.answer(tickets[0], HostReply::Paths(Vec::new())));
+            assert!(host.answer(tickets[0], HostReply::Opened(Opened::Cancelled)));
             let after = panel(&log, SavePanel::new(), Some(1));
             let after_ticket = after.ticket;
             host.receive([after]);
@@ -1709,28 +1709,27 @@ mod fake {
             assert_eq!(
                 *log.lock().unwrap(),
                 [
-                    Ok(HostReply::Paths(vec![std::path::PathBuf::from("/tmp/a")])),
-                    Ok(HostReply::Paths(Vec::new())),
+                    Ok(HostReply::Opened(Opened::Files(Files::from_iter([
+                        FileRef::at("/tmp/a")
+                    ])))),
+                    Ok(HostReply::Opened(Opened::Cancelled)),
                 ],
                 "running: each answered as it arrives, none Busy"
             );
         }
 
-        /// A panel for a type the scripted panels refuse answers `Invalid`
-        /// at once, in either mode, as the system host answers a type it
-        /// cannot make; it is not held and uses no scripted pick. Busy is
-        /// read first, as on the system host.
+        /// A panel that its own check refuses answers `Invalid` at once, in
+        /// either mode, as on the system host; it is not held and uses no
+        /// scripted pick. The check runs before a busy window is looked at,
+        /// as there.
         #[test]
-        fn a_refused_type_answers_invalid_in_either_mode() {
+        fn a_panel_its_check_refuses_answers_invalid_in_either_mode() {
+            let relative = || SavePanel::new().in_directory("tmp");
+            let invalid = HostError::Invalid("the directory is not absolute");
             let log = Log::default();
             let host = FakeHost::new();
-            host.panels().refuse_type("tar.gz");
             host.panels().pick(["/tmp/a"]);
-            let refused = panel(
-                &log,
-                OpenPanel::files().of_types(["csv", ".tar.gz"]),
-                Some(1),
-            );
+            let refused = panel(&log, relative(), Some(1));
             let refused_ticket = refused.ticket;
             host.receive([refused]);
             assert!(host.tickets().is_empty(), "not held");
@@ -1738,22 +1737,24 @@ mod fake {
                 host.seen(),
                 [Seen::Refused {
                     ticket: refused_ticket,
-                    error: HostError::Invalid("a type names no file type")
+                    error: invalid
                 }]
             );
             let up = panel(&log, OpenPanel::files(), Some(1));
             host.receive([
                 up,
-                panel(&log, SavePanel::new().of_types(["tar.gz"]), Some(1)),
+                panel(&log, relative(), Some(1)),
+                panel(&log, SavePanel::new(), Some(1)),
             ]);
             host.run_in_order(true);
-            host.receive([panel(&log, SavePanel::new().of_types(["tar.gz"]), None)]);
+            host.receive([panel(&log, relative(), None)]);
             assert_eq!(
                 *log.lock().unwrap(),
                 [
-                    Err(HostError::Invalid("a type names no file type")),
+                    Err(invalid),
+                    Err(invalid),
                     Err(HostError::Busy),
-                    Err(HostError::Invalid("a type names no file type")),
+                    Err(invalid),
                 ]
             );
             assert_eq!(host.panels().left(), 1, "no pick used");
@@ -1769,6 +1770,7 @@ mod seam_tests {
     use std::task::Wake;
 
     use kui_frame::counted;
+    use kui_types::files::{FileRef, Files};
     use kui_types::host::{Activate, DragWindow, OpenUrl, TitleBarAction};
 
     use super::*;
@@ -3266,7 +3268,8 @@ mod seam_tests {
         );
 
         route.push(AppEvent::OpenUrl("kuiproof://ping".to_owned()));
-        route.push(AppEvent::OpenFiles(vec!["/a.csv".into()]));
+        let files = Files::from_iter([FileRef::at("/a.csv")]);
+        route.push(AppEvent::OpenFiles(files));
         cell.hand_off(&mut vec![open("https://example.com/")]);
         assert_eq!(wakes.count(), 2, "the route's one wake, and the jobs'");
         executor.drain();
@@ -3275,7 +3278,7 @@ mod seam_tests {
             [
                 "open https://example.com/",
                 "event OpenUrl(\"kuiproof://ping\")",
-                "event OpenFiles([\"/a.csv\"])"
+                "event OpenFiles(Files { files: [FileRef(..)], refused: 0 })"
             ]
         );
         executor.drain();

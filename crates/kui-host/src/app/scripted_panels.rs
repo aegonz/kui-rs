@@ -4,15 +4,14 @@
 //! when none is scripted; a test that holds its requests answers them with
 //! [`ScriptedPanels::answer`].
 //!
-//! **Where the fake and the system host differ.** By default the fake
-//! applies only the request's own check (`HostRequest::check`); the
-//! differences that remain, and what narrows each:
-//! - **A type the system cannot make**: a compound extension (`tar.gz`) or
-//!   an identifier neither the system nor the app's Info.plist declares
-//!   (`com.example.layout` from a bare binary). The system host answers
-//!   `Invalid` and shows nothing; the fake answers the script, unless the
-//!   test names the type with [`ScriptedPanels::refuse_type`]. An app's
-//!   own format is best given as its one-part extension.
+//! **Where the fake and the system host differ.** The fake applies only the
+//! request's own check (`HostRequest::check`). The differences, and what
+//! narrows each:
+//! - **What a panel offers**: the fake gives any path that is scripted, also
+//!   one whose ending is not among the panel's types, and a folder from a
+//!   panel for files; the system host offers or takes neither.
+//! - **A window that is closing or has gone**: the system host answers
+//!   `NoWindow` for a panel on it; the fake never does.
 //! - **A second sheet on one window**, from another call: the system host
 //!   answers it `Busy` while the first shows. The fake host's held mode
 //!   answers it `Busy` too, while the first is held; its running mode
@@ -25,20 +24,22 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
+use kui_types::files::{FileRef, Files};
 use kui_types::host::{HostError, HostJob, HostReply, HostRequest};
 use parking_lot::Mutex;
 
+use crate::app::services::panels::{Outcome, reply};
+
 /// What the next panels answer, in order: picks, or a Cancel.
 ///
-/// An open panel answers a scripted pick's paths; a save panel its first
-/// path (none: `None`). A Cancel, or nothing scripted, answers as the
-/// user's Cancel does: an empty list, or `None`.
+/// An open panel answers a scripted pick's files, only the first when it did
+/// not ask for several; a save panel the first, and `Lost` for a pick of
+/// none, as the system host does. A Cancel, or
+/// nothing scripted, answers as the user's Cancel does.
 #[derive(Debug, Default)]
 pub struct ScriptedPanels {
     /// `None`: a Cancel.
-    next: Mutex<VecDeque<Option<Vec<PathBuf>>>>,
-    /// The types a panel is refused for ([`Self::refuse_type`]), as given.
-    refused: Mutex<Vec<String>>,
+    next: Mutex<VecDeque<Option<Files>>>,
 }
 
 impl ScriptedPanels {
@@ -48,55 +49,19 @@ impl ScriptedPanels {
         Self::default()
     }
 
-    /// The next panel picks `paths`.
+    /// The next panel picks the files at `paths`.
     pub fn pick(&self, paths: impl IntoIterator<Item = impl Into<PathBuf>>) {
-        self.next
-            .lock()
-            .push_back(Some(paths.into_iter().map(Into::into).collect()));
+        self.pick_files(paths.into_iter().map(FileRef::at).collect());
+    }
+
+    /// The next panel picks `files`, some of them refused.
+    pub fn pick_files(&self, files: Files) {
+        self.next.lock().push_back(Some(files));
     }
 
     /// The next panel is cancelled.
     pub fn cancel(&self) {
         self.next.lock().push_back(None);
-    }
-
-    /// From now on, a panel that names `kind` among its types answers
-    /// `Invalid` and uses no scripted pick, as the system host answers a
-    /// type it cannot make (a compound extension, an undeclared
-    /// identifier). Types compare as the system host reads them: trimmed,
-    /// an extension's leading dot dropped (`.csv` is `csv`), and ASCII case
-    /// ignored, as the system's type lookup ignores it.
-    pub fn refuse_type(&self, kind: impl Into<String>) {
-        self.refused.lock().push(kind.into());
-    }
-
-    /// Whether `request`, a panel, names a type [`Self::refuse_type`]
-    /// refused: the system host's answer for it, `Invalid`.
-    ///
-    /// # Errors
-    ///
-    /// `Invalid` for a refused type.
-    pub(crate) fn refuses(&self, request: &HostRequest) -> Result<(), HostError> {
-        let types = match request {
-            HostRequest::OpenPanel(panel) => &panel.types,
-            HostRequest::SavePanel(panel) => &panel.types,
-            _ => return Ok(()),
-        };
-        let refused = self.refused.lock();
-        if refused.is_empty() {
-            return Ok(());
-        }
-        fn bare(kind: &str) -> &str {
-            kind.trim().trim_start_matches('.')
-        }
-        if types.iter().any(|kind| {
-            refused
-                .iter()
-                .any(|no| bare(no).eq_ignore_ascii_case(bare(kind)))
-        }) {
-            return Err(HostError::Invalid("a type names no file type"));
-        }
-        Ok(())
     }
 
     /// How many answers are scripted and not yet given.
@@ -106,26 +71,28 @@ impl ScriptedPanels {
     }
 
     /// Answer `request`, a panel, with the next scripted pick, after its
-    /// check and the refused types ([`Self::refuse_type`]), as the process
-    /// executor would.
+    /// check, as the process executor would.
     ///
     /// # Errors
     ///
-    /// The check's `Invalid`, or a refused type's; `Unsupported` for a
-    /// request that is not a panel. Nothing scripted is used for any.
+    /// The check's `Invalid`; `Unsupported` for a request that is not a
+    /// panel; nothing scripted is used for either. `Lost` for a save panel
+    /// whose scripted pick holds no file.
     pub fn run(&self, request: &HostRequest) -> Result<HostReply, HostError> {
-        let open = match request {
-            HostRequest::OpenPanel(_) => true,
+        let several = match request {
+            HostRequest::OpenPanel(open) => open.multiple,
             HostRequest::SavePanel(_) => false,
             _ => return Err(HostError::Unsupported),
         };
         request.check()?;
-        self.refuses(request)?;
         let picked = self.next.lock().pop_front().flatten();
-        Ok(match (open, picked) {
-            (true, picked) => HostReply::Paths(picked.unwrap_or_default()),
-            (false, picked) => HostReply::Path(picked.and_then(|paths| paths.into_iter().next())),
-        })
+        let outcome = picked.map_or(Outcome::Cancelled, |mut files| {
+            if !several {
+                files.files.truncate(1);
+            }
+            Outcome::Picked(files)
+        });
+        reply(request, outcome)
     }
 
     /// Answer a held job: a panel from the script; any other request
@@ -139,6 +106,8 @@ impl ScriptedPanels {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
+
+    use kui_types::files::{Opened, Saved};
 
     use kui_types::host::{Activate, OpenPanel, ReplySink, SavePanel};
 
@@ -159,7 +128,7 @@ mod tests {
     }
 
     /// Picks answer in order, an open panel all of them and a save panel
-    /// the first; a Cancel, and nothing scripted, answer empty.
+    /// the first; a Cancel, and nothing scripted, answer as a Cancel.
     #[test]
     fn scripted_picks_answer_in_order() {
         let panels = ScriptedPanels::new();
@@ -168,25 +137,41 @@ mod tests {
         panels.pick(["/tmp/c.csv", "/tmp/d.csv"]);
         panels.cancel();
         panels.cancel();
-        assert_eq!(panels.left(), 4);
+        let some = Files {
+            refused: 2,
+            ..Files::default()
+        };
+        panels.pick_files(some.clone());
+        panels.pick_files(some.clone());
+        panels.pick(["/tmp/e.csv", "/tmp/f.csv"]);
+        assert_eq!(panels.left(), 7);
         panels.answer(job(&log, OpenPanel::files().multiple()));
         panels.answer(job(&log, SavePanel::new()));
+        // The seventh pick has two files, and this panel takes one.
+        for _ in 0..3 {
+            panels.answer(job(&log, OpenPanel::files()));
+            panels.answer(job(&log, SavePanel::new()));
+        }
         panels.answer(job(&log, OpenPanel::files()));
-        panels.answer(job(&log, SavePanel::new()));
-        panels.answer(job(&log, OpenPanel::files()));
-        panels.answer(job(&log, SavePanel::new()));
         assert_eq!(
             *log.lock().unwrap(),
             [
-                Ok(HostReply::Paths(vec![
-                    PathBuf::from("/tmp/a.csv"),
-                    PathBuf::from("/tmp/b.csv")
-                ])),
-                Ok(HostReply::Path(Some(PathBuf::from("/tmp/c.csv")))),
-                Ok(HostReply::Paths(Vec::new())),
-                Ok(HostReply::Path(None)),
-                Ok(HostReply::Paths(Vec::new())),
-                Ok(HostReply::Path(None)),
+                Ok(HostReply::Opened(Opened::Files(
+                    ["/tmp/a.csv", "/tmp/b.csv"]
+                        .map(FileRef::at)
+                        .into_iter()
+                        .collect()
+                ))),
+                Ok(HostReply::Saved(Saved::File(FileRef::at("/tmp/c.csv")))),
+                Ok(HostReply::Opened(Opened::Cancelled)),
+                Ok(HostReply::Saved(Saved::Cancelled)),
+                Ok(HostReply::Opened(Opened::Files(some))),
+                Err(HostError::Lost),
+                Ok(HostReply::Opened(Opened::Files(Files::from_iter([
+                    FileRef::at("/tmp/e.csv")
+                ])))),
+                Ok(HostReply::Saved(Saved::Cancelled)),
+                Ok(HostReply::Opened(Opened::Cancelled)),
             ]
         );
         assert_eq!(panels.left(), 0);
@@ -209,33 +194,5 @@ mod tests {
             ]
         );
         assert_eq!(panels.left(), 1, "the pick waits for a panel");
-    }
-
-    /// A refused type answers `Invalid` and uses no pick, in an open or a
-    /// save panel's list, with or without a leading dot, in any case; a panel naming
-    /// only other types answers the script.
-    #[test]
-    fn a_refused_type_answers_invalid_and_uses_no_pick() {
-        let panels = ScriptedPanels::new();
-        let log = Log::default();
-        panels.pick(["/tmp/a.layout"]);
-        panels.refuse_type("com.example.layout");
-        panels.refuse_type(".tar.gz");
-        panels.answer(job(
-            &log,
-            OpenPanel::files().of_types(["csv", "com.example.layout"]),
-        ));
-        panels.answer(job(&log, SavePanel::new().of_types([" TAR.gz"])));
-        assert_eq!(panels.left(), 1, "no pick used");
-        panels.answer(job(&log, SavePanel::new().of_types(["layout", "gz"])));
-        let invalid = HostError::Invalid("a type names no file type");
-        assert_eq!(
-            *log.lock().unwrap(),
-            [
-                Err(invalid),
-                Err(invalid),
-                Ok(HostReply::Path(Some(PathBuf::from("/tmp/a.layout")))),
-            ]
-        );
     }
 }
