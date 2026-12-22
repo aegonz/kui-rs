@@ -6422,10 +6422,10 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
     Ok(summary)
 }
 
-/// A step past the model's premise: the model ran the last memo's readers
-/// once more than kui-core, in a lane after the second change. So what it
-/// says of the lanes that ran, and of what those runs drew, is void; every
-/// other check of the step stands.
+/// A step past the model's premise: the model can have run the last memo's
+/// readers once more than kui-core, in a lane after the second change. So
+/// what it says of the lanes that ran, and of what those runs saw and drew,
+/// is void; every other check of the step stands.
 fn check_premise(
     reference: &Reference,
     summary: &mut Summary,
