@@ -243,10 +243,15 @@ impl<A: Click, X: Click> Notice<A, X> {
                 ui.add(Button::labeled(label.clone(), self.style, *on_click));
             }
             if let Some(on_close) = self.close {
-                ui.add(GlyphKey::new(Glyph::Close, CLOSE, on_close));
+                ui.add(close_key(on_close));
             }
         });
     }
+}
+
+/// The key that closes a notice.
+fn close_key<X: Click>(on_close: X) -> GlyphKey<X> {
+    GlyphKey::new(Glyph::Close, CLOSE, on_close)
 }
 
 /// A bare notice's cell ([`Notice::bare`]): its content row, [`bare_height`]
@@ -468,5 +473,12 @@ mod tests {
         for (tone, mark, ink) in tones {
             assert_eq!((glyph(tone), notice_ink(tone)), (mark, ink), "{tone:?}");
         }
+    }
+
+    /// The key that closes a notice shows a glyph alone, so its name says
+    /// what it does.
+    #[test]
+    fn the_close_key_says_what_it_does() {
+        assert_eq!(close_key(()), GlyphKey::new(Glyph::Close, "Close", ()));
     }
 }
