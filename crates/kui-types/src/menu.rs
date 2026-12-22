@@ -214,13 +214,24 @@ impl Shortcut {
 }
 
 /// One item of a menu: a command with its title, or a separator.
+///
+/// Every item starts enabled and without a check mark, and the app may
+/// change both at run time (`kui_core::phase::Lease::set_command_enabled`
+/// and `set_command_checked`). A bar holds at most [`CommandIndex::MAX`] of
+/// the app's items, over all its menus; separators and the built-in items
+/// do not count.
+///
+/// A disabled item is greyed and sends nothing once the window hands the
+/// change to the host, at the end of the step that wrote it: a click on a
+/// menu left open across the change included, and on macOS its typed chord
+/// goes on to the window as a key-down. A press the menu matched before then, or a command already waiting in the
+/// window, still reaches the handler after the write, so a handler that
+/// must not run while the item is disabled checks its own state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Item {
     title: &'static str,
     id: Option<CommandId>,
     shortcut: Option<Shortcut>,
-    gated: bool,
-    checkable: bool,
     retitled: bool,
     hint: Option<&'static str>,
 }
@@ -231,8 +242,6 @@ impl Item {
         title: "",
         id: None,
         shortcut: None,
-        gated: false,
-        checkable: false,
         retitled: false,
         hint: None,
     };
@@ -243,8 +252,6 @@ impl Item {
             title,
             id: Some(id),
             shortcut: None,
-            gated: false,
-            checkable: false,
             retitled: false,
             hint: None,
         }
@@ -275,29 +282,6 @@ impl Item {
     #[must_use]
     pub const fn with_shortcut(mut self, shortcut: Shortcut) -> Self {
         self.shortcut = Some(shortcut);
-        self
-    }
-
-    /// The app may disable it at run time; it starts enabled. A disabled
-    /// item is greyed and sends nothing once the window hands the change
-    /// to the host, at the end of the step that wrote it: a click on a menu
-    /// left open across the change included, and on macOS its typed chord
-    /// goes on to the window as a key-down (a window run showed,
-    /// 2026-11-28). A press the menu matched before then, or a command
-    /// already waiting in the window, still reaches the handler after the
-    /// write, so a handler that must not run while the item is disabled
-    /// checks its own state.
-    #[must_use]
-    pub const fn gated(mut self) -> Self {
-        self.gated = true;
-        self
-    }
-
-    /// The app may show a check mark beside it at run time; it starts
-    /// without one.
-    #[must_use]
-    pub const fn checkable(mut self) -> Self {
-        self.checkable = true;
         self
     }
 
@@ -342,16 +326,6 @@ impl Item {
     /// Its shortcut.
     pub const fn shortcut(&self) -> Option<Shortcut> {
         self.shortcut
-    }
-
-    /// Whether the app may disable it.
-    pub const fn is_gated(&self) -> bool {
-        self.gated
-    }
-
-    /// Whether the app may check it.
-    pub const fn is_checkable(&self) -> bool {
-        self.checkable
     }
 
     /// Whether the app may change its title ([`Self::retitled`]).
@@ -626,11 +600,11 @@ pub const RESERVED_CHORDS: &[Shortcut] = &[
 #[cfg(not(target_os = "macos"))]
 pub const RESERVED_CHORDS: &[Shortcut] = &[];
 
-/// The app's items it may disable, check and retitle at run time, each by
-/// its place: the bit a window keeps for it, or its run-time title's.
+/// The app's items, each by its place: its bit in a window's enabled word
+/// and in its checked word, and its run-time title's entry.
 ///
 /// The bits and titles are per window, and the menu shows the key
-/// window's. With more than one window (W9), each window's own writer sets
+/// window's. With more than one window, each window's own writer sets
 /// its bits from state every window reads.
 ///
 /// A window's run-time titles sit in one set of [`Self::TITLES`] entries:
@@ -639,17 +613,16 @@ pub const RESERVED_CHORDS: &[Shortcut] = &[];
 /// ([`Self::title_entry`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandIndex {
-    gated: [CommandId; CommandIndex::MAX],
-    gated_len: u8,
-    checkable: [CommandId; CommandIndex::MAX],
-    checkable_len: u8,
+    commands: [CommandId; CommandIndex::MAX],
+    len: u8,
     retitled: [CommandId; CommandIndex::MAX_RETITLED],
     retitled_len: u8,
 }
 
 impl CommandIndex {
-    /// The most items a bar may gate, and the most it may make checkable:
-    /// one bit each in a 64-bit word.
+    /// The most items of the app's a bar may hold, over all its menus: one
+    /// bit each in a 64-bit word. Separators and the built-in items (About,
+    /// Copy, Minimize) do not count.
     pub const MAX: usize = 64;
 
     /// The most items a bar may retitle ([`Item::retitled`]): each window
@@ -666,24 +639,17 @@ impl CommandIndex {
     /// per retitled item.
     pub const TITLES: usize = 2 + Self::MAX_RETITLED;
 
-    /// No gated, checkable or retitled items.
+    /// No items.
     pub const EMPTY: Self = Self {
-        gated: [CommandId(0); Self::MAX],
-        gated_len: 0,
-        checkable: [CommandId(0); Self::MAX],
-        checkable_len: 0,
+        commands: [CommandId(0); Self::MAX],
+        len: 0,
         retitled: [CommandId(0); Self::MAX_RETITLED],
         retitled_len: 0,
     };
 
-    /// The gated items' ids, in the bar's order.
-    pub const fn gated(&self) -> &[CommandId] {
-        self.gated.split_at(self.gated_len as usize).0
-    }
-
-    /// The checkable items' ids, in the bar's order.
-    pub const fn checkable(&self) -> &[CommandId] {
-        self.checkable.split_at(self.checkable_len as usize).0
+    /// The items' ids, in the bar's order: the one at place `i` has bit `i`.
+    pub const fn commands(&self) -> &[CommandId] {
+        self.commands.split_at(self.len as usize).0
     }
 
     /// The retitled items' ids, in the bar's order.
@@ -691,29 +657,23 @@ impl CommandIndex {
         self.retitled.split_at(self.retitled_len as usize).0
     }
 
-    /// `id`'s bit among the gated items; `None` if it is not gated. A
-    /// `const fn`, so a bar declared as a constant names its bits as the
-    /// program builds.
-    pub const fn gated_bit(&self, id: CommandId) -> Option<u32> {
-        Self::bit(self.gated(), id)
-    }
-
-    /// `id`'s bit among the checkable items; `None` if it is not
-    /// checkable.
-    pub const fn checkable_bit(&self, id: CommandId) -> Option<u32> {
-        Self::bit(self.checkable(), id)
+    /// `id`'s bit in a window's words, its place among the bar's items;
+    /// `None` if the bar holds no such item. A `const fn`, so a bar declared
+    /// as a constant names its bits as the program builds.
+    pub const fn bit(&self, id: CommandId) -> Option<u32> {
+        Self::place(self.commands(), id)
     }
 
     /// `id`'s entry among a window's run-time titles
     /// ([`Self::TITLES`]); `None` if it is not retitled.
     pub const fn title_entry(&self, id: CommandId) -> Option<usize> {
-        match Self::bit(self.retitled(), id) {
+        match Self::place(self.retitled(), id) {
             Some(place) => Some(2 + place as usize),
             None => None,
         }
     }
 
-    const fn bit(ids: &[CommandId], id: CommandId) -> Option<u32> {
+    const fn place(ids: &[CommandId], id: CommandId) -> Option<u32> {
         let mut place = 0;
         while place < ids.len() {
             if ids[place].0 == id.0 {
@@ -749,8 +709,7 @@ pub enum MenuRule {
     /// built-in menu is in the bar: AppKit finds the built-in menus by
     /// their titles to add its own items.
     BuiltInTitle,
-    /// A separator has a shortcut, a gate, a check, a run-time title or a
-    /// hint.
+    /// A separator has a shortcut, a run-time title or a hint.
     SeparatorHolds,
     /// An id another item already has.
     SameId,
@@ -771,10 +730,8 @@ pub enum MenuRule {
     Reserved,
     /// A shortcut another item, or a built-in item, already holds.
     SameChord,
-    /// More than [`CommandIndex::MAX`] gated items.
-    TooManyGated,
-    /// More than [`CommandIndex::MAX`] checkable items.
-    TooManyCheckable,
+    /// More than [`CommandIndex::MAX`] of the app's commands.
+    TooManyCommands,
     /// More than [`CommandIndex::MAX_RETITLED`] retitled items.
     TooManyRetitled,
 }
@@ -802,9 +759,7 @@ impl MenuRule {
             Self::BuiltInTitle => {
                 "an app's menu may not take the title of a built-in menu the bar holds"
             }
-            Self::SeparatorHolds => {
-                "a separator takes no shortcut, gate, check, run-time title or hint"
-            }
+            Self::SeparatorHolds => "a separator takes no shortcut, run-time title or hint",
             Self::SameId => "another item already has this id",
             Self::NoPrimary => "a shortcut must hold the primary modifier",
             Self::UpperCase => {
@@ -821,8 +776,10 @@ impl MenuRule {
             }
             Self::Reserved => "this platform keeps this shortcut",
             Self::SameChord => "another item already holds this shortcut",
-            Self::TooManyGated => "a bar may gate at most 64 items",
-            Self::TooManyCheckable => "a bar may make at most 64 items checkable",
+            Self::TooManyCommands => {
+                "a bar may hold at most 64 of the app's commands, over all its menus \
+             (separators and the built-in items do not count)"
+            }
             Self::TooManyRetitled => "a bar may retitle at most 16 items",
         }
     }
@@ -868,7 +825,7 @@ impl CheckedBar {
         self.menus
     }
 
-    /// Its gated and checkable items.
+    /// Its items by their places.
     pub const fn index(&self) -> &CommandIndex {
         &self.index
     }
@@ -901,8 +858,7 @@ pub const fn assert_bar(bar: &'static [Menu]) -> CheckedBar {
     }
 }
 
-/// Check that `bar` keeps the rules a host relies on, and index its gated
-/// and checkable items.
+/// Check that `bar` keeps the rules a host relies on, and index its items.
 ///
 /// The rules, in the order each menu and then each of its items is checked:
 /// the app menu comes first and only once; Edit and Window at most once
@@ -919,8 +875,8 @@ pub const fn assert_bar(bar: &'static [Menu]) -> CheckedBar {
 /// to `z`, a function key or a named key but Enter and Backspace; no item
 /// takes one this platform keeps ([`RESERVED_CHORDS`]); no two items, the built-in ones of the
 /// menus present included, share a shortcut; at most [`CommandIndex::MAX`]
-/// items are gated and as many checkable, and at most
-/// [`CommandIndex::MAX_RETITLED`] retitled. The error is the first menu or
+/// of the app's items, and at most [`CommandIndex::MAX_RETITLED`]
+/// retitled. The error is the first menu or
 /// item, in the bar's order, that breaks a rule, with the first rule it
 /// breaks in this order.
 ///
@@ -934,7 +890,7 @@ pub const fn assert_bar(bar: &'static [Menu]) -> CheckedBar {
 ///     Ok(index) => index,
 ///     Err(_) => panic!("the bar breaks a rule"),
 /// };
-/// assert!(INDEX.gated().is_empty());
+/// assert!(INDEX.commands().is_empty());
 /// ```
 pub const fn check_bar(bar: &[Menu]) -> Result<CommandIndex, MenuError> {
     if bar.is_empty() {
@@ -977,26 +933,15 @@ pub const fn check_bar(bar: &[Menu]) -> Result<CommandIndex, MenuError> {
 }
 
 impl CommandIndex {
-    /// Index `item` if it is gated, checkable or retitled; the rule it
-    /// breaks if a list is full.
+    /// Index `item`, and its title when it is retitled; the rule it breaks
+    /// if a list is full. A separator has no place.
     const fn add(&mut self, item: &Item) -> Option<MenuRule> {
-        // A separator is never gated, checkable or retitled (refused
-        // before this).
         let Some(id) = item.id else { return None };
-        if item.gated {
-            if self.gated_len as usize == Self::MAX {
-                return Some(MenuRule::TooManyGated);
-            }
-            self.gated[self.gated_len as usize] = id;
-            self.gated_len += 1;
+        if self.len as usize == Self::MAX {
+            return Some(MenuRule::TooManyCommands);
         }
-        if item.checkable {
-            if self.checkable_len as usize == Self::MAX {
-                return Some(MenuRule::TooManyCheckable);
-            }
-            self.checkable[self.checkable_len as usize] = id;
-            self.checkable_len += 1;
-        }
+        self.commands[self.len as usize] = id;
+        self.len += 1;
         if item.retitled {
             if self.retitled_len as usize == Self::MAX_RETITLED {
                 return Some(MenuRule::TooManyRetitled);
@@ -1162,11 +1107,7 @@ const fn listed(chords: &[Shortcut], chord: Shortcut) -> bool {
 /// The first rule `item`, the `i`th of `bar[m]`, breaks.
 const fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<MenuRule> {
     let Some(id) = item.id else {
-        let holds = item.shortcut.is_some()
-            || item.gated
-            || item.checkable
-            || item.retitled
-            || item.hint.is_some();
+        let holds = item.shortcut.is_some() || item.retitled || item.hint.is_some();
         return if holds {
             Some(MenuRule::SeparatorHolds)
         } else {
@@ -1319,14 +1260,9 @@ mod tests {
         Menu::new(
             "View",
             &[
-                Item::new("Show Grid", GRID)
-                    .key('g', PRIMARY.with(Modifiers::SHIFT))
-                    .checkable(),
+                Item::new("Show Grid", GRID).key('g', PRIMARY.with(Modifiers::SHIFT)),
                 Item::SEPARATOR,
-                Item::new("Refresh All", REFRESH)
-                    .function(6, PRIMARY)
-                    .gated()
-                    .checkable(),
+                Item::new("Refresh All", REFRESH).function(6, PRIMARY),
             ],
         ),
         Menu::Window,
@@ -1367,18 +1303,16 @@ mod tests {
     fn the_standard_bar_and_an_app_s_bar_pass() {
         assert_eq!(check_bar(STANDARD_BAR), Ok(CommandIndex::EMPTY));
         let index = check_bar(APP_BAR).expect("the app's bar keeps the rules");
-        assert_eq!(index.gated(), &[REFRESH]);
-        assert_eq!(index.checkable(), &[GRID, REFRESH]);
-        assert_eq!(index.gated_bit(REFRESH), Some(0));
-        assert_eq!(index.checkable_bit(GRID), Some(0));
-        assert_eq!(index.checkable_bit(REFRESH), Some(1));
-        assert_eq!(index.gated_bit(GRID), None, "not gated");
-        assert_eq!(index.gated_bit(SETTINGS), None);
+        assert_eq!(index.commands(), &[SETTINGS, GRID, REFRESH]);
+        assert_eq!(index.bit(SETTINGS), Some(0), "the app menu's too");
+        assert_eq!(index.bit(GRID), Some(1));
+        assert_eq!(index.bit(REFRESH), Some(2), "a separator has no place");
+        assert_eq!(index.bit(CommandId(0)), None, "no item of the bar");
         assert_eq!(CommandIndex::default(), CommandIndex::EMPTY);
         // In a const: the bar checked, and its bits named, as it builds.
         const BAR: CheckedBar = assert_bar(APP_BAR);
-        const REFRESH_BIT: Option<u32> = BAR.index().checkable_bit(REFRESH);
-        assert_eq!(REFRESH_BIT, Some(1));
+        const REFRESH_BIT: Option<u32> = BAR.index().bit(REFRESH);
+        assert_eq!(REFRESH_BIT, Some(2));
         assert_eq!(BAR.menus(), APP_BAR);
         assert_eq!(CheckedBar::new(APP_BAR), Ok(BAR));
         assert_eq!(*BAR.index(), index);
@@ -1491,14 +1425,12 @@ mod tests {
             Some(0),
             MenuRule::Untitled,
         );
-        for holds in [
-            Item::SEPARATOR.key('k', PRIMARY),
-            Item::SEPARATOR.gated(),
-            Item::SEPARATOR.checkable(),
-        ] {
-            let items: &'static [Item] = Box::leak(Box::new([holds]));
-            refused(&[Menu::app(items)], 0, Some(0), MenuRule::SeparatorHolds);
-        }
+        refused(
+            &[Menu::app(const { &[Item::SEPARATOR.key('k', PRIMARY)] })],
+            0,
+            Some(0),
+            MenuRule::SeparatorHolds,
+        );
         assert!(check_bar(&[Menu::app(&[Item::SEPARATOR, Item::SEPARATOR])]).is_ok());
         // White space beyond ASCII is blank too; letters beyond it are not.
         refused(
@@ -1656,7 +1588,7 @@ mod tests {
             Err(error) => Some(error),
         };
         assert_eq!(Ok(INDEX), check_bar(APP_BAR));
-        assert_eq!(INDEX.checkable(), &[GRID, REFRESH]);
+        assert_eq!(INDEX.commands(), &[SETTINGS, GRID, REFRESH]);
         assert_eq!(BROKEN.map(|error| error.rule), Some(MenuRule::AppMenuFirst));
     }
 
@@ -2113,49 +2045,58 @@ mod tests {
         }
     }
 
-    /// `N` gated, checkable items with ids from 100.
-    const fn many<const N: usize>() -> [Item; N] {
+    /// `N` items with ids from `first`; with `lines`, every second one is a
+    /// separator.
+    const fn many<const N: usize>(first: u16, lines: bool) -> [Item; N] {
         let mut items = [Item::SEPARATOR; N];
-        let (mut i, mut id) = (0, 100);
+        let (mut i, mut id) = (0, first);
         while i < N {
-            items[i] = Item::new("Item", CommandId(id)).gated().checkable();
-            (i, id) = (i + 1, id + 1);
+            items[i] = Item::new("Item", CommandId(id));
+            (i, id) = (i + if lines { 2 } else { 1 }, id + 1);
         }
         items
     }
 
+    /// A bar holds 64 items, each with a bit of its own, in the bar's
+    /// order and across its menus; separators do not count. A 65th is
+    /// refused where it stands, in one menu or in the next.
     #[test]
-    fn at_most_sixty_four_gated_and_checkable() {
-        const FULL: [Item; CommandIndex::MAX] = many();
-        const OVER: [Item; CommandIndex::MAX + 1] = many();
+    fn at_most_sixty_four_items_each_with_its_own_bit() {
+        const FULL: [Item; 64] = many(100, false);
+        const LINED: [Item; 128] = many(100, true);
+        const MORE: [Item; 40] = many(300, false);
+        const REST: [Item; 24] = many(400, false);
         let index = check_bar(&[Menu::app(&[]), Menu::new("Full", &FULL)]).expect("64 fit");
-        assert_eq!(index.gated().len(), 64);
-        assert_eq!(index.checkable().len(), 64);
-        assert_eq!(index.gated_bit(CommandId(163)), Some(63));
+        for (bit, id) in (0..64).zip(100..) {
+            assert_eq!(index.bit(CommandId(id)), Some(bit), "{id}");
+        }
+        assert_eq!(index.commands().len(), CommandIndex::MAX);
+        let lined = check_bar(&[Menu::app(&[]), Menu::new("Lined", &LINED)]);
+        assert_eq!(lined, Ok(index), "separators have no place");
+        let two = check_bar(&[Menu::app(&MORE), Menu::new("Rest", &REST)]).expect("40 and 24");
+        assert_eq!(two.bit(CommandId(339)), Some(39), "the app menu's last");
+        assert_eq!(two.bit(CommandId(400)), Some(40), "the next menu's first");
+        assert_eq!(two.bit(CommandId(423)), Some(63));
+        const OVER: [Item; 65] = many(100, false);
         refused(
             &[Menu::app(&[]), Menu::new("Over", &OVER)],
             1,
             Some(64),
-            MenuRule::TooManyGated,
+            MenuRule::TooManyCommands,
         );
-        const CHECKS: [Item; CommandIndex::MAX + 1] = {
-            let mut items = many();
-            let mut i = 0;
-            while i < items.len() {
-                items[i].gated = false;
-                i += 1;
-            }
-            items
-        };
         refused(
-            &[Menu::app(&[]), Menu::new("Over", &CHECKS)],
-            1,
-            Some(64),
-            MenuRule::TooManyCheckable,
+            &[
+                Menu::app(&[]),
+                Menu::new("Full", &FULL),
+                Menu::new("Next", const { &[Item::new("Item", CommandId(1))] }),
+            ],
+            2,
+            Some(0),
+            MenuRule::TooManyCommands,
         );
     }
 
-    /// `N` retitled items with ids from 200, the first gated.
+    /// `N` retitled items with ids from 200.
     const fn retitled<const N: usize>() -> [Item; N] {
         let mut items = [Item::SEPARATOR; N];
         let (mut i, mut id) = (0, 200);
@@ -2163,23 +2104,23 @@ mod tests {
             items[i] = Item::new("Item", CommandId(id)).retitled();
             (i, id) = (i + 1, id + 1);
         }
-        items[0] = items[0].gated();
         items
     }
 
     /// A bar retitles at most 16 items, each with its own entry after
-    /// Undo's and Redo's, apart from its gated and checkable bits; a 17th
-    /// is refused, and so is a retitled separator.
+    /// Undo's and Redo's, apart from its bit; a 17th is refused, and so is
+    /// a retitled separator.
     #[test]
     fn check_bar_retitled_rules() {
         const FULL: [Item; CommandIndex::MAX_RETITLED] = retitled();
         const OVER: [Item; CommandIndex::MAX_RETITLED + 1] = retitled();
-        let index = check_bar(&[Menu::app(&[]), Menu::new("Full", &FULL)]).expect("16 fit");
+        const PLAIN: Item = Item::new("Item", CommandId(1));
+        let index = check_bar(&[Menu::app(&[PLAIN]), Menu::new("Full", &FULL)]).expect("16 fit");
         assert_eq!(index.retitled().len(), 16);
         assert_eq!(index.title_entry(CommandId(200)), Some(2), "after Redo's");
         assert_eq!(index.title_entry(CommandId(215)), Some(17), "the 16th");
         assert_eq!(CommandIndex::TITLES, 18);
-        assert_eq!(index.gated(), [CommandId(200)], "its own list");
+        assert_eq!(index.bit(CommandId(200)), Some(1), "its bit, after PLAIN's");
         assert_eq!(index.title_entry(CommandId(1)), None, "not retitled");
         refused(
             &[Menu::app(&[]), Menu::new("Over", &OVER)],

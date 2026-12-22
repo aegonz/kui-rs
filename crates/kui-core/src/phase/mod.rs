@@ -303,7 +303,7 @@ pub struct Config {
     pub text: Option<TextConfig>,
     /// The app's menu bar, the process's: [`CheckedBar::STANDARD`] by
     /// default. kui-app's runner installs it as the host's menus, and its
-    /// gated and checkable items place the bits the window keeps for them
+    /// items place the bits the window keeps for them
     /// ([`Lease::set_command_enabled`]), so a headless window keeps the
     /// same bits with no menu built. A bar is checked when it is made:
     /// [`kui_types::assert_bar`] in a `const` fails the build on a bar that

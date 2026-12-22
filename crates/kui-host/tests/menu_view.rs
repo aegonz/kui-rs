@@ -39,19 +39,19 @@
 //!   in both;
 //! - a password field greys Cut and Copy, even with a selection, and
 //!   leaves Paste on, which carries the owed calls' number too;
-//! - the window's menu words grey an app's gated item, whose typed chord
-//!   the menu then passes by, and set a checkable item's check mark;
+//! - the window's menu words grey any of the app's items, whose typed
+//!   chord the menu then passes by, and set its check mark;
 //! - a click on an item the words disabled after the menu validated it (a
 //!   menu left open across the change) sends nothing, and the same click
 //!   while they enable it sends its command;
-//! - the app menu's own item, after About, carries its places in its tag,
+//! - the app menu's own item, after About, carries its place in its tag,
 //!   shows its hint after its title with no key equivalent, is greyed by
 //!   the words and sends its command when on;
 //! - the window's Minimize and Close are greyed in a view with no window;
 //! - with debug events on, a search's debug line carries its stamps (the
 //!   key-down to the search, the search to the action, the action, and
 //!   the action to the return), which add up to the search's time, the
-//!   view's validations and the check marks they set, the chord's
+//!   view's validations (which set no check mark), the chord's
 //!   characters, the action, what the view decided and the item's title, a
 //!   held app chord's swallowed repeat's too, and an Edit chord's offer
 //!   (Copy); with them off, no line;
@@ -185,19 +185,15 @@ mod mac {
     const ARM: CommandId = CommandId(3);
     const FETCH: CommandId = CommandId(4);
 
-    /// An app's bar with Edit: in the app menu Arm, gated and hinted; then
-    /// Remove, whose chord a field types, and Keep, the control, gated and
-    /// checkable, before Edit.
+    /// An app's bar with Edit: in the app menu Arm, hinted; then Remove,
+    /// whose chord a field types, and Keep, the control, before Edit.
     const BAR: CheckedBar = assert_bar(&[
-        Menu::app(&[Item::new("Arm", ARM).hint("A").gated()]),
+        Menu::app(&[Item::new("Arm", ARM).hint("A")]),
         Menu::new(
             "Back",
             &[
                 Item::new("Remove", REMOVE).named(NamedKey::Backspace, PRIMARY),
-                Item::new("Keep", KEEP)
-                    .key('k', PRIMARY)
-                    .gated()
-                    .checkable(),
+                Item::new("Keep", KEEP).key('k', PRIMARY),
             ],
         ),
         Menu::Edit,
@@ -533,20 +529,9 @@ mod mac {
         titles
     });
 
-    /// Item `id`'s bit in the enabled word, placed by the bar.
+    /// Item `id`'s bit in each word, placed by the bar.
     const fn on(id: CommandId) -> u64 {
-        match BAR.index().gated_bit(id) {
-            Some(bit) => 1 << bit,
-            None => panic!("not a gated item"),
-        }
-    }
-
-    /// Item `id`'s bit in the checked word, placed by the bar.
-    const fn mark(id: CommandId) -> u64 {
-        match BAR.index().checkable_bit(id) {
-            Some(bit) => 1 << bit,
-            None => panic!("not a checkable item"),
-        }
+        1 << ItemTag::of(id, BAR.index()).bit
     }
 
     /// What the view sent since the last call.
@@ -1269,15 +1254,17 @@ mod mac {
     /// enabled bit clear, the menu greys Keep and passes its typed Cmd-K by,
     /// on its own search and on the key window's offer alike, so the chord
     /// goes on to the window as a key-down; with its checked bit set, Keep
-    /// shows a check mark once the menu validates it. Remove, not gated,
-    /// keeps its answer. The words back as they started, Keep sends again,
-    /// offered too, and shows no mark.
+    /// shows a check mark once the menu validates it. Remove, whose bits
+    /// stand, keeps its answer, and greys and checks by its own when they
+    /// change. The words back as they started, Keep sends again, offered
+    /// too, and shows no mark.
     fn the_window_s_words_grey_and_check_an_item(t: &mut Fixture) {
         let Keys { delete, k, .. } = t.keys;
         t.focus(ImeMode::Disabled, false);
         let (back, keep) = keep_item(&t.main);
         assert_eq!(keep.state(), NSControlStateValueOff, "no mark at first");
-        WORDS.publish(!on(KEEP), mark(KEEP));
+        let remove = back.itemAtIndex(0).expect("Back's first item");
+        WORDS.publish(!on(KEEP), on(KEEP));
         assert!(!t.cmd(k), "Keep greyed: Cmd-K passed by");
         assert!(!t.offer(k), "and the offer declines it");
         assert!(sent().is_empty(), "nothing sent");
@@ -1287,6 +1274,16 @@ mod mac {
         back.update();
         assert!(!keep.isEnabled(), "greyed as the menu shows it");
         assert_eq!(keep.state(), NSControlStateValueOn, "checked");
+        assert!(remove.isEnabled(), "Remove stays on");
+        assert_eq!(remove.state(), NSControlStateValueOff, "and unchecked");
+        WORDS.publish(!on(REMOVE), on(REMOVE));
+        back.update();
+        assert!(!remove.isEnabled(), "Remove greys too");
+        assert_eq!(remove.state(), NSControlStateValueOn, "and checks");
+        assert!(keep.isEnabled(), "Keep is back on");
+        assert_eq!(keep.state(), NSControlStateValueOff, "and unchecked");
+        assert!(!t.cmd(delete), "Remove's typed chord is passed by");
+        assert!(sent().is_empty(), "nothing sent");
         WORDS.publish(u64::MAX, 0);
         assert!(t.cmd(k), "Keep on again");
         assert_eq!(sent(), [(Command::App(KEEP), false)]);
@@ -1295,7 +1292,8 @@ mod mac {
         assert_eq!(took().len(), 1, "the press told");
         back.update();
         assert!(keep.isEnabled());
-        assert_eq!(keep.state(), NSControlStateValueOff, "unchecked");
+        assert!(remove.isEnabled());
+        assert_eq!(remove.state(), NSControlStateValueOff, "unchecked");
     }
 
     /// A click on Keep after the window's words disabled it, with the menu
@@ -1318,10 +1316,10 @@ mod mac {
     }
 
     /// The app menu's own item, Arm, after About and its separator: its
-    /// tag names its command and its place among the gated items (it is
-    /// not checkable), its title carries its hint, it has no key
-    /// equivalent and sends `kuiCommand:`. The window's words grey it as
-    /// the menu validates it; on, a click sends its command.
+    /// tag names its command and its place, the bar's first, its title
+    /// carries its hint, it has no key equivalent and sends `kuiCommand:`.
+    /// The window's words grey it as the menu validates it; on, a click
+    /// sends its command.
     fn the_app_menu_places_greys_and_hints_its_item(t: &mut Fixture) {
         t.focus(ImeMode::Disabled, false);
         let app_menu = submenu(&t.main, 0);
@@ -1334,14 +1332,7 @@ mod mac {
         assert_eq!(arm.keyEquivalent().to_string(), "", "a hint is no key");
         assert_eq!(arm.action(), Some(sel!(kuiCommand:)));
         let tag = ItemTag::from_tag(arm.tag()).expect("a bar item's tag");
-        assert_eq!(
-            tag,
-            ItemTag {
-                id: ARM,
-                gated: BAR.index().gated_bit(ARM),
-                checkable: None,
-            }
-        );
+        assert_eq!(tag, ItemTag { id: ARM, bit: 0 });
         WORDS.publish(!on(ARM), 0);
         app_menu.update();
         assert!(!arm.isEnabled(), "greyed as the menu shows it");
@@ -1372,11 +1363,12 @@ mod mac {
     /// action and the return, which add up to the search's time (the
     /// action held 2 ms by the host, so a span read across the wrong pair
     /// shows), the view's validations of the menu's items (Keep's at
-    /// least) and the check marks they set (Keep's, checkable: PR 5 route
-    /// item 10), the chord's characters, the action Keep sent, what the
-    /// view decided and Keep's title. A held Cmd-K's repeat, which the menu
-    /// takes and the view swallows, logs its line too, with the action that
-    /// decided `Nothing`, its spans adding up too. With debug events off
+    /// least), the chord's characters, the action Keep sent, what the view
+    /// decided and Keep's title. The press sets no check mark, though the
+    /// words just checked Keep: the menu shows it as it opens. A held
+    /// Cmd-K's repeat, which the menu takes and the view swallows, logs its
+    /// line too, with the action that decided `Nothing`, its spans adding
+    /// up too. With debug events off
     /// (the control) the same press logs no line. That the view then
     /// stamps nothing is not checked here: its stamps and clock reads sit
     /// behind the same check as the line, which a release build compiles
@@ -1384,6 +1376,7 @@ mod mac {
     fn a_search_logs_its_stamps_with_debug_events_on(t: &mut Fixture) {
         let k = t.keys.k;
         t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, on(KEEP));
         SLOW.set(Some(Duration::from_millis(2)));
         let lines = captured(tracing::Level::DEBUG, || {
             assert!(t.offer(k), "the offer takes Cmd-K");
@@ -1400,8 +1393,6 @@ mod mac {
             " key_to_search=",
             " validations=",
             " validate_micros=",
-            " set_states=",
-            " set_state_micros=",
             " search_to_action=",
             " action_micros=",
             " action_to_return=",
@@ -1414,14 +1405,6 @@ mod mac {
         assert!(
             !line.contains(" validations=0 "),
             "the search validated Keep: {line:?}"
-        );
-        assert!(
-            field(line, "set_states") >= 1,
-            "Keep's check mark set: {line:?}"
-        );
-        assert!(
-            field(line, "set_state_micros") <= field(line, "validate_micros"),
-            "setState: inside the validations: {line:?}"
         );
         assert!(
             field(line, "action_micros") >= 2000,
@@ -1448,6 +1431,12 @@ mod mac {
             assert!(line.contains(field), "{field:?} in {line:?}");
         }
         spans_add_up("the repeat", line);
+        let (back, keep) = keep_item(&t.main);
+        assert_eq!(keep.state(), NSControlStateValueOff, "a chord sets no mark");
+        back.update();
+        assert_eq!(keep.state(), NSControlStateValueOn, "the open menu does");
+        WORDS.publish(u64::MAX, 0);
+        back.update();
         let lines = captured(tracing::Level::INFO, || {
             assert!(t.offer(k), "the offer takes Cmd-K");
         });
@@ -1459,8 +1448,7 @@ mod mac {
     /// An Edit chord's offer logs its stamps too (F-563's re-check): Cmd-C
     /// with a selection in a field is taken by Copy, which the view sends,
     /// and the search's line names `copy:`, the Send and the three spans,
-    /// which add up to the search's time. Copy is not checkable: no check
-    /// mark set.
+    /// which add up to the search's time.
     fn an_edit_chord_s_offer_logs_its_stamps(t: &mut Fixture) {
         t.focus(ImeMode::Text, true);
         let lines = captured(tracing::Level::DEBUG, || {
@@ -1473,7 +1461,6 @@ mod mac {
             " taken=true",
             " chars=c",
             " repeat=false",
-            " set_states=0",
             " search_to_action=",
             " action_micros=",
             " action_to_return=",
@@ -3279,7 +3266,7 @@ mod mac {
     /// (`fire=item`), says it found its item (`fell_back=false`), gives the
     /// find's time inside `search_to_action` and the key-down's own time
     /// (`key_at`), and keeps the action's stamps, which add up (the host
-    /// holds the action 2 ms), Keep's validation and check mark; a held
+    /// holds the action 2 ms), and Keep's validation; a held
     /// repeat's line too, with the action that decided `Nothing`. Two
     /// presses 150 ms apart on the event clock log their own times. A key
     /// whose Command layer types another character (a layout that types
@@ -3318,10 +3305,6 @@ mod mac {
         ] {
             assert!(line.contains(field), "{field:?} in {line:?}");
         }
-        assert!(
-            field(line, "set_states") >= 1,
-            "Keep's check mark: {line:?}"
-        );
         assert!(
             field(line, "find_micros") <= field(line, "search_to_action"),
             "the find inside the span before the action: {line:?}"

@@ -114,35 +114,35 @@ impl MenuBar {
 }
 
 /// An app's item as its native item's tag names it: the command it sends,
-/// and its places among the bar's gated and checkable items.
+/// and its place among the bar's items.
 ///
-/// The places are the bits the window keeps for it ([`CommandWords`]). The
-/// bar puts them in the tag as it builds the item, so the view reads an
-/// item's bits with no lookup.
+/// The place is the bit the window keeps for it in each of its two words
+/// ([`CommandWords`]). The bar puts it in the tag as it builds the item, so
+/// the view reads an item's bits with no lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ItemTag {
     /// The command the item sends.
     pub id: CommandId,
-    /// Its bit among the gated items; `None` when it is not gated.
-    pub gated: Option<u32>,
-    /// Its bit among the checkable items; `None` when it is not checkable.
-    pub checkable: Option<u32>,
+    /// Its bit in the window's words, below [`CommandIndex::MAX`].
+    pub bit: u32,
 }
 
 /// Bits 0 to 16 of a tag: the id plus one, since an item's tag defaults to
-/// 0. Bits 17 to 23, then 24 to 30: the gated and the checkable place, each
-/// plus one (0: none), at most [`CommandIndex::MAX`].
+/// 0. Bits 17 to 23: the item's bit plus one, at most
+/// [`CommandIndex::MAX`].
 const ID_BITS: u32 = 17;
 const PLACE_BITS: u32 = 7;
-const PLACE_MASK: isize = (1 << PLACE_BITS) - 1;
 
 impl ItemTag {
     /// `id`'s, placed by the bar's `index`.
+    ///
+    /// # Panics
+    ///
+    /// When the bar holds no item with `id`.
     pub const fn of(id: CommandId, index: &CommandIndex) -> Self {
-        Self {
-            id,
-            gated: index.gated_bit(id),
-            checkable: index.checkable_bit(id),
+        match index.bit(id) {
+            Some(bit) => Self { id, bit },
+            None => panic!("the bar holds no item with this id"),
         }
     }
 
@@ -150,49 +150,29 @@ impl ItemTag {
     ///
     /// # Panics
     ///
-    /// In a debug build, for a place past [`CommandIndex::MAX`]'s (a tag
-    /// made by hand; [`Self::of`] never makes one).
+    /// In a debug build, for a bit past [`CommandIndex::MAX`]'s (a tag made
+    /// by hand; [`Self::of`] never makes one).
     pub const fn tag(self) -> isize {
-        const PLACES: u32 = CommandIndex::MAX as u32;
         debug_assert!(
-            matches!(self.gated, None | Some(0..PLACES))
-                && matches!(self.checkable, None | Some(0..PLACES)),
-            "an item's place is below 64"
+            self.bit < CommandIndex::MAX as u32,
+            "an item's bit is below 64"
         );
-        const fn place(bit: Option<u32>) -> isize {
-            match bit {
-                Some(bit) => bit as isize + 1,
-                None => 0,
-            }
-        }
-        (self.id.0 as isize + 1)
-            | place(self.gated) << ID_BITS
-            | place(self.checkable) << (ID_BITS + PLACE_BITS)
+        (self.id.0 as isize + 1) | (self.bit as isize + 1) << ID_BITS
     }
 
     /// The app's item `tag` names, if it names one.
     pub const fn from_tag(tag: isize) -> Option<Self> {
-        // A field holds 0 for no place, or the place plus one, at most
-        // `MAX`, 64: the place fits.
-        const FIELD_MAX: isize = CommandIndex::MAX as isize;
-        const fn place(field: isize) -> Option<u32> {
-            match field {
-                1..=FIELD_MAX => Some(field as u32 - 1),
-                _ => None,
-            }
-        }
-        let gated = tag >> ID_BITS & PLACE_MASK;
-        let checkable = tag >> (ID_BITS + PLACE_BITS) & PLACE_MASK;
-        if tag >> (ID_BITS + 2 * PLACE_BITS) != 0 || gated > FIELD_MAX || checkable > FIELD_MAX {
+        const ID_MAX: isize = 1 << u16::BITS;
+        const PLACE_MAX: isize = CommandIndex::MAX as isize;
+        if tag >> (ID_BITS + PLACE_BITS) != 0 {
             return None;
         }
-        let (gated, checkable) = (place(gated), place(checkable));
+        // Each field holds its value plus one, so 0 is none.
         let id = tag & ((1 << ID_BITS) - 1);
-        match id {
-            1..=0x1_0000 => Some(Self {
+        match (id, tag >> ID_BITS) {
+            (1..=ID_MAX, place @ 1..=PLACE_MAX) => Some(Self {
                 id: CommandId((id - 1) as u16),
-                gated,
-                checkable,
+                bit: (place - 1) as u32,
             }),
             _ => None,
         }
@@ -221,10 +201,10 @@ pub(crate) fn with_hint<'a>(title: &'a str, hint: Option<&str>) -> Cow<'a, str> 
 ///
 /// The window publishes them when they change (kui-core's
 /// `Phases::take_command_words`) and its text view reads them as AppKit
-/// validates an item. Bit `i` of the enabled word is the bar's gated item `i`,
-/// bit `i` of the checked word its checkable item `i` ([`ItemTag`]). A
-/// window has its own (in its [`super::host_calls::HostCallCell`]), and
-/// the menu shows the key window's.
+/// validates an item. Bit `i` of each word is the bar's item `i`
+/// ([`ItemTag`]). A window has its own (in its
+/// [`super::host_calls::HostCallCell`]), and the menu shows the key
+/// window's.
 ///
 /// The two words are stored and loaded `Relaxed`: each is the whole of
 /// what it says, and nothing else is published through it, so a load sees
@@ -237,7 +217,7 @@ pub struct CommandWords {
 }
 
 impl CommandWords {
-    /// Every gated item enabled, none checked: a window's words before it
+    /// Every item enabled, none checked: a window's words before it
     /// publishes any.
     pub const fn new() -> Self {
         Self {
@@ -252,31 +232,27 @@ impl CommandWords {
         self.checked.store(checked, Ordering::Relaxed);
     }
 
-    /// Whether the item `tag` names is enabled: one load of the enabled
-    /// word for a gated item, none for one that is not gated (always
-    /// enabled).
+    /// Whether the item `tag` names is enabled: one load.
     pub fn enabled(&self, tag: ItemTag) -> bool {
-        tag.gated.is_none_or(|place| bit(&self.enabled, place))
+        holds(&self.enabled, tag)
     }
 
-    /// Whether the item `tag` names shows a check mark: one load of the
-    /// checked word for a checkable item; `None`, and no load, for one that
-    /// is not checkable.
-    pub fn checked(&self, tag: ItemTag) -> Option<bool> {
-        tag.checkable.map(|place| bit(&self.checked, place))
+    /// Whether the item `tag` names shows a check mark: one load.
+    pub fn checked(&self, tag: ItemTag) -> bool {
+        holds(&self.checked, tag)
     }
 
     /// Both answers for the item `tag` names, [`Self::enabled`] and
-    /// [`Self::checked`]: one load of each word it needs. The text view
-    /// reads each where it needs it, so a validation loads each word once.
-    pub fn item(&self, tag: ItemTag) -> (bool, Option<bool>) {
+    /// [`Self::checked`]: one load of each word. The text view reads each
+    /// where it needs it, so a validation loads each word once.
+    pub fn item(&self, tag: ItemTag) -> (bool, bool) {
         (self.enabled(tag), self.checked(tag))
     }
 }
 
-/// Bit `place` of `word`, one relaxed load.
-fn bit(word: &AtomicU64, place: u32) -> bool {
-    word.load(Ordering::Relaxed) >> place & 1 == 1
+/// `tag`'s bit of `word`, one relaxed load.
+fn holds(word: &AtomicU64, tag: ItemTag) -> bool {
+    word.load(Ordering::Relaxed) >> tag.bit & 1 == 1
 }
 
 impl Default for CommandWords {
@@ -786,55 +762,46 @@ mod tests {
 
     use super::{CommandWords, ItemTag, key_equivalent, shown_title};
 
-    /// A tag names its item and back, its id and its places among the
-    /// bar's gated and checkable items; 0, an item's default, names none,
-    /// nor does a tag with a place past 64 or a bit past the three fields.
+    /// The bar's items at places 0 to 63, with ids from 100.
+    const ITEMS: [Item; 64] = {
+        let mut items = [Item::SEPARATOR; 64];
+        let mut i = 0;
+        while i < items.len() {
+            items[i] = Item::new("Item", CommandId(i as u16 + 100));
+            i += 1;
+        }
+        items
+    };
+
+    /// A tag names its item and back, its id and its bit; 0, an item's
+    /// default, names none, nor does a tag with no bit, a bit past 63 or
+    /// anything past the two fields.
     #[test]
     fn a_tag_names_its_item() {
-        const fn items<const N: usize>() -> [Item; N] {
-            let mut items = [Item::SEPARATOR; N];
-            let mut i = 0;
-            while i < N {
-                let item = Item::new("Item", CommandId(i as u16 + 100));
-                items[i] = match i % 3 {
-                    0 => item.gated(),
-                    1 => item.checkable(),
-                    _ => item.gated().checkable(),
-                };
-                i += 1;
-            }
-            items
-        }
-        const ITEMS: [Item; 96] = items();
         let index = check_bar(&[Menu::app(&[]), Menu::new("Many", &ITEMS)]).expect("a bar");
-        for item in ITEMS {
-            let id = item.id().expect("an item");
+        for (bit, id) in (0..64).zip(100..) {
+            let id = CommandId(id);
             let tag = ItemTag::of(id, &index);
-            assert_eq!(tag.gated, index.gated_bit(id), "{id:?}");
-            assert_eq!(tag.checkable, index.checkable_bit(id), "{id:?}");
+            assert_eq!(tag, ItemTag { id, bit });
             assert_eq!(ItemTag::from_tag(tag.tag()), Some(tag), "{id:?}");
         }
-        let last = ItemTag::of(CommandId(195), &index);
-        assert_eq!(
-            (last.gated, last.checkable),
-            (Some(63), Some(63)),
-            "the 64th"
-        );
-        let none = &CommandIndex::EMPTY;
         for id in [0, 1, 41, u16::MAX] {
-            let tag = ItemTag::of(CommandId(id), none);
-            assert_eq!((tag.gated, tag.checkable), (None, None));
-            assert_eq!(ItemTag::from_tag(tag.tag()), Some(tag));
+            for bit in [0, 63] {
+                let id = CommandId(id);
+                let tag = ItemTag { id, bit };
+                assert_eq!(ItemTag::from_tag(tag.tag()), Some(tag));
+            }
         }
-        assert_eq!(ItemTag::of(CommandId(0), none).tag(), 1, "tags start at 1");
-        let past = |shift: u32| 1 | 65 << shift;
+        let with_place = |place: isize| 1 | place << 17;
+        assert!(ItemTag::from_tag(with_place(64)).is_some(), "the control");
         for bad in [
             0,
             -1,
-            0x1_0001,
-            past(17),
-            past(24),
-            1 << 31,
+            with_place(0),
+            with_place(65),
+            with_place(1) & !1,
+            0x1_0001 | with_place(1),
+            with_place(1) | 1 << 24,
             isize::MAX,
             isize::MIN,
         ] {
@@ -842,56 +809,40 @@ mod tests {
         }
     }
 
-    /// A place past the bar's 64 is refused as the tag is made, in a debug
+    /// A bit past the bar's 64 is refused as the tag is made, in a debug
     /// build (63 is the control, in `a_tag_names_its_item`).
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "an item's place is below 64")]
-    fn a_place_past_64_is_refused() {
-        let _ = ItemTag {
-            id: CommandId(1),
-            gated: None,
-            checkable: Some(64),
-        }
-        .tag();
+    #[should_panic(expected = "an item's bit is below 64")]
+    fn a_bit_past_63_is_refused() {
+        let id = CommandId(1);
+        let _ = ItemTag { id, bit: 64 }.tag();
     }
 
-    /// The window's words answer for each item by its places: an item that
-    /// is not gated is always enabled, one that is not checkable shows no
-    /// check mark either way.
+    /// An id no item of the bar has names no tag.
     #[test]
-    fn the_words_answer_by_the_item_s_places() {
+    #[should_panic(expected = "the bar holds no item with this id")]
+    fn an_id_outside_the_bar_is_refused() {
+        let _ = ItemTag::of(CommandId(1), &CommandIndex::EMPTY);
+    }
+
+    /// Every one of a bar's 64 items greys and checks by its own bit: with
+    /// one bit changed, its item changes and no other does.
+    #[test]
+    fn each_item_greys_and_checks_by_its_own_bit() {
+        const BAR: kui_types::CheckedBar = assert_bar(&[Menu::app(&[]), Menu::new("Many", &ITEMS)]);
+        let tags = ITEMS.map(|item| ItemTag::of(item.id().expect("an item"), BAR.index()));
         let words = CommandWords::new();
-        let tag = |gated, checkable| ItemTag {
-            id: CommandId(1),
-            gated,
-            checkable,
-        };
-        assert_eq!(
-            words.item(tag(Some(5), Some(9))),
-            (true, Some(false)),
-            "at first"
-        );
-        words.publish(!(1 << 5), 1 << 9);
-        assert_eq!(words.item(tag(Some(5), Some(9))), (false, Some(true)));
-        assert_eq!(
-            words.item(tag(Some(4), Some(8))),
-            (true, Some(false)),
-            "its neighbours"
-        );
-        assert_eq!(words.item(tag(None, None)), (true, None), "neither");
-        let both = tag(Some(5), Some(9));
-        assert_eq!(
-            (words.enabled(both), words.checked(both)),
-            words.item(both),
-            "each answer alone"
-        );
-        words.publish(0, u64::MAX);
-        assert_eq!(
-            words.item(tag(None, Some(0))),
-            (true, Some(true)),
-            "never gated"
-        );
+        for tag in tags {
+            assert_eq!(words.item(tag), (true, false), "{tag:?}: at first");
+        }
+        for changed in tags {
+            words.publish(!(1 << changed.bit), 1 << changed.bit);
+            for tag in tags {
+                let own = tag == changed;
+                assert_eq!(words.item(tag), (!own, own), "{tag:?} for {changed:?}");
+            }
+        }
     }
 
     /// A hint follows the title in parentheses; an item with none shows its

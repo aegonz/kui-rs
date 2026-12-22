@@ -79,8 +79,7 @@ impl Marks {
         Self::with_bar(&CheckedBar::STANDARD)
     }
 
-    /// No marks, with `bar`'s words: every gated item enabled, none
-    /// checked.
+    /// No marks, with `bar`'s words: every item enabled, none checked.
     pub(crate) const fn with_bar(bar: &'static CheckedBar) -> Self {
         Self {
             srcs: Vec::new(),

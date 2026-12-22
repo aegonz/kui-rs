@@ -6,28 +6,26 @@ use kui_types::{CheckedBar, CommandId, Item, Menu, assert_bar};
 use super::*;
 use crate::inbox::{Inbox, Never};
 
-/// Gated: bit 0 of the enabled word.
+/// Bit 1 of each word, the app menu's About Notes at bit 0.
 const BOLD: CommandId = CommandId(1);
-/// Checkable: bit 0 of the checked word.
+/// Bit 2.
 const GRID: CommandId = CommandId(2);
-/// Gated and checkable: bit 1 of each word.
+/// Bit 3.
 const LIVE: CommandId = CommandId(3);
-/// Neither.
-const ABOUT: CommandId = CommandId(4);
 
 const BAR: CheckedBar = assert_bar(&[
-    Menu::app(&[Item::new("About Notes", ABOUT)]),
+    Menu::app(&[Item::new("About Notes", CommandId(4))]),
     Menu::new(
         "Format",
         &[
-            Item::new("Bold", BOLD).gated(),
-            Item::new("Show Grid", GRID).checkable(),
-            Item::new("Live", LIVE).gated().checkable(),
+            Item::new("Bold", BOLD),
+            Item::new("Show Grid", GRID),
+            Item::new("Live", LIVE),
         ],
     ),
 ]);
 
-/// Every gated item enabled, none checked.
+/// Every item enabled, none checked.
 const FIRST: (u64, u64) = (u64::MAX, 0);
 
 fn config() -> Config {
@@ -75,8 +73,8 @@ fn a_change_is_taken_once() {
     lease.set_command_checked(LIVE, true);
     assert_eq!(
         phases.take_command_words(),
-        Some((!0b10, 0b10)),
-        "Live's bits, the second of each"
+        Some((!0b1000, 0b1000)),
+        "Live's bits, the fourth of each"
     );
     assert_eq!(phases.take_command_words(), None, "taken");
     let mut lease = phases.lease();
@@ -86,13 +84,13 @@ fn a_change_is_taken_once() {
     phases.lease().set_command_checked(GRID, true);
     assert_eq!(
         phases.take_command_words(),
-        Some((u64::MAX, 0b1)),
+        Some((u64::MAX, 0b100)),
         "a check alone"
     );
     phases.lease().set_command_enabled(BOLD, false);
     assert_eq!(
         phases.take_command_words(),
-        Some((!0b1, 0b1)),
+        Some((!0b10, 0b100)),
         "an enable alone"
     );
 }
@@ -107,7 +105,7 @@ fn a_read_takes_nothing() {
     let mut lease = phases.lease();
     lease.set_command_enabled(LIVE, false);
     lease.set_command_checked(GRID, true);
-    let written = (!0b10, 0b1);
+    let written = (!0b1000, 0b100);
     assert_eq!(phases.command_words(), written, "as written");
     assert_eq!(phases.command_words(), written, "read again");
     assert_eq!(phases.take_command_words(), Some(written), "still taken");
@@ -131,7 +129,7 @@ fn props_and_an_ingest_write_the_words() {
     frame(&mut phases);
     assert_eq!(
         phases.take_command_words(),
-        Some((!0b1, 0b1)),
+        Some((!0b10, 0b100)),
         "the first frame's Props"
     );
     let mut lease = phases.lease();
@@ -139,7 +137,7 @@ fn props_and_an_ingest_write_the_words() {
     lease.body_mut::<Bridge>(root).expect("the bridge").bold = true;
     lease.dirty(root, LaneBits::from_bits(1 << PROPS));
     frame(&mut phases);
-    assert_eq!(phases.take_command_words(), Some((u64::MAX, 0b1)));
+    assert_eq!(phases.take_command_words(), Some((u64::MAX, 0b100)));
     let st = phases.lease().insert_state(|_| 0_u8);
     let (inbox, tx) = Inbox::new(phases.changes(), 8, Never);
     phases.lease().own_inbox(
@@ -155,7 +153,7 @@ fn props_and_an_ingest_write_the_words() {
     assert_eq!(phases.ingest(), 1, "a covered window's ingest");
     assert_eq!(
         phases.take_command_words(),
-        Some((!0b10, 0b1)),
+        Some((!0b1000, 0b100)),
         "Live disabled and unchecked by the apply, with no frame"
     );
     tx.push(true).expect("room");
@@ -163,26 +161,25 @@ fn props_and_an_ingest_write_the_words() {
     frame(&mut phases);
     assert_eq!(
         phases.take_command_words(),
-        Some((u64::MAX, 0b11)),
+        Some((u64::MAX, 0b1100)),
         "a frame's ingest"
     );
 }
 
-/// An id the bar does not gate is refused, not ignored, in a debug build.
+/// An id the bar does not hold is refused, not ignored, in a debug build.
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "set_command_enabled: CommandId(2) is not a gated item")]
-fn an_item_the_bar_does_not_gate_is_refused() {
+#[should_panic(expected = "set_command_enabled: CommandId(9) is not an item")]
+fn enabling_an_item_outside_the_bar_is_refused() {
     let mut phases = Phases::new(config(), || {}, ());
-    phases.lease().set_command_enabled(GRID, false);
+    phases.lease().set_command_enabled(CommandId(9), false);
 }
 
-/// An id the bar does not make checkable is refused, not ignored, in a
-/// debug build.
+/// The same, checking it.
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "set_command_checked: CommandId(4) is not a checkable item")]
-fn an_item_the_bar_does_not_check_is_refused() {
+#[should_panic(expected = "set_command_checked: CommandId(9) is not an item")]
+fn checking_an_item_outside_the_bar_is_refused() {
     let mut phases = Phases::new(config(), || {}, ());
-    phases.lease().set_command_checked(ABOUT, true);
+    phases.lease().set_command_checked(CommandId(9), true);
 }

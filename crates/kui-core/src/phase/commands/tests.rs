@@ -10,9 +10,9 @@ use crate::inbox::{Inbox, Never};
 
 /// Retitled: entry 2.
 const TOTALS: CommandId = CommandId(1);
-/// Retitled and gated: entry 3.
+/// Retitled: entry 3.
 const SYNC: CommandId = CommandId(2);
-/// Gated only.
+/// Not retitled.
 const BOLD: CommandId = CommandId(3);
 
 const BAR: CheckedBar = assert_bar(&[
@@ -21,8 +21,8 @@ const BAR: CheckedBar = assert_bar(&[
         "View",
         &[
             Item::new("Show Totals", TOTALS).retitled(),
-            Item::new("Sync", SYNC).hint("S").gated().retitled(),
-            Item::new("Bold", BOLD).gated(),
+            Item::new("Sync", SYNC).hint("S").retitled(),
+            Item::new("Bold", BOLD),
         ],
     ),
     Menu::Edit,
@@ -105,9 +105,8 @@ fn a_title_is_stamped_and_taken_once() {
     );
 }
 
-/// A retitled item's title is taken at its entry, a gated one's too, and
-/// each entry keeps its own stamp: a change to one retitled item hands
-/// over that entry only.
+/// A retitled item's title is taken at its entry, and each entry keeps its
+/// own stamp: a change to one retitled item hands over that entry only.
 #[test]
 fn retitled_app_item() {
     let mut phases = phases(());
@@ -221,11 +220,11 @@ fn retitled_app_item_ignores_others_in_release() {
 }
 
 /// An id the bar does not retitle is refused, not ignored, in a debug
-/// build: a gated item too.
+/// build.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "set_command_title: CommandId(3) is not a retitled item")]
-fn retitled_app_item_refuses_a_gated_item() {
+fn retitled_app_item_refuses_another_item() {
     let mut phases = phases(());
     phases.lease().set_command_title(BOLD, "Bolder");
 }

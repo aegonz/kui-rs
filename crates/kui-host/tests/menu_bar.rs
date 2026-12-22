@@ -15,8 +15,8 @@
 //!   A4 R2-1 window proof (2026-11-28) shows a typed one does not;
 //! - every item's title, action, key equivalent and modifiers, tag and
 //!   target, in the bar's order; an item's hint shows after its title,
-//!   "Bold (B)", with no key equivalent; a tag names its item's places
-//!   among the gated and checkable items; the Window and Services menus are
+//!   "Bold (B)", with no key equivalent; a tag names its item's place
+//!   among the bar's items; the Window and Services menus are
 //!   the application's; window tabbing is off;
 //! - key-downs, with the characters the window server gives them, reach
 //!   their actions as AppKit's menus send them: Cmd-Z `undo:`, Shift-Cmd-Z
@@ -91,10 +91,8 @@ mod mac {
         Menu::new(
             "View",
             &[
-                Item::new("Show Grid", GRID)
-                    .function(6, PRIMARY.with(Modifiers::ALT))
-                    .checkable(),
-                Item::new("Bold", BOLD).hint("B").gated(),
+                Item::new("Show Grid", GRID).function(6, PRIMARY.with(Modifiers::ALT)),
+                Item::new("Bold", BOLD).hint("B"),
             ],
         ),
         Menu::Window,
@@ -347,14 +345,10 @@ mod mac {
         // The tags name their items.
         assert_eq!(command(item(&submenu(main, 0), 2).tag()), Some(SETTINGS));
         assert_eq!(command(item(&submenu(main, 3), 0).tag()), Some(GRID));
-        // And their places: Show Grid the first checkable item, Bold the
-        // first gated one.
-        let places = |at| {
-            let tag = ItemTag::from_tag(item(&submenu(main, 3), at).tag()).expect("a tag");
-            (tag.gated, tag.checkable)
-        };
-        assert_eq!(places(0), (None, Some(0)));
-        assert_eq!(places(1), (Some(0), None));
+        // And their places: after Settings… and File's three, Show Grid
+        // the bar's fifth item and Bold its sixth.
+        let bit = |at| ItemTag::from_tag(item(&submenu(main, 3), at).tag()).map(|tag| tag.bit);
+        assert_eq!((bit(0), bit(1)), (Some(4), Some(5)));
         let same = |a: Option<Retained<NSMenu>>, b: &NSMenu| {
             a.is_some_and(|a| std::ptr::eq(Retained::as_ptr(&a), b))
         };

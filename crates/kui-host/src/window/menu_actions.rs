@@ -113,8 +113,7 @@ pub struct ItemState {
     pub text_chord: bool,
     /// The window's own answer, for the window's actions.
     pub window: bool,
-    /// The window has not disabled the app's item: its enabled bit, true
-    /// for an item that is not gated.
+    /// The window has not disabled the app's item: its enabled bit.
     pub app_enabled: bool,
     /// The window's undo history holds what the item asks: something to
     /// undo for Undo, to redo for Redo (the enabled bits the window

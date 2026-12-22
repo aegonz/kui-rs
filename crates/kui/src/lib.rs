@@ -547,8 +547,8 @@ pub mod catalog {
 ///     Menu::new(
 ///         "Format",
 ///         &[
-///             Item::new("Bold", BOLD).hint("B").gated(),
-///             Item::new("Show Grid", GRID).key('g', Modifiers::PRIMARY).checkable(),
+///             Item::new("Bold", BOLD).hint("B"),
+///             Item::new("Show Grid", GRID).key('g', Modifiers::PRIMARY),
 ///         ],
 ///     ),
 ///     Menu::Edit,

@@ -1,9 +1,9 @@
 //! The app's menu items a window enables, checks and retitles at run time:
-//! one bit per gated item and one per checkable item of the window's bar
-//! ([`Config::menu_bar`](super::Config::menu_bar)), by the item's place in
-//! the bar's [`CommandIndex`](kui_types::CommandIndex), and a title per
-//! retitled item, with Undo's and Redo's action names and enabled bits
-//! (`titles`).
+//! two bits per item of the window's bar
+//! ([`Config::menu_bar`](super::Config::menu_bar)), enabled and checked, by
+//! the item's place in the bar's
+//! [`CommandIndex`](kui_types::CommandIndex), and a title per retitled item,
+//! with Undo's and Redo's action names and enabled bits (`titles`).
 //!
 //! The words and titles are written wherever the window's state is: a
 //! handler or a setup through the [`Lease`], a `Props` body through its
@@ -84,9 +84,9 @@ pub(crate) struct WindowApp {
 pub(crate) struct CommandBits {
     /// The bar whose index places each item's bit.
     bar: &'static CheckedBar,
-    /// Bit `i`: the bar's gated item `i` is enabled. All set at first.
+    /// Bit `i`: the bar's item `i` is enabled. All set at first.
     enabled: u64,
-    /// Bit `i`: the bar's checkable item `i` is checked. None at first.
+    /// Bit `i`: the bar's item `i` is checked. None at first.
     checked: u64,
     /// The window's app state: its run-time menu titles and its undo hub.
     /// Made at the first write that needs it, kept for the window's life.
@@ -107,7 +107,7 @@ pub(crate) struct CommandBits {
 }
 
 impl CommandBits {
-    /// `bar`'s words: every gated item enabled, no item checked, no title
+    /// `bar`'s words: every item enabled, no item checked, no title
     /// set.
     pub(crate) const fn new(bar: &'static CheckedBar) -> Self {
         Self {
@@ -171,10 +171,10 @@ impl CommandBits {
     }
 
     fn set_enabled(&mut self, id: CommandId, enabled: bool) {
-        let bit = self.bar.index().gated_bit(id);
+        let bit = self.bar.index().bit(id);
         debug_assert!(
             bit.is_some(),
-            "set_command_enabled: {id:?} is not a gated item of the window's Config::menu_bar"
+            "set_command_enabled: {id:?} is not an item of the window's Config::menu_bar"
         );
         if let Some(bit) = bit {
             self.dirty |= set_bit(&mut self.enabled, bit, enabled);
@@ -182,10 +182,10 @@ impl CommandBits {
     }
 
     fn set_checked(&mut self, id: CommandId, checked: bool) {
-        let bit = self.bar.index().checkable_bit(id);
+        let bit = self.bar.index().bit(id);
         debug_assert!(
             bit.is_some(),
-            "set_command_checked: {id:?} is not a checkable item of the window's Config::menu_bar"
+            "set_command_checked: {id:?} is not an item of the window's Config::menu_bar"
         );
         if let Some(bit) = bit {
             self.dirty |= set_bit(&mut self.checked, bit, checked);
@@ -203,10 +203,10 @@ const fn set_bit(word: &mut u64, bit: u32, on: bool) -> bool {
 
 /// The app's menu items, from a handler or a setup.
 impl Lease<'_> {
-    /// Enable or disable the app's item `id` in this window's menu bar: an
-    /// item the bar declares [`gated`](kui_types::Item::gated), which
-    /// starts enabled. The menu greys a disabled item, and its typed chord
-    /// goes on to the window as a key-down. A `Props` body writes it with
+    /// Enable or disable the app's item `id` in this window's menu bar;
+    /// every item starts enabled. The menu greys a disabled item, and its
+    /// typed chord goes on to the window as a key-down. A `Props` body
+    /// writes it with
     /// [`PropsCx::set_command_enabled`], an ingest's apply with
     /// [`Marks::set_command_enabled`]. The window hands its words to the
     /// host at the end of the step that wrote them, covered or hidden too
@@ -223,7 +223,7 @@ impl Lease<'_> {
     ///
     /// # Panics
     ///
-    /// In a debug build, when `id` is not a gated item of the window's bar
+    /// In a debug build, when `id` is not an item of the window's bar
     /// ([`Config::menu_bar`](super::Config::menu_bar)); a release build
     /// ignores the call.
     pub fn set_command_enabled(&mut self, id: CommandId, enabled: bool) {
@@ -231,14 +231,13 @@ impl Lease<'_> {
     }
 
     /// Show or clear the check mark beside the app's item `id` in this
-    /// window's menu bar: an item the bar declares
-    /// [`checkable`](kui_types::Item::checkable), which starts with none.
-    /// Handed to the host as [`Self::set_command_enabled`]'s bits are.
+    /// window's menu bar; every item starts with none. Handed to the host
+    /// as [`Self::set_command_enabled`]'s bits are.
     ///
     /// # Panics
     ///
-    /// In a debug build, when `id` is not a checkable item of the window's
-    /// bar; a release build ignores the call.
+    /// In a debug build, when `id` is not an item of the window's bar; a
+    /// release build ignores the call.
     pub fn set_command_checked(&mut self, id: CommandId, checked: bool) {
         self.phases.marks.commands.set_checked(id, checked);
     }

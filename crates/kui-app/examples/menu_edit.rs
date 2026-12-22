@@ -21,8 +21,8 @@
 //!   Text (Cmd-T) turns the root's text input off and on; Password
 //!   (Cmd-P) makes its text a password's and back; Unanswered (Cmd-U)
 //!   sends a command the root passes, so the window beeps; Live (Cmd-L),
-//!   gated and checkable, which a feed thread flips every 3 s through an
-//!   inbox the window owns (stdout `tick N +...ms Live enabled .. checked
+//!   whose enabled and checked bits a feed thread flips every 3 s through
+//!   an inbox the window owns (stdout `tick N +...ms Live enabled .. checked
 //!   ..`: enabled on even ticks, checked on ticks 2 and 3 of every four);
 //!   Buy, shown "Buy (B)", a hint with no key equivalent.
 //!
@@ -177,10 +177,7 @@ const BAR: CheckedBar = assert_bar(&[
             Item::new("Password", PASSWORD).key('p', PRIMARY),
             Item::new("Unanswered", UNANSWERED).key('u', PRIMARY),
             Item::SEPARATOR,
-            Item::new("Live", LIVE)
-                .key('l', PRIMARY)
-                .gated()
-                .checkable(),
+            Item::new("Live", LIVE).key('l', PRIMARY),
             Item::new("Buy", BUY).hint("B"),
         ],
     ),

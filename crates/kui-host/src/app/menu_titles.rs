@@ -534,18 +534,17 @@ mod mac {
     /// Main thread, as AppKit validates `item` outside a chord offer (the
     /// menu opening): retitle it from `titles`, the key window's, when it
     /// is one of the bar's retitled items whose title is not the one it
-    /// should show (module docs), through `set`, which makes the
-    /// `setTitle:` call (timed by the view as its `setState:` calls are).
+    /// should show (module docs).
     /// The records are not borrowed across the call, and a validation
     /// inside another (re-entered) does nothing.
-    pub(crate) fn retitle(titles: &MenuTitles, item: &NSMenuItem, set: impl FnOnce(&NSString)) {
+    pub(crate) fn retitle(titles: &MenuTitles, item: &NSMenuItem) {
         let title = RECORDS.with(|records| {
             let mut records = records.try_borrow_mut().ok()?;
             records.as_mut()?.1.title_for(titles, item)
         });
         if let Some(title) = title {
             count!(set_titles);
-            set(&title);
+            item.setTitle(&title);
         }
     }
 }

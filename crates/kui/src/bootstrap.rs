@@ -237,8 +237,8 @@ impl App {
     /// checked when it is made: [`kui_types::assert_bar`] in a `const`
     /// fails the build on one that breaks a rule. An app's item sends its
     /// [`Command::App`](kui_types::Command::App) down the key window's key
-    /// route. Its gated items start enabled and its checkable items
-    /// unchecked; a window sets them with
+    /// route. Every item starts enabled and unchecked; a window sets them
+    /// with
     /// [`Lease::set_command_enabled`](kui_core::phase::Lease::set_command_enabled)
     /// and
     /// [`Lease::set_command_checked`](kui_core::phase::Lease::set_command_checked).
@@ -651,7 +651,7 @@ mod tests {
     fn the_menu_bar_and_the_activity_reach_the_options() {
         const BAR: CheckedBar = assert_bar(&[
             Menu::app(&[]),
-            Menu::new("Format", &[Item::new("Bold", CommandId(1)).gated()]),
+            Menu::new("Format", &[Item::new("Bold", CommandId(1))]),
             Menu::Edit,
             Menu::Window,
         ]);

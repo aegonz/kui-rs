@@ -1346,8 +1346,7 @@ mod tests {
         Holder::App {
             tag: ItemTag {
                 id: CommandId(id),
-                gated: Some(0),
-                checkable: None,
+                bit: 0,
             },
             text_chord: false,
         }

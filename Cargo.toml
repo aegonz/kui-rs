@@ -167,7 +167,7 @@ objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-featu
     "NSFont",
     "NSTextInputClient",
     "NSTextInputContext",
-    # kui-host's menu bar; a checkable item's check mark is its state
+    # kui-host's menu bar; an item's check mark is its state
     # (`NSControlStateValue`, behind `NSCell`).
     "NSMenu",
     "NSMenuItem",

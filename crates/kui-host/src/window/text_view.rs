@@ -136,8 +136,8 @@
 //!   follow the selection in a field and are greyed in a password field;
 //!   an app's item whose chord a text field types (Command with Delete or
 //!   an arrow) is greyed while a field has the focus; an app's item the
-//!   window disabled is greyed, and a checkable one shows the window's
-//!   check mark, both read from the window's menu words
+//!   window disabled is greyed, and one it checked shows a check mark,
+//!   both read from the window's menu words
 //!   ([`TextHost::commands`]); the window's items take the window's own
 //!   answer.
 //! - **Chords.** A key-down with Command reaches this view's
@@ -284,8 +284,9 @@
 //!   alert's thread (`app::alert`, timed at debug level); an app's
 //!   item's action reads its enabled bit (relaxed loads); per validation
 //!   the mode and the prediction's selection and, for an app's item, its
-//!   bits in the window's menu words (one relaxed load of each word it
-//!   needs; a checkable item's state is set); no allocation.
+//!   bits in the window's menu words: one relaxed load of the enabled word,
+//!   and, as a menu opens, one of the checked word and the item's state set;
+//!   no allocation.
 //!
 //! **Invariant.** The view holds no borrow across a call that can call back
 //! into it or into winit: its state is in `Cell`s, the overlay, the key
@@ -1166,7 +1167,7 @@ define_class!(
         /// answer.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            self.timed_validation(|set_states| {
+            self.timed_validation(|| {
                 let action = item
                     .action()
                     .and_then(|action| MenuAction::of_selector(action.name().to_bytes()));
@@ -1179,16 +1180,9 @@ define_class!(
                         && self
                             .window()
                             .is_some_and(|window| window.validateMenuItem(item));
-                    if let Some(checked) = self.check_mark(app) {
-                        set_states.set(|| {
-                            item.setState(if checked {
-                                NSControlStateValueOn
-                            } else {
-                                NSControlStateValueOff
-                            });
-                        });
+                    if !matching_a_key() {
+                        self.show(action, app, item);
                     }
-                    self.retitle(action, item, set_states);
                     self.validate(action, app, text_chord, window)
                 })
             })
@@ -1728,27 +1722,19 @@ impl TextView {
 
     /// Run the view's validation of a menu item, counted and timed for the
     /// menu search's debug line when it runs inside one ([`search_menu`]),
-    /// so the line tells the view's own time from AppKit's. `run` is handed
-    /// the stamp for a check mark's `setState:` ([`SetStates::set`]), so
-    /// the line also tells that call's share (PR 5 route item 10). With
-    /// debug events off, `run` alone: no clock read.
-    fn timed_validation(&self, run: impl FnOnce(&SetStates) -> bool) -> bool {
-        let unstamped = SetStates(Cell::new(None));
+    /// so the line tells the view's own time from AppKit's. With debug
+    /// events off, `run` alone: no clock read.
+    fn timed_validation(&self, run: impl FnOnce() -> bool) -> bool {
         if !tracing::enabled!(tracing::Level::DEBUG) {
-            return run(&unstamped);
+            return run();
         }
         let Some(mut probe) = self.ivars().search.take() else {
-            return run(&unstamped);
+            return run();
         };
-        let set_states = SetStates(Cell::new(Some((0, 0.0))));
         let at = uptime();
-        let valid = run(&set_states);
+        let valid = run();
         probe.validations = probe.validations.saturating_add(1);
         probe.validating += uptime() - at;
-        if let Some((count, time)) = set_states.0.get() {
-            probe.set_states = probe.set_states.saturating_add(count);
-            probe.setting += time;
-        }
         self.ivars().search.set(Some(probe));
         valid
     }
@@ -1770,27 +1756,27 @@ impl TextView {
         valid
     }
 
-    /// Retitle `item` from the window's run-time titles as the menu opens
-    /// ([`menu_titles::retitle`]): Undo, Redo and an app's item, never on a
-    /// typed chord's path: not while a view's offer of a chord to the menu
-    /// runs on this thread ([`in_offer`]: its own search, the item it fires
-    /// itself, `menu_fire`, and the action's whole run, also after
-    /// [`MenuView::act`] took the offered key-down), nor inside AppKit's
-    /// own key search of the main menu after the view declined
-    /// ([`menu_chords::searching`]), so a typed chord makes no title call.
-    /// The `setTitle:` is timed as the check marks' `setState:` are.
-    fn retitle(&self, action: MenuAction, item: &NSMenuItem, set_states: &SetStates) {
+    /// Show `item` as the window has it, as its menu opens: the check mark
+    /// of the app's item `app` ([`MenuView::check_mark`]), and the run-time
+    /// title of Undo, Redo and an app's item ([`menu_titles::retitle`]).
+    ///
+    /// Never while a typed key is matched ([`matching_a_key`]): no one sees
+    /// an item during a chord, and AppKit validates it again as its menu
+    /// opens, so a chord sets neither.
+    fn show(&self, action: MenuAction, app: Option<ItemTag>, item: &NSMenuItem) {
+        if let Some(checked) = self.check_mark(app) {
+            item.setState(if checked {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+        }
         let retitles = matches!(
             action,
             MenuAction::Undo | MenuAction::Redo | MenuAction::App
         );
-        if !retitles || in_offer() || menu_chords::searching() {
-            return;
-        }
-        if let Some(titles) = MenuView::titles(self) {
-            menu_titles::retitle(titles, item, |title| {
-                set_states.set(|| item.setTitle(title));
-            });
+        if retitles && let Some(titles) = MenuView::titles(self) {
+            menu_titles::retitle(titles, item);
         }
     }
 
@@ -2424,22 +2410,18 @@ trait MenuView: ModeView {
         menu_actions::enabled(action, state)
     }
 
-    /// The check mark the app's item `app` shows, by the checked bit the
-    /// window published for it; `None` for an item that is not checkable,
-    /// whose state the view leaves alone. One relaxed load of the checked
-    /// word for a checkable item, none for any other; with
-    /// [`Self::validate`]'s load of the enabled word, a validation loads
-    /// each word at most once (PR 5 route item 5).
+    /// Whether the app's item `app` shows a check mark, by the checked bit
+    /// the window published for it; `None` for no item of the bar, whose
+    /// state the view leaves alone. One relaxed load of the checked word.
     fn check_mark(&self, app: Option<ItemTag>) -> Option<bool> {
-        let tag = app.filter(|tag| tag.checkable.is_some())?;
-        self.commands()?.checked(tag)
+        Some(self.commands()?.checked(app?))
     }
 
     /// The command the app's item `app` sends as its action runs: `None`
     /// for no item of the bar, and for an item the window disabled after
     /// the menu validated it (a menu left open across the change), so a
     /// click obeys the enabled bit as a typed chord does. One relaxed load
-    /// of the enabled word for a gated item, none for any other.
+    /// of the enabled word.
     fn sendable(&self, app: Option<ItemTag>) -> Option<CommandId> {
         let tag = app?;
         self.commands()
@@ -2715,6 +2697,15 @@ fn in_offer() -> bool {
     OFFER_DEPTH.with(|depth| depth.get() > 0)
 }
 
+/// Whether a validation now runs for a typed key, not for a menu that
+/// opens: inside a view's offer of a chord ([`in_offer`]: the menu's search,
+/// or the item the view finds and fires itself), or inside AppKit's own key
+/// search of the main menu ([`menu_chords::searching`]). Two thread-local
+/// reads.
+fn matching_a_key() -> bool {
+    in_offer() || menu_chords::searching()
+}
+
 /// A key-down a menu action may come from: whether it repeats, and its OS
 /// time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2808,31 +2799,6 @@ struct SearchProbe {
     validations: u32,
     /// The time those validations took, in seconds.
     validating: f64,
-    /// How many check marks those validations set (`setState:`).
-    set_states: u32,
-    /// The time those `setState:` calls took, in seconds, inside
-    /// `validating`.
-    setting: f64,
-}
-
-/// A validation's stamp for its check mark's `setState:`, and its title's
-/// `setTitle:` as the menu opens ([`TextView::retitle`], never inside a
-/// stamped search, which offers a chord)
-/// ([`TextView::timed_validation`]): the calls made and their time in
-/// seconds, while a search is stamped; `None` otherwise (no clock read).
-struct SetStates(Cell<Option<(u32, f64)>>);
-
-impl SetStates {
-    /// Make the AppKit call `set`, timed when stamped.
-    fn set(&self, set: impl FnOnce()) {
-        let Some((count, time)) = self.0.get() else {
-            set();
-            return;
-        };
-        let at = uptime();
-        set();
-        self.0.set(Some((count + 1, time + (uptime() - at))));
-    }
 }
 
 /// One of the view's actions inside a menu search ([`TextView::stamped`]),
@@ -2943,8 +2909,7 @@ struct Searched<'a> {
 /// (`act`) and its item's title. It also counts the view's validations of
 /// the menu's items during the search (`validations`) and gives their
 /// total time (`validate_micros`): the view's own share of the search
-/// beside its action, and of that, the check marks' `setState:` calls
-/// (`set_states`, `set_state_micros`). A held app chord's repeat runs the
+/// beside its action. A held app chord's repeat runs the
 /// action, which decides `Nothing`, so its line shows AppKit's own time
 /// around an action that does no work. The line also names the arm that
 /// fired the chord (`fire`, [`menu_fire::fire`]), whether an arm that
@@ -2994,8 +2959,6 @@ fn search_menu(
         action,
         validations,
         validating,
-        set_states,
-        setting,
     } = probe.take().unwrap_or_default();
     let chars = event
         .charactersIgnoringModifiers()
@@ -3010,8 +2973,6 @@ fn search_menu(
         key_to_search = micros(event.timestamp(), start),
         validations,
         validate_micros = micros(0.0, validating),
-        set_states,
-        set_state_micros = micros(0.0, setting),
         prime,
         fire = fire.name(),
         fell_back,
@@ -3197,7 +3158,7 @@ impl MenuView for TextView {
 }
 
 /// The app's item `sender` is, when it is one of the bar's: a menu item
-/// that sends `kuiCommand:` with a tag naming its command and its places
+/// that sends `kuiCommand:` with a tag naming its command and its place
 /// ([`ItemTag`]).
 fn bar_item(sender: Option<&AnyObject>) -> Option<ItemTag> {
     let item = sender?.downcast_ref::<NSMenuItem>()?;
@@ -5367,62 +5328,47 @@ mod tests {
     }
 
     /// An app's item answers by the bits the window published for it, at
-    /// the places its tag names: a gated item the window disabled is greyed,
-    /// while offered too (its typed chord goes on to the window as a
-    /// key-down), and enabling it ungreys it; a checkable item shows the
-    /// window's check mark; an item neither gated nor checkable keeps its
-    /// answer and gets no mark; a field's chord stays greyed in a field
-    /// whatever the bits say.
+    /// the place its tag names: one the window disabled is greyed, while
+    /// offered too (its typed chord goes on to the window as a key-down),
+    /// and enabling it ungreys it; one the window checked shows a check
+    /// mark; its neighbour keeps its answers; a field's chord stays greyed
+    /// in a field whatever the bits say.
     #[test]
     fn an_app_item_answers_by_the_window_s_words() {
         use MenuAction::App;
-        let tag = |gated, checkable| {
+        let tag = |bit| {
             Some(ItemTag {
                 id: CommandId(1),
-                gated,
-                checkable,
+                bit,
             })
         };
-        let (gated, checkable, plain) = (tag(Some(3), None), tag(None, Some(5)), tag(None, None));
+        let (item, neighbour) = (tag(3), tag(4));
         let view = menu_view(ImeMode::Disabled);
-        assert!(view.validate(App, gated, false, false), "enabled at first");
-        assert_eq!(view.sendable(gated), Some(CommandId(1)), "sends");
+        assert!(view.validate(App, item, false, false), "enabled at first");
+        assert_eq!(view.sendable(item), Some(CommandId(1)), "sends");
+        assert_eq!(view.check_mark(item), Some(false), "unchecked at first");
+        view.words.publish(!(1 << 3), 1 << 3);
+        assert!(!view.validate(App, item, false, false), "disabled");
         assert_eq!(
-            view.check_mark(checkable),
-            Some(false),
-            "unchecked at first"
-        );
-        view.words.publish(!(1 << 3), 1 << 5);
-        assert!(!view.validate(App, gated, false, false), "disabled");
-        assert_eq!(
-            view.sendable(gated),
+            view.sendable(item),
             None,
             "a click on a menu open across the change sends nothing"
         );
-        assert_eq!(view.sendable(checkable), Some(CommandId(1)), "not gated");
+        assert_eq!(view.check_mark(item), Some(true), "checked, greyed too");
         assert_eq!(view.sendable(None), None, "no item of the bar");
-        view.offered.set(Some(offered(false)));
-        assert!(
-            !view.validate(App, gated, false, false),
-            "disabled, offered"
-        );
-        view.offered.set(None);
-        assert!(
-            view.validate(App, tag(Some(4), None), false, false),
-            "its neighbour"
-        );
-        assert_eq!(view.check_mark(checkable), Some(true), "checked");
-        assert!(view.validate(App, checkable, false, false), "not gated");
-        assert_eq!(view.check_mark(gated), None, "not checkable: no mark");
-        assert!(view.validate(App, plain, false, false));
-        assert_eq!(view.check_mark(plain), None);
         assert_eq!(view.check_mark(None), None, "no item of the bar");
+        view.offered.set(Some(offered(false)));
+        assert!(!view.validate(App, item, false, false), "disabled, offered");
+        view.offered.set(None);
+        assert!(view.validate(App, neighbour, false, false));
+        assert_eq!(view.sendable(neighbour), Some(CommandId(1)));
+        assert_eq!(view.check_mark(neighbour), Some(false));
         view.words.publish(u64::MAX, 0);
-        assert!(view.validate(App, gated, false, false), "enabled again");
-        assert_eq!(view.sendable(gated), Some(CommandId(1)), "sends again");
-        assert_eq!(view.check_mark(checkable), Some(false), "unchecked again");
+        assert!(view.validate(App, item, false, false), "enabled again");
+        assert_eq!(view.sendable(item), Some(CommandId(1)), "sends again");
+        assert_eq!(view.check_mark(item), Some(false), "unchecked again");
         let view = menu_view(ImeMode::Text);
-        assert!(!view.validate(App, gated, true, false), "a field's chord");
+        assert!(!view.validate(App, item, true, false), "a field's chord");
     }
 
     /// The view offers a chord to the menu only with Command held, in its

@@ -1407,8 +1407,7 @@ fn the_harness_sees_the_beep_and_the_copy() {
     assert!(harness.take_host_calls().is_empty(), "taken once");
 }
 
-/// The app's items a window enables and checks: Bold is gated, Show Grid
-/// checkable, Live both.
+/// The app's items a window enables and checks.
 const BOLD: kui_types::CommandId = kui_types::CommandId(1);
 const GRID: kui_types::CommandId = kui_types::CommandId(2);
 const LIVE: kui_types::CommandId = kui_types::CommandId(3);
@@ -1418,9 +1417,9 @@ const FORMAT_BAR: kui_types::CheckedBar = kui_types::assert_bar(&[
     kui_types::Menu::new(
         "Format",
         &[
-            kui_types::Item::new("Bold", BOLD).gated(),
-            kui_types::Item::new("Show Grid", GRID).checkable(),
-            kui_types::Item::new("Live", LIVE).gated().checkable(),
+            kui_types::Item::new("Bold", BOLD),
+            kui_types::Item::new("Show Grid", GRID),
+            kui_types::Item::new("Live", LIVE),
         ],
     ),
 ]);
@@ -1440,7 +1439,7 @@ impl Body for MenuBridge {
 }
 
 /// Item `id` as the host's menu reads it: enabled, and its check mark.
-fn menu_item(harness: &Harness, id: kui_types::CommandId) -> (bool, Option<bool>) {
+fn menu_item(harness: &Harness, id: kui_types::CommandId) -> (bool, bool) {
     harness
         .menu_words()
         .item(ItemTag::of(id, FORMAT_BAR.index()))
@@ -1467,25 +1466,17 @@ fn the_menu_words_reach_the_host_visible_and_covered() {
     );
     assert_eq!(
         menu_item(&harness, BOLD),
-        (false, None),
+        (false, false),
         "Props greyed Bold"
     );
-    assert_eq!(
-        menu_item(&harness, GRID),
-        (true, Some(true)),
-        "and checked Grid"
-    );
-    assert_eq!(
-        menu_item(&harness, LIVE),
-        (true, Some(false)),
-        "as it starts"
-    );
+    assert_eq!(menu_item(&harness, GRID), (true, true), "and checked Grid");
+    assert_eq!(menu_item(&harness, LIVE), (true, false), "as it starts");
     let root = harness.root();
     harness.edit_body::<MenuBridge, _>(root, LaneBits::from_bits(1 << PROPS), |bridge| {
         bridge.bold = true;
     });
     harness.steps(1);
-    assert_eq!(menu_item(&harness, BOLD), (true, None), "the next Props");
+    assert_eq!(menu_item(&harness, BOLD), (true, false), "the next Props");
     let (inbox, live) =
         kui_core::inbox::Inbox::new(harness.core().changes(), 8, kui_core::inbox::Never);
     harness.edit(|lease| {
@@ -1500,12 +1491,12 @@ fn the_menu_words_reach_the_host_visible_and_covered() {
     harness.steps(1);
     assert_eq!(
         menu_item(&harness, LIVE),
-        (false, Some(false)),
+        (false, false),
         "a frame's ingest"
     );
     live.try_push(true).expect("room");
     harness.steps(1);
-    assert_eq!(menu_item(&harness, LIVE), (true, Some(true)));
+    assert_eq!(menu_item(&harness, LIVE), (true, true));
     harness.send(WindowEvent::Occluded { occluded: true });
     let covered = harness.now();
     harness.run_until(covered);
@@ -1516,14 +1507,14 @@ fn the_menu_words_reach_the_host_visible_and_covered() {
     assert_eq!(harness.core().ingests(), ingests + 1, "one covered ingest");
     assert_eq!(
         menu_item(&harness, LIVE),
-        (false, Some(false)),
+        (false, false),
         "the covered ingest's apply"
     );
     harness.edit(|lease| lease.set_command_enabled(BOLD, false));
     harness.run_until(covered + Duration::from_secs(2));
     assert_eq!(
         menu_item(&harness, BOLD),
-        (false, None),
+        (false, false),
         "a covered lease's"
     );
     assert_eq!(harness.presents(), presents, "no frame while covered");
@@ -1546,16 +1537,16 @@ fn a_cell_takes_the_menu_words_as_it_is_attached() {
         let mut lease = core.phases_mut().lease();
         lease.set_command_enabled(BOLD, false);
         lease.set_command_checked(LIVE, true);
-        assert_eq!(item(BOLD), (true, None), "a new cell's defaults");
+        assert_eq!(item(BOLD), (true, false), "a new cell's defaults");
         let core = core.with_host_calls(calls);
-        assert_eq!(item(BOLD), (false, None), "the setup's grey, attached");
-        assert_eq!(item(LIVE), (true, Some(true)), "and its check");
+        assert_eq!(item(BOLD), (false, false), "the setup's grey, attached");
+        assert_eq!(item(LIVE), (true, true), "and its check");
         core
     });
-    assert_eq!(item(BOLD), (false, None), "after the first step");
+    assert_eq!(item(BOLD), (false, false), "after the first step");
     assert_eq!(
         menu_item(&harness, BOLD),
-        (true, None),
+        (true, false),
         "not the harness's cell"
     );
 }
