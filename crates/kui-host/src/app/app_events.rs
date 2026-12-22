@@ -28,7 +28,8 @@
 //! **Limits**, at launch and after: a URL over [`MAX_URL_BYTES`] is
 //! dropped (room for a sign-in callback's tokens), and an open-documents
 //! list keeps its first [`MAX_FILES`] files and counts the rest as refused;
-//! each with a warning. The same bound of [`EVENT_BOUND`] events waiting for the
+//! each with a warning. An item of that list is refused when it is over its
+//! own limit ([`MAX_FILE_URL_BYTES`]) or its path is over the system's. The same bound of [`EVENT_BOUND`] events waiting for the
 //! executor's pass holds after `ready`.
 //!
 //! **Security.** Any app or web page can open a custom-scheme URL. The
@@ -103,6 +104,13 @@ pub const MAX_URL_BYTES: usize = 64 * 1024;
 /// The most files an [`AppEvent::OpenFiles`] carries; the rest of a longer
 /// list count as refused.
 pub const MAX_FILES: usize = 4096;
+
+/// The longest file URL an open event's item may hold, in bytes.
+///
+/// It has room for the longest path with every byte written as three
+/// characters. A longer one counts as refused, and so does a bookmark over
+/// [`MAX_URL_BYTES`].
+pub const MAX_FILE_URL_BYTES: usize = 4 * crate::file_url::MAX_PATH_BYTES;
 
 /// What the owner window does with each event, on the main thread: the
 /// runner sends it down the window's channel.
@@ -500,7 +508,9 @@ mod mac {
         NSURL,
     };
 
-    use super::{AppEvent, AppEventRoute, MAX_FILES, MAX_URL_BYTES, drop_payload};
+    use super::{
+        AppEvent, AppEventRoute, MAX_FILE_URL_BYTES, MAX_FILES, MAX_URL_BYTES, drop_payload,
+    };
     use crate::file_url::{Folders, alias_url, files_of};
     use crate::ns_string::utf8_of;
 
@@ -696,8 +706,12 @@ mod mac {
             // SAFETY: a descriptor's `fileURLValue` (macOS 10.11): no
             // argument, a URL or nil. Of this type it reads the bytes as a
             // URL, and no disk. A long one takes long: 48 ms for each MB.
-            FILE_URL if bytes.len() <= MAX_URL_BYTES => unsafe { msg_send![item, fileURLValue] },
-            BOOKMARK if bytes.starts_with(b"book") => bookmarked(&data),
+            FILE_URL if bytes.len() <= MAX_FILE_URL_BYTES => unsafe {
+                msg_send![item, fileURLValue]
+            },
+            BOOKMARK if bytes.len() <= MAX_URL_BYTES && bytes.starts_with(b"book") => {
+                bookmarked(&data)
+            }
             ALIAS => alias_url(bytes),
             _ => None,
         }

@@ -1541,6 +1541,7 @@ dependencies = [
  "kui-locale",
  "kui-test-support",
  "kui-types",
+ "libc",
  "loom",
  "objc2 0.6.5",
  "objc2-app-kit 0.2.2",

@@ -77,6 +77,8 @@ winit.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2-06.workspace = true
+# The list of mounted disks (`file_url.rs`). The version kui-frame uses.
+libc = "0.2.186"
 objc2-06.workspace = true
 objc2-app-kit-03.workspace = true
 objc2-core-foundation-03.workspace = true

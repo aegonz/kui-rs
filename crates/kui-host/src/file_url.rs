@@ -6,9 +6,9 @@
 //! machine. Only a file URL of this machine becomes a [`FileRef`]; the rest
 //! are counted as refused.
 
-use std::ffi::{CStr, OsStr, c_char};
+use std::ffi::{CStr, OsStr, c_char, c_int};
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::Path;
+use std::ptr;
 
 use kui_types::files::{FileRef, Files};
 use objc2_06::msg_send;
@@ -16,6 +16,10 @@ use objc2_06::rc::Retained;
 use objc2_foundation_03::{NSString, NSURL};
 
 use crate::ns_string::utf8_of;
+
+/// The longest path, in bytes: the system's `PATH_MAX`. No file call takes a
+/// longer one, so it is refused.
+pub(crate) const MAX_PATH_BYTES: usize = 1024;
 
 /// Whether a folder is something that was asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +57,8 @@ pub(crate) fn files_of(
 /// The file `url` names, its path byte for byte as the file system calls
 /// take it (a name's accented letters decomposed, as the URL also gives
 /// them). `None` for any other URL, for a file URL of another machine, and
-/// for one with no path or a path that cannot be represented.
+/// for one with no path, a path that cannot be represented or one over
+/// [`MAX_PATH_BYTES`].
 fn file_of(url: &NSURL) -> Option<FileRef> {
     if !url.isFileURL() || !of_this_machine(url) {
         return None;
@@ -68,8 +73,7 @@ fn file_of(url: &NSURL) -> Option<FileRef> {
     }
     // SAFETY: non-null, NUL-terminated, alive while `url` is.
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
-    bytes
-        .starts_with(b"/")
+    (bytes.starts_with(b"/") && bytes.len() <= MAX_PATH_BYTES)
         .then(|| FileRef::at(OsStr::from_bytes(bytes)))
 }
 
@@ -83,13 +87,14 @@ fn of_this_machine(url: &NSURL) -> bool {
 }
 
 /// The URL of the file that the alias `record` names: what a script sends
-/// with "as alias". `None` for a record that is not whole.
+/// with "as alias". `None` for a record that is not whole, for a path over
+/// [`MAX_PATH_BYTES`], and for a file on a disk that is not mounted now.
 ///
 /// Aliases are read here: the system's reader is not given data from other
 /// programs. The answer is where the file was as the alias was made; one that
-/// has moved since is not followed, and the disk is not asked.
+/// has moved since is not followed, and no disk is asked.
 pub(crate) fn alias_url(record: &[u8]) -> Option<Retained<NSURL>> {
-    let (path, folder) = path_in_alias(record)?;
+    let (path, folder) = path_in_alias(record, is_mounted)?;
     let path = NSString::from_str(&path);
     Some(NSURL::fileURLWithPath_isDirectory(&path, folder))
 }
@@ -100,8 +105,8 @@ pub(crate) fn alias_url(record: &[u8]) -> Option<Retained<NSURL>> {
 /// version, at 8 whether it names a file or a folder, and from 150 on its
 /// parts, each a tag, a length and that many bytes, up to an even number, the
 /// last with the tag 0xFFFF. Part 19 is where the volume is mounted, and part
-/// 18 the path from there.
-fn path_in_alias(record: &[u8]) -> Option<(String, bool)> {
+/// 18 the path from there, which starts with a slash unless the volume is `/`.
+fn path_in_alias(record: &[u8], mounted: impl FnOnce(&str) -> bool) -> Option<(String, bool)> {
     let number = |at: usize| {
         let two = record.get(at..at + 2)?;
         Some(u16::from_be_bytes([two[0], two[1]]))
@@ -121,10 +126,44 @@ fn path_in_alias(record: &[u8]) -> Option<(String, bool)> {
         }
         at += 4 + length + length % 2;
     }
-    let path = Path::new(OsStr::from_bytes(volume?)).join(OsStr::from_bytes(path?));
-    let path = path.to_str()?;
-    let whole = path.starts_with('/') && !path.contains('\0');
-    whole.then(|| (path.to_owned(), number(8) == Some(1)))
+    let (volume, path) = (volume?, path?);
+    if volume.len() + path.len() > MAX_PATH_BYTES {
+        return None;
+    }
+    let (volume, path) = (str::from_utf8(volume).ok()?, str::from_utf8(path).ok()?);
+    if !volume.starts_with('/') || volume.contains('\0') || path.contains('\0') {
+        return None;
+    }
+    let volume = volume.trim_end_matches('/');
+    // The startup disk, whose name is now empty, is always there.
+    if !volume.is_empty() && !mounted(volume) {
+        return None;
+    }
+    let path = format!("{volume}/{}", path.trim_start_matches('/'));
+    Some((path, number(8) == Some(1)))
+}
+
+/// Whether a disk is mounted at `place` now, by the system's own list. No
+/// disk is asked, so one that does not answer holds nobody up.
+fn is_mounted(place: &str) -> bool {
+    // SAFETY: with no buffer the call only counts the disks.
+    let count = unsafe { libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    // Room for some that are mounted between the two calls.
+    let mut disks = Vec::<libc::statfs>::with_capacity(usize::try_from(count).unwrap_or(0) + 8);
+    let room = disks.capacity() * size_of::<libc::statfs>();
+    let Ok(room) = c_int::try_from(room) else {
+        return false;
+    };
+    // SAFETY: the buffer has room for that many bytes.
+    let filled = unsafe { libc::getfsstat(disks.as_mut_ptr(), room, libc::MNT_NOWAIT) };
+    let filled = usize::try_from(filled).unwrap_or(0).min(disks.capacity());
+    // SAFETY: the call filled this many, from the first on.
+    unsafe { disks.set_len(filled) };
+    disks.iter().any(|disk| {
+        // SAFETY: the system ends the name with a NUL inside its array.
+        let name = unsafe { CStr::from_ptr(disk.f_mntonname.as_ptr()) };
+        name.to_bytes() == place.as_bytes()
+    })
 }
 
 #[cfg(test)]
@@ -214,24 +253,75 @@ mod tests {
         record
     }
 
+    /// The path in `record`, with every disk mounted.
+    fn path_of(record: &[u8]) -> Option<(String, bool)> {
+        path_in_alias(record, |_| true)
+    }
+
     #[test]
     fn an_alias_names_the_file_it_was_made_of() {
         let odd = (2, &b"odd"[..]);
         let record = alias(false, &[odd, (18, b"tmp/July.csv"), (19, b"/")]);
-        assert_eq!(
-            path_in_alias(&record),
-            Some(("/tmp/July.csv".into(), false))
-        );
+        assert_eq!(path_of(&record), Some(("/tmp/July.csv".into(), false)));
         assert_eq!(
             files_of([alias_url(&record)], Folders::Refused),
             Files::from_iter([FileRef::at("/tmp/July.csv")])
         );
         let there = alias(true, &[(19, b"/Volumes/Disk"), (18, b"July")]);
+        assert_eq!(path_of(&there), Some(("/Volumes/Disk/July".into(), true)));
+        let folder = alias(true, &[(19, b"/"), (18, b"usr")]);
         assert_eq!(
-            path_in_alias(&there),
-            Some(("/Volumes/Disk/July".into(), true))
+            files_of([alias_url(&folder)], Folders::Taken).files.len(),
+            1
         );
-        assert_eq!(files_of([alias_url(&there)], Folders::Refused).refused, 1);
+        assert_eq!(files_of([alias_url(&folder)], Folders::Refused).refused, 1);
+    }
+
+    /// The startup disk's file of the same name is another file. The parts
+    /// are as macOS writes them for a file on a disk image.
+    #[test]
+    fn an_alias_of_a_file_on_another_disk_names_that_file() {
+        for (path, whole) in [
+            (&b"/top.csv"[..], "/Volumes/Disk/top.csv"),
+            (b"/sub/July.csv", "/Volumes/Disk/sub/July.csv"),
+        ] {
+            let record = alias(false, &[(18, path), (19, b"/Volumes/Disk")]);
+            assert_eq!(path_of(&record), Some((whole.into(), false)));
+        }
+    }
+
+    /// Never the file of that path on the startup disk.
+    #[test]
+    fn an_alias_of_a_file_on_a_disk_that_is_gone_is_refused() {
+        let record = alias(false, &[(18, b"/July.csv"), (19, b"/Volumes/Gone")]);
+        let asked = |place: &str| {
+            assert_eq!(place, "/Volumes/Gone");
+            false
+        };
+        assert_eq!(path_in_alias(&record, asked), None);
+        assert!(alias_url(&record).is_none(), "by the system's list");
+        assert!(is_mounted("/") && !is_mounted("/Volumes") && !is_mounted(""));
+        let root = alias(false, &[(18, b"tmp/July.csv"), (19, b"/")]);
+        assert!(path_in_alias(&root, |_| panic!("the startup disk is there")).is_some());
+    }
+
+    #[test]
+    fn a_path_longer_than_the_system_takes_is_refused() {
+        let name = "a".repeat(MAX_PATH_BYTES);
+        let (fits, long) = (&name[1..], &name[..]);
+        for (name, files, refused) in [(fits, 1, 0), (long, 0, 1)] {
+            let url = one(&format!("file:///{name}"));
+            assert_eq!((url.files.len(), url.refused), (files, refused));
+            let record = alias(false, &[(18, name.as_bytes()), (19, b"/")]);
+            assert_eq!(path_of(&record).is_some(), files == 1);
+            let mut asked = false;
+            let record = alias(false, &[(18, name.as_bytes()), (19, b"/Volumes/Disk")]);
+            let _ = path_in_alias(&record, |_| {
+                asked = true;
+                true
+            });
+            assert!(!asked, "refused before anything is done with it");
+        }
     }
 
     /// Whatever is wrong with it, it is refused or names some path.
@@ -241,26 +331,36 @@ mod tests {
         let good = alias(false, &parts);
         for length in 0..good.len() {
             let mut cut = good[..length].to_vec();
-            assert_eq!(path_in_alias(&cut), None, "{length} bytes");
+            assert_eq!(path_of(&cut), None, "{length} bytes");
             if length > 6 {
                 // Cut, and says so.
                 cut[4..6].copy_from_slice(&u16::try_from(length).unwrap().to_be_bytes());
-                assert_eq!(path_in_alias(&cut), None, "{length} bytes, and says so");
+                assert_eq!(path_of(&cut), None, "{length} bytes, and says so");
             }
         }
         for at in 0..good.len() {
             for byte in 0..=u8::MAX {
                 let mut odd = good.clone();
                 odd[at] = byte;
-                let _ = path_in_alias(&odd);
+                let _ = path_of(&odd);
             }
         }
-        let path = |parts: &[(u16, &[u8])]| path_in_alias(&alias(false, parts));
+        let path = |parts: &[(u16, &[u8])]| path_of(&alias(false, parts));
         assert_eq!(path(&[(18, b"tmp/a")]), None, "no volume");
         assert_eq!(path(&[(19, b"/")]), None, "no path");
         assert_eq!(path(&[(18, b"tmp/a"), (19, b"")]), None, "not absolute");
+        assert_eq!(path(&[(18, b"/tmp/a"), (19, b"")]), None, "nor its volume");
+        let mut newer = good.clone();
+        newer[7] = 3;
+        assert_eq!(path_of(&newer), None, "another version");
         assert_eq!(path(&[(18, b"tmp/a\0b"), (19, b"/")]), None);
         assert_eq!(path(&[(18, b"tmp/\xff"), (19, b"/")]), None);
+        // A size field unlike the real length is refused, even when every
+        // part is otherwise in place and would on its own name a file.
+        let mut lies = good.clone();
+        let wrong = u16::try_from(good.len() + 2).unwrap();
+        lies[4..6].copy_from_slice(&wrong.to_be_bytes());
+        assert_eq!(path_of(&lies), None, "a size unlike the length");
     }
 
     #[test]

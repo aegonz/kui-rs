@@ -40,14 +40,15 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod mac {
     use std::cell::RefCell;
-    use std::ffi::c_void;
+    use std::ffi::{OsStr, c_void};
     use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::ptr::NonNull;
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use kui_host::app::app_events::{AppEvent, MAX_FILES, MAX_URL_BYTES};
+    use kui_host::app::app_events::{AppEvent, MAX_FILE_URL_BYTES, MAX_FILES, MAX_URL_BYTES};
     use kui_host::app::host_seam::ProcessExecutor;
     use kui_host::app::ime_slot::ImeWake;
     use kui_types::files::{FileRef, Files};
@@ -372,7 +373,7 @@ mod mac {
         autoreleasepool(|_| the_events_reach_the_route(&app));
         autoreleasepool(|_| one_at_a_time());
         println!("test app_events::one_at_a_time ... ok");
-        println!("test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+        println!("test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
     }
 
     /// Three checks in order on one install (`finishLaunching` runs once
@@ -473,6 +474,8 @@ mod mac {
         println!("test app_events::the_limits_hold ... ok");
         what_is_no_file_is_counted(&executor, &seen);
         println!("test app_events::what_is_no_file_is_counted ... ok");
+        a_file_on_another_disk_is_that_file(&executor, &seen);
+        println!("test app_events::a_file_on_another_disk_is_that_file ... ok");
         drop(installed);
     }
 
@@ -496,6 +499,7 @@ mod mac {
             item(b"bmrk", &bookmark_of(&here)),
             alias(&here),
             file_descriptor(Path::new("/usr")),
+            alias(Path::new("/usr")),
         ];
         assert_eq!(dispatch(&open_items(mixed)), (0, false));
         assert_eq!(dispatch(&open_documents(&[])), (0, false));
@@ -514,11 +518,18 @@ mod mac {
         let good = bytes_of(&alias(&here));
         let mut alias_of_a_wrong_size = good.clone();
         alias_of_a_wrong_size[4] = 0xff;
-        let long_url = format!("file://{}?{}", here.display(), "a".repeat(MAX_URL_BYTES));
+        let long_url = format!(
+            "file://{}?{}",
+            here.display(),
+            "a".repeat(MAX_FILE_URL_BYTES)
+        );
+        let mut long_bookmark = bytes_of(&item(b"bmrk", &bookmark_of(&here)));
+        long_bookmark.resize(MAX_URL_BYTES + 1, 0);
         let damaged = damaged.chain([
             item(b"alis", &data(&alias_of_a_wrong_size)),
             item(b"bmrk", &alias_in_a_bookmark(&good)),
             item(b"furl", &data(long_url.as_bytes())),
+            item(b"bmrk", &data(&long_bookmark)),
         ]);
         assert_eq!(dispatch(&open_items(damaged)), (0, false));
         let one_word = apple_event(b"aevt", b"odoc");
@@ -531,15 +542,96 @@ mod mac {
             [
                 AppEvent::OpenFiles(Files {
                     files: files_at(&[second, here.clone(), here]).files,
-                    refused: 3,
+                    refused: 4,
                 }),
                 AppEvent::OpenFiles(Files {
                     files: Vec::new(),
-                    refused: 12,
+                    refused: 13,
                 }),
                 AppEvent::OpenFiles(one_refused.clone()),
                 AppEvent::OpenFiles(one_refused),
             ]
+        );
+    }
+
+    /// Disk images, each mounted by its own name in a folder of this test's
+    /// until it drops.
+    struct Disks {
+        folder: PathBuf,
+        mounted: Vec<PathBuf>,
+    }
+
+    impl Disks {
+        fn new() -> Self {
+            let folder = format!("kui-app-events-{}", std::process::id());
+            let folder = std::env::temp_dir().join(folder);
+            std::fs::create_dir_all(folder.join("disks")).expect("a folder");
+            Self {
+                folder: folder.canonicalize().expect("its real path"),
+                mounted: Vec::new(),
+            }
+        }
+
+        fn hdiutil(arguments: &[&OsStr]) {
+            let run = Command::new("/usr/bin/hdiutil").args(arguments).output();
+            let run = run.expect("hdiutil runs");
+            assert!(run.status.success(), "hdiutil {arguments:?}: {run:?}");
+        }
+
+        /// A new disk called `name`, with one file on it. Returns the file.
+        fn mount(&mut self, name: &str) -> PathBuf {
+            let image = self.folder.join(format!("{}.dmg", self.mounted.len()));
+            let (image, disks) = (image.as_os_str(), self.folder.join("disks"));
+            Self::hdiutil(
+                &["create", "-size", "2m", "-fs", "APFS", "-volname", name]
+                    .map(OsStr::new)
+                    .into_iter()
+                    .chain([image])
+                    .collect::<Vec<_>>(),
+            );
+            let [attach, hidden, under] = ["attach", "-nobrowse", "-mountroot"].map(OsStr::new);
+            Self::hdiutil(&[attach, hidden, under, disks.as_os_str(), image]);
+            let disk = disks.join(name);
+            self.mounted.push(disk.clone());
+            let file = disk.join("July.csv");
+            std::fs::write(&file, "a").expect("the disk is mounted by its name");
+            file
+        }
+
+        fn take_out(disk: &Path) {
+            let [detach, force] = ["detach", "-force"].map(OsStr::new);
+            Self::hdiutil(&[detach, force, disk.as_os_str()]);
+        }
+    }
+
+    impl Drop for Disks {
+        fn drop(&mut self) {
+            for disk in self.mounted.drain(..) {
+                Self::take_out(&disk);
+            }
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    /// An alias of a file on another disk is that file, whatever the disk is
+    /// called. With the disk gone it is refused, and is never the file of the
+    /// same path on the startup disk.
+    fn a_file_on_another_disk_is_that_file(executor: &ProcessExecutor, seen: &Seen) {
+        let mut disks = Disks::new();
+        let files =
+            ["KUI a b", "KUI a:b", "KUI cafe\u{301}", "KUI gone"].map(|name| disks.mount(name));
+        let aliases = files.each_ref().map(|file| alias(file));
+        let gone = disks.mounted.pop().expect("the last one");
+        Disks::take_out(&gone);
+        assert_eq!(dispatch(&open_items(aliases)), (0, false));
+        executor.drain();
+        let there = files_at(&files[..3]).files;
+        assert_eq!(
+            taken(seen),
+            [AppEvent::OpenFiles(Files {
+                files: there,
+                refused: 1,
+            })]
         );
     }
 
